@@ -1,3 +1,9 @@
+## 2.0.0-rc3-dev20
+
+- Historique comparatif local des créations, vérifications et benchmarks, filtres par type, modèle/série, port, format, ISO, version et méthode ; tableau triable et barres comparatives de mesures compatibles, détails copiables.
+- Normalisation des débits en Mio/s, séparation des mesures logiques et bloc, latences des petits fichiers ; reprises, échecs et mesures incomplètes conservés hors classement. Lecture des anciens rapports, pas d'écriture sur les archives ni de nouveau test. Empreinte de machine locale pour les nouvelles mesures.
+- 23 tests supplémentaires (353 au total). Recette GTK et archives réelles requise.
+
 ## 2.0.0-rc3-dev19
 
 - Protection batterie indépendante de GTK : arrêt préventif sous 10 % hors secteur, y compris les tâches en pause ; contrôle avant nouvelle tâche et préparation destructive, préparation GPT/FAT32 engagée menée jusqu'au checkpoint durable.

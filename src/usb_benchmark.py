@@ -585,7 +585,8 @@ def worker(engine, payload, selection):
         report = (run_small_files(dfd, guard, cancelled, emit) if kind == "small-files"
                   else run_io(dfd, total, guard, cancelled, emit))
         apply_battery_stop(report, power_stop)
-        report.update(schema=2, profile=kind, mahal_version=engine.VERSION, timestamp=dt.datetime.now(dt.timezone.utc).isoformat(),
+        report.update(schema=2, profile=kind, mahal_version=engine.VERSION,
+                      environment=dict(kernel=os.uname().release,machine=engine.history_machine()), timestamp=dt.datetime.now(dt.timezone.utc).isoformat(),
                       disk=payload['disk'], volume=dict(path=path, uuid=node.get('uuid'),
                       partuuid=node.get('partuuid'), filesystem=guard.record['filesystem'],
                       mount_options=guard.record['options'], super_options=guard.record['super_options']),

@@ -288,7 +288,7 @@ def volume_label(src, files, iso):
     return label or fallback
 
 
-VERSION = '2.0.0-rc3-dev19'
+VERSION = '2.0.0-rc3-dev20'
 # Keep the original root-owned job store and global lock for RC1/RC2 compatibility.
 # Changing it would hide earlier checkpoints and permit concurrent legacy workers.
 BASE = Path('/var/lib/thorinux-cle-usb-v2')
@@ -773,6 +773,14 @@ def optional_text(path):
         return None
 
 
+def history_machine():
+    # Local pseudonymous discriminator for performance history only.
+    token = optional_text('/etc/machine-id')
+    if token and re.fullmatch(r'[0-9a-fA-F]{32}', token) and int(token,16):
+        return hashlib.sha256(('mahal-history-v1:'+token.lower()).encode('ascii')).hexdigest()
+    return None
+
+
 def support_metadata(disk):
     """Read the nearest USB device; never borrow a hub's negotiated speed."""
     info = dict(model=disk.get('model'), serial=disk.get('serial'), capacity_bytes=disk.get('size'),
@@ -991,7 +999,7 @@ class Reporter:
 
     def begin_session(self, config):
         self.metrics = SessionMetrics()
-        self.metrics.metadata.update(kernel=os.uname().release,
+        self.metrics.metadata.update(kernel=os.uname().release, machine=history_machine(),
             bios=optional_text('/sys/class/dmi/id/bios_version'), iso_bytes=config['iso_identity'][2])
         self.metrics.previous = previous_metrics(self.job, config)
         self.state['started'] = self.metrics.started
@@ -2987,6 +2995,21 @@ def control_locked(action, uid, ident=None):
             fail('; '.join(errors))
 
 
+def load_comparison():
+    import importlib.util
+    name = 'mahal_comparison'
+    if name not in sys.modules:
+        spec = importlib.util.spec_from_file_location(name, Path(__file__).with_name('comparison.py'))
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[name] = module
+        try:
+            spec.loader.exec_module(module)
+        except BaseException:
+            sys.modules.pop(name, None)
+            raise
+    return sys.modules[name]
+
+
 def load_progress():
     import importlib.util
     name = 'mahal_progress_view'
@@ -3406,6 +3429,8 @@ def gui_main(abnormal, log_event):
     summary_button = Gtk.Button(label='Bilan de la tâche')
     summary_button.set_sensitive(False)
     reports_row.pack_start(summary_button, False, False, 0)
+    comparison_button = Gtk.Button(label='Comparatif des performances')
+    reports_row.pack_start(comparison_button, False, False, 0)
     reports_row.pack_start(reports_info, True, True, 0)
     box.pack_start(reports_row, False, False, 0)
     report_sync_busy = False
@@ -3448,6 +3473,23 @@ def gui_main(abnormal, log_event):
             dialog('Dossier Mahal indisponible', str(exc), Gtk.MessageType.ERROR)
 
     open_folder.connect('clicked', open_reports_folder)
+
+    def open_comparison(*_):
+        nonlocal launching
+        if update_flow.blocked or launching:
+            return
+        launching = True
+        refresh()
+        try:
+            legacy = Path(os.environ.get('XDG_DATA_HOME') or Path.home()/'.local/share')/'mahal'/'benchmarks'
+            load_comparison().show_dialog(window, reports.documents_root(), legacy)
+        except Exception as exc:
+            dialog('Comparatif indisponible', str(exc), Gtk.MessageType.ERROR)
+        finally:
+            launching = False
+            refresh()
+
+    comparison_button.connect('clicked', open_comparison)
 
     def dialog(message, secondary='', kind=Gtk.MessageType.INFO, confirm=False):
         d = Gtk.MessageDialog(transient_for=window, modal=True, message_type=kind,
@@ -4041,6 +4083,7 @@ def gui_main(abnormal, log_event):
             journal_button.set_sensitive(has_job and not launching and (ready or busy))
             summary_button.set_sensitive(has_job and not launching and (ready or busy))
             diagnostics_button.set_sensitive(ready and not launching)
+            comparison_button.set_sensitive(ready and not launching)
             ports_button.set_sensitive(ready and not global_busy and not launching)
             benchmark_button.set_sensitive(ready and not global_busy and not launching and not low_power)
             update_idle = not global_busy and not launching and not error
@@ -4049,7 +4092,7 @@ def gui_main(abnormal, log_event):
             install_button.set_sensitive(ready and bool(update_candidate) and update_idle and not update_flow.checking and not low_power)
         except Exception as exc:
             update_idle = False
-            for b in (*buttons.values(), pause,cancel,clean,priority,eject_button,recover_button,install_button,benchmark_button,ports_button):
+            for b in (*buttons.values(), pause,cancel,clean,priority,eject_button,recover_button,install_button,benchmark_button,ports_button,comparison_button):
                 b.set_sensitive(False)
             pages[None]['info'].set_text('État indisponible : '+str(exc))
         finally:
@@ -6426,7 +6469,8 @@ if __name__ == '__main__':
             reports_result = load_reports().self_test()
             monitor_result = load_io_monitor().self_test()
             progress_result = load_progress().self_test()
-            sys.exit(1 if engine_result or diagnostic_result or update_result or ports_result or benchmark_result or reports_result or monitor_result or progress_result else 0)
+            comparison_result = load_comparison().self_test()
+            sys.exit(1 if engine_result or diagnostic_result or update_result or ports_result or benchmark_result or reports_result or monitor_result or progress_result or comparison_result else 0)
         elif len(sys.argv) == 4 and sys.argv[1] == '--benchmark':
             sys.exit(privileged_benchmark(*sys.argv[2:]))
         elif len(sys.argv) == 5 and sys.argv[1] == '--benchmark-worker':
@@ -6437,6 +6481,11 @@ if __name__ == '__main__':
             privileged_update(*sys.argv[2:])
         elif sys.argv[1:] == ['--usb-ports']:
             print(json.dumps(load_ports().snapshot(), ensure_ascii=False, indent=2))
+        elif sys.argv[1:] == ['--comparison-json']:
+            load_reports().require_user()
+            legacy = Path(os.environ.get('XDG_DATA_HOME') or Path.home()/'.local/share')/'mahal'/'benchmarks'
+            rows, errors = load_comparison().load_history(load_reports().documents_root(),legacy)
+            print(json.dumps(dict(schema=1, rows=rows, errors=errors), ensure_ascii=False, indent=2, allow_nan=False))
         elif sys.argv[1:] == ['--power-status']:
             print(json.dumps(power_snapshot(), ensure_ascii=False, indent=2))
         elif sys.argv[1:] == ['--list-usb']:

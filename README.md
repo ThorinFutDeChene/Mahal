@@ -2,7 +2,7 @@
 
 Logiciel de Thorinux Systems pour Ubuntu, développé en Python 3 / GTK 3.
 
-**État : développement 2.0.0-rc3-dev19.** Protection batterie : arrêt préventif sous 10 % hors secteur, synchronisation ciblée, démontage normal, conservation des points de reprise. Reprise explicite depuis chaque onglet interrompu, sans proposition automatique au lancement ; une reprise réutilise le même onglet et archive la tentative précédente. Benchmark de 2 000 petits fichiers, latences applicatives et profil prolongé de 3 Gio. Sélection directe des volumes USB, sans recherche du dossier racine. Les annulations volontaires suivent le cycle des onglets terminés ; reprise explicite depuis Nouvelle tâche. Retrait sécurisé automatique après annulation volontaire et propre. Fermeture automatique des onglets terminés, refus de capacité en rouge et gras, tentative de retrait sécurisé après refus de capacité. Suivi individuel et graphique des E/S bloc conservés. Les deux tâches simultanées, priorités et contrôles de la DEV11 restent intégrés. La branche `main` reste réservée aux versions stables après validation.
+**État : développement 2.0.0-rc3-dev20.** Historique comparatif en lecture seule des benchmarks et des créations, par profil, clé, port et format. Protection batterie : arrêt préventif sous 10 % hors secteur, synchronisation ciblée, démontage normal, conservation des points de reprise. Reprise explicite depuis chaque onglet interrompu, sans proposition automatique au lancement ; une reprise réutilise le même onglet et archive la tentative précédente. Benchmark de 2 000 petits fichiers, latences applicatives et profil prolongé de 3 Gio. Sélection directe des volumes USB, sans recherche du dossier racine. Les annulations volontaires suivent le cycle des onglets terminés ; reprise explicite depuis Nouvelle tâche. Retrait sécurisé automatique après annulation volontaire et propre. Fermeture automatique des onglets terminés, refus de capacité en rouge et gras, tentative de retrait sécurisé après refus de capacité. Suivi individuel et graphique des E/S bloc conservés. Les deux tâches simultanées, priorités et contrôles de la DEV11 restent intégrés. La branche `main` reste réservée aux versions stables après validation.
 
 ## Périmètre actuel
 
@@ -76,7 +76,7 @@ Le bouton **Benchmark USB** permet de mesurer l'écriture puis la lecture d'un f
 - Comparaison SHA-256 du contenu écrit et relu. Le fichier exclusif est supprimé à la fin, y compris en cas d'erreur ou d'annulation lorsque possible. En cas d'arrêt brutal, de coupure ou de retrait du support, un fichier caché `.mahal-benchmark-*.tmp` peut rester sur la clé : le vérifier manuellement, aucune suppression automatique d'un ancien fichier.
 - Résultats automatiques dans `Documents/Mahal/Rapports` et journal dans `Documents/Mahal/Journaux`, y compris en cas d'échec après démarrage. Ils incluent identité du disque, système de fichiers, options de montage, vitesse USB et méthode de lecture, horodatage, volumes, durées et intégrité. Ces données peuvent être sensibles : ne pas les publier sans contrôle.
 
-Le test ne certifie pas la capacité physique ni la fiabilité de toute la mémoire ; F3 et le comparatif graphique feront l'objet de versions ultérieures.
+Le test ne certifie pas la capacité physique ni la fiabilité de toute la mémoire ; Le contrôle F3 fera l'objet d'une version ultérieure.
 
 ## Rapports et journaux automatiques (RC3-dev5)
 
@@ -190,13 +190,23 @@ Les rapports, journaux et index sont enregistrés automatiquement dans `Document
 - L'arrêt batterie est un état interrompu, distinct d'une annulation volontaire. Synchroniser les écritures du montage validé lorsque nécessaire, démonter normalement, préserver le checkpoint et les fichiers partiels, tracer la cause et le résultat dans le journal et le bilan. Laisser le support branché pour la reprise ; aucune autorisation de retrait sans éjection confirmée. Un échec de synchronisation ou démontage n'est pas annoncé comme propre. L'onglet reste disponible, même sans clé connectée ; après retour du secteur ou batterie redevenue suffisante, reprendre explicitement depuis l'onglet. Sans checkpoint sûr (par exemple arrêt avant la préparation), aucun formatage automatique ; relancer manuellement la préparation avec la confirmation habituelle. Les benchmarks s'interrompent avec leur nettoyage ciblé et doivent être relancés. Pas de nouvelle installation APT en dessous du seuil sur batterie ; ne pas interrompre APT en cours.
 - Mahal ne change pas les réglages d'énergie du système et ne demande pas l'extinction du PC. Une batterie défaillante, une mesure indisponible ou une coupure immédiate peut empêcher la finalisation. Les services lancés avant l'installation de la DEV19 utilisent leur ancienne version figée. Recette sur secteur/batterie et deux supports sauvegardés nécessaire ; ne pas provoquer de coupure réelle en pleine écriture sur un support important.
 
+## Comparatif des performances (RC3-dev20)
+
+Le bouton **Comparatif des performances** ouvre les archives locales, sans sudo, sans lancer un nouveau benchmark et sans demander de destination. Lecture en arrière-plan des rapports JSON de `Documents/Mahal/Rapports` et `Documents/Mahal/Benchmarks` (dossier Documents XDG), et des anciens benchmarks dans `$XDG_DATA_HOME/mahal/benchmarks`. Les rapports originaux sont conservés sans modification. Les doublons exacts sont ignorés ; des rapports contradictoires pour un même identifiant sont signalés et exclus. Les fichiers illisibles sont signalés ; limite de 32 Mio par JSON et 20 000 fichiers par consultation.
+
+- Filtrer le tableau par type de test, rechercher un modèle, numéro de série, port logique, format, ISO, méthode ou version. Cliquer sur les en-têtes pour trier (débits numériques). Sélectionner une mesure pour consulter les détails, copier le texte, et afficher les barres comparatives des mesures compatibles dans le filtre (20 mesures maximum affichées, référence incluse). Une actualisation manuelle recharge les archives.
+- Les benchmarks séquentiels, prolongés et petits fichiers sont distincts. Pour les petits fichiers, les détails comprennent fichiers/s et moyenne, P50, P95, P99, maximum des latences enregistrées. Les créations et vérifications logiques ne sont jamais comparées aux benchmarks ; pour les créations, les mesures bloc et leur couverture restent des indicateurs distincts dans le détail. Les reprises restent consultables mais non classées, car les fichiers réellement recopiés peuvent différer même pour une ISO identique.
+- Le graphique sélectionne uniquement les mesures réussies, intègres et de protocole compatible : même version de Mahal, profil/taille/méthode et politique de synchronisation/cache, noyau et machine lorsque connus ; même SHA-256 ISO pour une création/vérification. Les lectures directes et tamponnées ne sont pas mélangées ; les lectures mixtes, données incomplètes ou version inconnue sont visibles mais non classées. Un ancien rapport sans identifiant de machine reste marqué comme tel. Aucun débit n’est inventé : `—` signifie indisponible, pas zéro. Les comparaisons restent observationnelles, notamment du fait des charges concurrentes, différences de montage et caches. Le port est un chemin logique Linux, pas un nom physique déduit.
+- Les nouvelles mesures enregistrent le noyau et, si disponible, une empreinte pseudonyme locale de la machine. Aucun envoi réseau, aucune modification des rapports anciens. Les débits sont homogénéisés en Mio/s (1 Mio = 2^20 octets) ; le débit de vérification logique n’est pas le débit physique USB.
+- `mahal --comparison-json` donne le même inventaire normalisé et les erreurs en JSON, en utilisateur non privilégié. Les rapports restent la source de référence.
+
 ## Installation sur Ubuntu MATE
 
 Télécharger le paquet et `SHA256SUMS.txt` depuis la publication GitHub, vérifier les empreintes des fichiers téléchargés puis :
 
 ```sh
 sha256sum --check SHA256SUMS.txt
-sudo apt install ./mahal_2.0.0-rc3-dev19_all.deb
+sudo apt install ./mahal_2.0.0-rc3-dev20_all.deb
 mahal --version
 mahal --self-test
 ```
@@ -209,7 +219,7 @@ Lancer ensuite **Mahal** depuis le menu des applications ou avec `mahal` (sans s
 bash build.sh
 ```
 
-La construction exécute les 330 tests unitaires sur fichiers temporaires et simulations (181 moteur, superviseurs, retrait, mesures, capacité, nettoyage, parallélisme et cycle des onglets, 15 diagnostic, 26 mise à jour et parcours de démarrage, 17 ports USB, 37 benchmark, 22 rapports, 16 surveillance bloc/noyau, 16 progression et graphiques) avant de générer le paquet dans `dist/`. Aucun disque USB n'est utilisé par ces tests. Le paquet est indépendant de l'architecture CPU, mais le média produit est destiné au démarrage UEFI x86-64.
+La construction exécute les 353 tests unitaires sur fichiers temporaires et simulations (181 moteur, superviseurs, retrait, mesures, capacité, nettoyage, parallélisme et cycle des onglets, 15 diagnostic, 26 mise à jour et parcours de démarrage, 17 ports USB, 37 benchmark, 22 rapports, 16 surveillance bloc/noyau, 16 progression et graphiques, 23 comparatif) avant de générer le paquet dans `dist/`. Aucun disque USB n'est utilisé par ces tests. Le paquet est indépendant de l'architecture CPU, mais le média produit est destiné au démarrage UEFI x86-64.
 
 ## Implantation
 
@@ -220,6 +230,7 @@ La construction exécute les 330 tests unitaires sur fichiers temporaires et sim
 - `/opt/mahal/io_monitor.py` : surveillance bloc/noyau, copiée dans le snapshot protégé de chaque nouvelle tâche.
 - `/opt/mahal/reports.py` : export automatique des rapports et journaux sans privilèges.
 - `/opt/mahal/progress_view.py` : estimation par phase et graphique en lecture seule.
+- `/opt/mahal/comparison.py` : historique comparatif local des performances, en lecture seule.
 - `/opt/mahal/updates.py` : vérification et installation des publications GitHub.
 - `$XDG_CONFIG_HOME/mahal/updates.json` (par défaut `~/.config/mahal/updates.json`) : canal de mises à jour.
 - `/usr/bin/mahal` : lanceur.
@@ -230,7 +241,7 @@ La construction exécute les 330 tests unitaires sur fichiers temporaires et sim
 
 ## Validation et feuille de route
 
-Les tests unitaires intégrés ne constituent pas une validation matérielle ou un audit de sécurité. Avant de promouvoir en stable : installer sur Ubuntu MATE, valider Polkit, tester création/reprise après arrêt/redémarrage sur une clé USB dédiée et confirmer l'amorçage UEFI. Tester aussi le diagnostic sur des ports USB 2 et USB 3, des supports montés et non montés, et un journal inaccessible. Le benchmark séquentiel doit être validé sur des supports physiques (lecture directe, repli tamponné, verrou Polkit, annulation et retrait). Les créations simultanées et les graphiques par tâche restent à valider sur deux supports réels. Le contrôle F3, le comparatif graphique entre supports et l’écran d’accueil ne sont pas inclus. Le nouveau profil petits fichiers et le test de 3 Gio nécessitent aussi une recette matérielle. La mise à jour doit encore être validée en conditions réelles (GTK, Polkit, APT et redémarrage).
+Les tests unitaires intégrés ne constituent pas une validation matérielle ou un audit de sécurité. Avant de promouvoir en stable : installer sur Ubuntu MATE, valider Polkit, tester création/reprise après arrêt/redémarrage sur une clé USB dédiée et confirmer l'amorçage UEFI. Tester aussi le diagnostic sur des ports USB 2 et USB 3, des supports montés et non montés, et un journal inaccessible. Le benchmark séquentiel doit être validé sur des supports physiques (lecture directe, repli tamponné, verrou Polkit, annulation et retrait). Les créations simultanées et les graphiques par tâche restent à valider sur deux supports réels. Le contrôle F3 et l’écran d’accueil ne sont pas inclus. L’historique comparatif nécessite une recette graphique et une vérification sur les véritables archives de la session. Le nouveau profil petits fichiers et le test de 3 Gio nécessitent aussi une recette matérielle. La mise à jour doit encore être validée en conditions réelles (GTK, Polkit, APT et redémarrage).
 
 ## Licence
 

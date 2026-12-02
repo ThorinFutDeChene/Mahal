@@ -3,8 +3,8 @@ set -euo pipefail
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
 export LC_ALL=C.UTF-8
 umask 022
-version=2.0.0-rc3-dev19
-# The internal Debian Version is 2.0.0~rc3~dev19. Avoid tilde in GitHub asset names.
+version=2.0.0-rc3-dev20
+# The internal Debian Version is 2.0.0~rc3~dev20. Avoid tilde in GitHub asset names.
 package="mahal_${version}_all.deb"
 for cmd in dpkg-deb python3 install gzip sha256sum; do
     command -v "$cmd" >/dev/null || { echo "Missing: $cmd" >&2; exit 1; }
@@ -25,6 +25,7 @@ install -m 0644 src/usb_benchmark.py "$stage/opt/mahal/usb_benchmark.py"
 install -m 0644 src/reports.py "$stage/opt/mahal/reports.py"
 install -m 0644 src/io_monitor.py "$stage/opt/mahal/io_monitor.py"
 install -m 0644 src/progress_view.py "$stage/opt/mahal/progress_view.py"
+install -m 0644 src/comparison.py "$stage/opt/mahal/comparison.py"
 install -m 0644 src/updates.py "$stage/opt/mahal/updates.py"
 install -m 0755 packaging/mahal "$stage/usr/bin/mahal"
 install -m 0644 packaging/mahal.desktop "$stage/usr/share/applications/mahal.desktop"
