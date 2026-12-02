@@ -3,9 +3,9 @@
 **Éditeur :** Thorinux Systems  
 **Projet :** `ThorinFutDeChene/Mahal` (public, GPL-3.0-only)  
 **Révision :** 2 décembre 2026 — retour de recette n° 001 et exigences complémentaires  
-**Référence de développement :** `2.0.0-rc3-dev10` (lot préparé sur la base de la DEV9 publiée).
+**Référence de développement :** `2.0.0-rc3-dev11` (lot préparé sur la base de la DEV10 publiée).
 
-Ce document complète le cahier des charges existant et rassemble les chantiers de la conversation et du retour de recette n° 001. Les éléments marqués « à développer » ne sont pas inclus dans la DEV10. Les validations logicielles ne remplacent pas la recette matérielle.
+Ce document complète le cahier des charges existant et rassemble les chantiers de la conversation et du retour de recette n° 001. Les éléments marqués « à développer » ne sont pas inclus dans la DEV11. Les validations logicielles ne remplacent pas la recette matérielle.
 
 ## 1. Contraintes permanentes
 
@@ -56,9 +56,22 @@ Ce document complète le cahier des charges existant et rassemble les chantiers 
 - Chaque tâche possède son propre montage et service, et son suivi d’E/S. La lecture simultanée d’une même ISO est permise si les montages/loops partagés sont gérés sans destruction ; la DEV10 ne sait pas encore distinguer tous les loops concurrents. Ne jamais détacher un loop utilisé par une autre tâche ni nettoyer ses ressources. Si un support est déconnecté, ne mettre en échec que la tâche affectée.
 - Limiter la charge agrégée CPU/RAM/E/S. Proposition initiale à valider en recette : deux créations simultanées, limite paramétrable après validation matérielle ; prise en compte de la RAM, du swap, de la pression mémoire et des contrôleurs USB partagés. Les protections mémoire individuelles restent nécessaires ; ajouter une supervision collective et prévenir les pauses simultanées incohérentes. Le débit partagé du contrôleur peut diminuer, sans conclure à une anomalie.
 
+**Ordonnancement intelligent de la mémoire — exigence prioritaire DEV11 :**
+
+- Un ordonnanceur commun à tous les services Mahal arbitre les admissions, les pauses et les reprises selon la RAM disponible (`MemAvailable`), la pression mémoire (PSI), le swap disponible lorsqu’il existe et la consommation des services (cgroups v2). La limite de parallélisme n’est qu’un plafond : le nombre de tâches effectivement actives peut être réduit dynamiquement à une seule si nécessaire. Les protections individuelles restent actives en dernier recours.
+- Si la mémoire devient insuffisante pour continuer plusieurs créations en sécurité, l’ordonnanceur peut demander la pause d’une ou plusieurs tâches afin de poursuivre une autre tâche lorsque les ressources le permettent. Préférer une tâche explicitement marquée prioritaire ; à priorité égale, favoriser la plus ancienne tâche admissible, en tenant compte des phases de finalisation sûres et de la durée d’attente afin d’éviter la famine. Prévoir une commande « Prioritaire » dans chaque onglet ; aucune priorité ne permet de contourner un contrôle de sécurité.
+- La pause est coopérative : arrêt aux points sûrs, synchronisation des écritures nécessaires, persistance du point de reprise et limitation des nouvelles allocations. Ne jamais suspendre arbitrairement un partitionnement, un formatage, une synchronisation, un démontage ou une éjection. Ne pas utiliser un gel brutal du processus comme mécanisme normal de pause. Une tâche conserve sa réservation de disque, même en pause.
+- Une pause ne garantit pas la récupération de RAM : contrôler les ressources réellement libérées avant d’admettre ou d’accélérer une autre tâche. Si le budget reste insuffisant, suspendre les nouvelles admissions et attendre ; conserver les protections d’urgence existantes. Ne pas vider globalement les caches, modifier le swap ou forcer l’arrêt d’un service pour satisfaire une priorité.
+- Prévoir des seuils distincts de pause et de reprise, une période de stabilité et une fréquence de réévaluation bornée pour éviter les oscillations. Reprendre automatiquement les tâches mises en pause par l’ordonnanceur lorsque la mémoire le permet, sans reformater ni relancer la copie depuis zéro ; ne jamais reprendre automatiquement une pause manuelle. Les pauses de planification normales ne doivent pas déclencher le délai d’abandon des pauses d’urgence pour pression mémoire persistante ; les protections d’urgence restent applicables.
+- Les états « En cours », « Pause manuelle », « Pause automatique — protection mémoire », « En attente de ressources », « Prioritaire » (attribut de priorité) et « Reprise automatique » doivent être lisibles par onglet. Le motif, les mesures disponibles, les décisions et la durée des pauses sont journalisés dans les rapports propres à chaque tâche. Distinguer durée active, durée en attente et temps total.
+- L’ordonnanceur fonctionne indépendamment de la fenêtre GTK ; conserver l’état de planification dans un registre système protégé, restaurer les tâches de manière sûre après interruption, sans réactiver les pauses manuelles ni ignorer les verrous et les contrôles d’identité. Si les mesures ou l’ordonnanceur sont indisponibles, interdire les nouvelles admissions concurrentes et revenir à un comportement conservateur.
+- Recette complémentaire : deux tâches sous pression mémoire simulée et réelle, sélection d’une priorité, confirmation que l’autre tâche est mise en pause sans perte de données, reprise automatique après retour à des conditions stables, absence de reprise des pauses manuelles, absence de gel pendant une phase critique, absence de reprise prématurée si la RAM n’a pas été libérée, absence d’oscillations, continuité lorsque GTK est fermé et refus des mises à jour tant que des tâches sont actives ou en pause.
+
 **Recette obligatoire :** deux clés sur la même ISO, deux clés sur des ISO différentes, lancement concurrent sur une même clé refusé, changements de noms de périphériques, retrait imprévu de l’une pendant que l’autre continue, pause/annulation/éjection ciblées, fermeture/réouverture de la fenêtre, interruption et reprise de plusieurs tâches, conservation de tous les journaux, pression mémoire agrégée, blocage des mises à jour et nettoyage indépendant. Les tests simulés ne remplacent pas une recette avec deux supports sauvegardés.
 
-**État DEV10 :** exigence inscrite, non implémentée. Le verrou global reste en vigueur jusqu’à la validation du nouveau moteur.
+**État DEV11 (première implémentation à valider) :** registre système atomique, maximum fixe de deux tâches dans une même session, refus des conflits disque et périphérique USB physique, onglets par tâche, actions par identifiant, services et rapports indépendants. Les commandes de suivi sont communes visuellement mais ciblent exclusivement l’onglet sélectionné. Les tâches actives et les tâches récentes récupérables sont retrouvées au lancement. Les sources ISO et Documents doivent être sur un stockage bloc local non USB vérifiable pour le parallélisme. Le verrou exclusif global demeure pour les benchmarks, les mises à jour et l’éjection manuelle ; l’éjection automatique de chaque création reste indépendante. Pas de rétrogradation manuelle pendant une tâche.
+
+Ordonnanceur coopératif : seuils initiaux de RAM 512 Mio (critique), récupération critique 768 Mio, parallélisme limité sous 1,5 Gio, retour au parallélisme normal à partir de 2 Gio avec stabilité 6 s ; PSI full avg10 3 % (limitation), 10 % (critique), retour à 1 % (normal). Priorité explicite ou tâche admissible la plus ancienne. Acquittement après synchronisation et réservation de l'autorisation de reprise sous verrou. Arrêt propre après 120 s de pause critique persistante. SWAP affiché, consommation cgroup relevée au moment des pauses si disponible ; aucun réglage global. Les seuils restent à calibrer sur matériel. Le réglage du plafond, la politique anti-famine avancée, l'arbitrage tenant compte de la consommation de chaque service, et l'éjection manuelle parallèle restent à développer. La pause manuelle ne s'applique pas au partitionnement/formatage ; elle n'est pas réactivée automatiquement. Aucun test matériel ni GTK dans l'environnement de construction.
 
 ## 2. Référence de recette
 
@@ -165,6 +178,13 @@ Afficher dans l'interface et les rapports :
 - Ajouter un graphique simple lecture/écriture dans le diagnostic et une présentation finale lisible.
 - Refonte ultérieure : Accueil, Forge, Diagnostic, Benchmark, Intégrité, Historique, Rapports, Paramètres ; logo, écran d'accueil, gestion des canaux et export PDF/CSV/JSON.
 
+### Aide contextuelle de l’interface — priorité 2 (RC5)
+
+- Ajouter un petit bouton d'information circulaire « ⓘ » à côté de chaque bouton d'action, dans la fenêtre principale et les modules. Afficher une infobulle courte au survol et une explication plus complète au clic ou au clavier, accessible sans lancer l'action associée.
+- Expliquer la fonction, les prérequis, les conséquences (effacement, écriture, lecture seule, autorisation administrative, retrait) et les cas de blocage. Indiquer clairement pourquoi une action est indisponible lorsque cela est possible.
+- Couvrir les commandes de chaque onglet et les actions globales. Prévoir des libellés accessibles, ne pas déclencher d'opération USB depuis l'aide, ne pas encombrer les boutons et ne pas imposer de confirmation supplémentaire.
+- Cette demande n'est pas prioritaire et ne retarde pas le lot de créations simultanées. Elle reste à implémenter lors de la refonte graphique.
+
 ## 9. Benchmark et historique comparatif — priorité 2
 
 - Conserver le benchmark séquentiel déjà livré (64 Mio, 256 Mio, 1 Gio, 2 Gio ; synchronisations, SHA-256, lecture directe si possible et repli explicite).
@@ -195,14 +215,14 @@ Afficher dans l'interface et les rapports :
 | 2.0.0-rc3-dev7 | Parcours de mise à jour au démarrage | Publiée — recette réelle requise |
 | 2.0.0-rc3-dev8 | Bilan final et chronométrage | Publiée — recette réelle requise |
 | 2.0.0-rc3-dev9 | Surveillance bloc et noyau intégrée, contrôle de capacité explicite | Publiée — recette réelle requise |
-| 2.0.0-rc3-dev10 | Nettoyage ciblé des ressources de fin de tâche | Développée — priorité 1, recette réelle requise |
-| 2.0.0-rc3-dev11 | Créations simultanées, un onglet et un service par clé | À développer — priorité 1 |
+| 2.0.0-rc3-dev10 | Nettoyage ciblé des ressources de fin de tâche | Publiée — recette réelle requise |
+| 2.0.0-rc3-dev11 | Créations simultanées, un onglet et un service par clé, ordonnanceur mémoire à priorités | Première implémentation DEV — recette réelle requise |
 | 2.0.0-rc3-dev12 | Progression détaillée et graphique simple | À développer — priorité 2 |
 | 2.0.0-rc3-dev13 | Petits fichiers, latences, test prolongé | À développer — priorité 2 |
 | 2.0.0-rc3-dev14 | Comparatif par clé/port/FS/méthode | À développer — priorité 2 |
 | 2.0.0-rc3 | Recette consolidée des lots précédents | À valider |
 | 2.0.0-rc4 | F3 et historique avancé | À développer |
-| 2.0.0-rc5 | Refonte graphique, logo, écran d'accueil, exports | À développer |
+| 2.0.0-rc5 | Refonte graphique, aide contextuelle ⓘ, logo, écran d'accueil, exports | À développer — priorité 2 |
 | 2.0.0-rc6 | Sécurité, signature des mises à jour, recette complète | À développer |
 | 2.0.0 STABLE | Première version stable après validation | À valider |
 | 2.1 et suivantes | Images bootables universelles, multiboot, clonage | Évolutions ultérieures |

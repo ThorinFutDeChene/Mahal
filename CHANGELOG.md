@@ -1,3 +1,11 @@
+## 2.0.0-rc3-dev11
+- Isolation des tests loop de la table des montages réelle ; test supplémentaire du partage d’un loop créé par une tâche.
+
+- Deux tâches indépendantes, registre de réservations par disque, contrôle des dépendances de stockage, onglets et commandes par identifiant.
+- Ordonnanceur mémoire coopératif avec priorité explicite, hystérésis, acquittement après synchronisation, temps de pause et protection critique.
+- Exclusion globale des mises à jour, des benchmarks et de l'éjection manuelle ; éjection automatique indépendante. Conservation des checkpoints et des documents, aucune purge globale.
+- 21 tests supplémentaires (224 au total). Recette à deux supports sauvegardés requise. Aide contextuelle ⓘ reportée à RC5 (priorité 2).
+
 ## 2.0.0-rc3-dev10
 
 - Contrôle final des montages de tâche, démontage normal et suppression limitée aux répertoires vides ; refus des montages imbriqués, superposés ou résiduels.

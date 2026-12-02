@@ -2,7 +2,7 @@
 
 Logiciel de Thorinux Systems pour Ubuntu, développé en Python 3 / GTK 3.
 
-**État : développement 2.0.0-rc3-dev10.** Contrôle final et nettoyage ciblé des ressources de chaque tâche, en conservant la surveillance, le bilan, le retrait sécurisé, la reprise, l’archivage et les autres modules. La branche `main` reste réservée aux versions stables après validation.
+**État : développement 2.0.0-rc3-dev11.** Première version du parallélisme : deux tâches USB, onglets, priorité mémoire et registre protégé. Les contrôles de la DEV10 restent intégrés. La branche `main` reste réservée aux versions stables après validation.
 
 ## Périmètre actuel
 
@@ -121,7 +121,15 @@ Le cahier des charges V2 est documenté dans `CAHIER_DES_CHARGES.md`. Mahal cré
 - Avant et après le montage ISO, une observation de l'identité de son fichier (inode et périphérique) et du loop associé est persistée dans `resources.json`. Après démontage, le service attend brièvement la libération normale du loop par le noyau. Aucun `losetup -d` forcé : les associations préexistantes, partagées ou ambiguës sont préservées ; une libération non confirmée est signalée. Le suivi est aussi utilisable lors du nettoyage manuel d'une tâche arrêtée.
 - Après arrêt confirmé du collecteur E/S, les seuls résidus supprimables sont les fichiers atomiques `.state-*` et `.io-*` conformes du répertoire système protégé de la tâche. Aucune suppression de l'ISO, de fichiers de la clé, des checkpoints, des journaux, de l'historique ou des fichiers inconnus. Les liens symboliques et fichiers non conformes sont conservés avec avertissement. Les résidus d'un collecteur non arrêté sont conservés.
 - Le bilan TXT/JSON contient le résultat du nettoyage, des démontages, de l'observation du loop et de l'arrêt de la surveillance. L'intégrité, le retrait sécurisé et le nettoyage sont des résultats distincts. Aucune libération totale de la RAM n'est promise : les indications `posix_fadvise` restent indicatives et le noyau gère son cache. Aucun `drop_caches` global ni `swapoff`.
-- **Créations simultanées (prochain lot prioritaire, RC3-dev11) :** onglet et service indépendants par clé, verrous par disque et exclusion globale des mises à jour, reprise et éjection ciblées, coordination des ressources mémoire et des ISO partagées. La DEV10 conserve volontairement le verrou global et ne permet pas encore plusieurs créations à la fois. Voir le cahier des charges pour les critères de sécurité et de recette.
+## Créations simultanées et ordonnanceur (RC3-dev11)
+
+- Deux créations/reprises/vérifications simultanées au maximum dans une même session utilisateur. Les boutons Créer, Reprendre et Vérifier ouvrent une nouvelle tâche ; un onglet individuel présente ses barres, son état et son retrait. Les commandes de suivi s'appliquent uniquement à l'onglet sélectionné (identifiant explicite pour les actions privilégiées). L'interface retrouve les tâches actives et les tâches récentes après fermeture.
+- Registre de réservations atomique protégé dans `/var/lib/thorinux-cle-usb-v2/active-tasks.json`, contrôle de l'instance noyau et de l'identité, refus des disques et périphériques physiques en conflit, refus si service historique actif ou état inconnu. Pour le parallélisme, les ISO et le dossier Documents doivent être sur un stockage bloc local non USB vérifiable. Aucun détachement forcé des loops partagés. Une même ISO locale peut être utilisée par deux tâches.
+- Les mises à jour, benchmarks et éjections manuelles restent exclusifs jusqu'à l'arrêt des tâches. Chaque création réussie tente toutefois son propre retrait sécurisé, indépendamment de l'autre. Ne pas rétrograder le paquet pendant une tâche.
+- L'ordonnanceur repose sur la RAM disponible et PSI, avec seuils de pause/reprise et acquittement de la synchronisation avant transfert de priorité. En pression limitée, la tâche marquée Prioritaire ou la plus ancienne admissible continue après pause sûre de l'autre. En pression critique, toutes sont protégées ; après 120 s de pression critique persistante, arrêt propre et reprise possible selon le checkpoint. Retour au parallélisme après stabilisation 6 s. Les pauses manuelles ne sont pas levées par l'ordonnanceur.
+- Les seuils initiaux sont 512/768 Mio pour la protection critique, 1,5/2 Gio pour le parallélisme, PSI full avg10 3 %/10 % pour limitation/critique ; retour PSI <= 1 % pour le parallélisme. Le SWAP est affiché et les mesures cgroups disponibles sont relevées lors des pauses, mais ne pilotent pas encore une allocation adaptative par service. MemoryHigh reste une limite souple individuelle. Une pause ne garantit pas la libération de la mémoire. Pas de modification globale du cache ou du SWAP.
+- Les décisions de pause/reprise et les temps de pause par motif sont archivés. Une pause en copie synchronise les écritures, et le partitionnement, le formatage et la finalisation ne sont pas suspendus arbitrairement. Les actions manuelles de pause restent limitées aux phases de copie et vérification. La reprise après interruption reste explicite, sans reformatage, avec revalidation des données.
+- Première implémentation à éprouver : aucun test matériel, systemd réel ou GTK n'a été exécuté dans le conteneur. Le plafond paramétrable, l'éjection manuelle parallèle, la politique anti-famine avancée et l'aide contextuelle circulaire ⓘ (RC5, priorité 2) restent à développer. Tester uniquement sur deux clés sauvegardées.
 
 ## Installation sur Ubuntu MATE
 
@@ -129,7 +137,7 @@ Télécharger le paquet et `SHA256SUMS.txt` depuis la publication GitHub, vérif
 
 ```sh
 sha256sum --check SHA256SUMS.txt
-sudo apt install ./mahal_2.0.0-rc3-dev10_all.deb
+sudo apt install ./mahal_2.0.0-rc3-dev11_all.deb
 mahal --version
 mahal --self-test
 ```
@@ -142,7 +150,7 @@ Lancer ensuite **Mahal** depuis le menu des applications ou avec `mahal` (sans s
 bash build.sh
 ```
 
-La construction exécute les 203 tests unitaires sur fichiers temporaires et simulations (89 moteur, superviseurs, retrait, mesures, capacité et nettoyage, 15 diagnostic, 26 mise à jour et parcours de démarrage, 17 ports USB, 18 benchmark, 22 rapports, 16 surveillance bloc/noyau) avant de générer le paquet dans `dist/`. Aucun disque USB n'est utilisé par ces tests. Le paquet est indépendant de l'architecture CPU, mais le média produit est destiné au démarrage UEFI x86-64.
+La construction exécute les 224 tests unitaires sur fichiers temporaires et simulations (110 moteur, superviseurs, retrait, mesures, capacité, nettoyage et parallélisme, 15 diagnostic, 26 mise à jour et parcours de démarrage, 17 ports USB, 18 benchmark, 22 rapports, 16 surveillance bloc/noyau) avant de générer le paquet dans `dist/`. Aucun disque USB n'est utilisé par ces tests. Le paquet est indépendant de l'architecture CPU, mais le média produit est destiné au démarrage UEFI x86-64.
 
 ## Implantation
 

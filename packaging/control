@@ -1,5 +1,5 @@
 Package: mahal
-Version: 2.0.0~rc3~dev10
+Version: 2.0.0~rc3~dev11
 Section: utils
 Priority: optional
 Architecture: all
@@ -25,4 +25,6 @@ Description: Windows and SCCM USB creator with read-only USB diagnostics
  Live read-only USB block statistics and targeted kernel event monitoring.
  Targeted task resource cleanup checks mountpoints, loop associations
  and abandoned internal temporary files, preserving recovery data.
+ Two USB jobs may run concurrently, with independent tabs and cooperative
+ memory-priority scheduling.
  This is a development preview, not a general-purpose ISO writer.

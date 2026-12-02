@@ -210,7 +210,7 @@ def volume_label(src, files, iso):
     return label or fallback
 
 
-VERSION = '2.0.0-rc3-dev10'
+VERSION = '2.0.0-rc3-dev11'
 # Keep the original root-owned job store and global lock for RC1/RC2 compatibility.
 # Changing it would hide earlier checkpoints and permit concurrent legacy workers.
 BASE = Path('/var/lib/thorinux-cle-usb-v2')
@@ -223,6 +223,11 @@ MEMORY_TIMEOUT = 120
 PSI_LIMIT = 10.0
 PSI_RECOVER = 2.0
 MIN_RECOVER = 768 * 2**20
+MAX_PARALLEL = 2
+UNIT_PREFIX = 'thorinux-cle-usb-v2-'
+INACTIVE_UNITS = {'inactive', 'failed'}
+PARALLEL_LIMIT = 1536 * 2**20
+PARALLEL_RECOVER = 2 * 2**30
 TERMINAL = {'success', 'error', 'cancelled', 'interrupted'}
 stop_requested = False
 
@@ -249,6 +254,21 @@ def memory_pressure():
     except (OSError, ValueError, StopIteration):
         pass
     return None
+
+
+def current_cgroup_memory():
+    try:
+        entry = next(line[3:] for line in Path('/proc/self/cgroup').read_text().splitlines() if line.startswith('0::'))
+        path = (Path('/sys/fs/cgroup') / entry.lstrip('/')).resolve()
+        if Path('/sys/fs/cgroup') not in path.parents and path != Path('/sys/fs/cgroup'):
+            return {}
+        values = {}
+        for name in ('memory.current','memory.swap.current'):
+            with contextlib.suppress(OSError,ValueError):
+                values[name] = int((path/name).read_text().strip())
+        return values
+    except (OSError,ValueError,StopIteration):
+        return {}
 
 
 def memory_high():
@@ -454,6 +474,9 @@ class SessionMetrics:
                            divergent_files_observed=0, extra_entries_observed=0,
                            resume_missing_files=0, resume_divergent_files=0)
         self.sync_seconds = 0.0
+        self.pause_since = None
+        self.pause_reason = None
+        self.pause_times = {}
         self.sync_active = 0
         self.final_sync_active = False
         self.final_sync_seconds = None
@@ -486,8 +509,16 @@ class SessionMetrics:
             self.sync_seconds += max(0.0, self.clock() - start)
             self.sync_active -= 1
 
+    def mark_pause(self, reason=None):
+        now = self.clock()
+        if self.pause_since is not None:
+            self.pause_times[self.pause_reason] = self.pause_times.get(self.pause_reason,0.0) + max(0.0,now-self.pause_since)
+        self.pause_since = now if reason else None
+        self.pause_reason = reason
+
     def finish(self):
         if self.ended is None:
+            self.mark_pause()
             self.switch('finished')
             self.end_clock = self.since
             self.ended = self.wall()
@@ -501,10 +532,15 @@ class SessionMetrics:
         verify = phases.get('verify')
         counts = dict(self.counts)
         seconds = max(0.0, now - self.origin)
+        pauses = dict(self.pause_times)
+        if self.pause_since is not None:
+            pauses[self.pause_reason] = pauses.get(self.pause_reason,0.0)+max(0.0,now-self.pause_since)
+        wait = sum(pauses.values())
         def rate(n, duration):
             return n / duration if duration and duration > 0 else None
         return dict(schema=1, started=self.started, ended=self.ended, elapsed_seconds=seconds,
                     active_phase=self.phase, phases_seconds=phases, counts=counts,
+                    pause_seconds=wait,pause_seconds_by_reason=pauses,elapsed_excluding_pauses_seconds=max(0.0,seconds-wait),
                     sync_seconds=self.sync_seconds, sync_calls=self.sync_calls, sync_failures=self.sync_failures,
                     periodic_sync_seconds=max(0.0, self.sync_seconds - (self.final_sync_seconds or 0.0)),
                     final_sync_seconds=self.final_sync_seconds, final_sync_success=self.final_sync_success,
@@ -639,6 +675,10 @@ def task_summary(state):
              'Éjection : ' + val((state.get('removal') or {}).get('status')),
              'Méthode : ' + val(state.get('verification_method')), 'Démarrage UEFI / Secure Boot : à tester sur la cible.',
              'Dernier état : ' + val(state.get('message'))]
+    if 'pause_seconds' in m:
+        lines += ['', 'ORDONNANCEMENT MÉMOIRE', 'Pauses acquittées : ' + duration(m['pause_seconds']),
+                  'Temps écoulé hors pauses : ' + duration(m['elapsed_excluding_pauses_seconds']),
+                  *[reason + ' : ' + duration(value) for reason,value in m.get('pause_seconds_by_reason',{}).items()]]
     cleanup = state.get('resource_cleanup')
     if cleanup:
         temps = cleanup['temporary']
@@ -763,6 +803,8 @@ class Guard:
         self.last_check = 0.0
         self.pressure_count = 0
         self.mount_check = None
+        self.coordinated = False
+        self.pause_flush = None
 
     def cancel(self):
         if stop_requested or (self.job / 'cancel').exists():
@@ -776,6 +818,8 @@ class Guard:
         self.last_check = now
         if self.mount_check:
             self.mount_check()
+        if self.coordinated:
+            return self.check_coordinated(flush)
         available = meminfo().get('MemAvailable', MIN_RECOVER)
         psi = memory_pressure()
         self.pressure_count = self.pressure_count + 1 if psi is not None and psi >= PSI_LIMIT else 0
@@ -810,6 +854,54 @@ class Guard:
                 self.reporter.emit(phase, percent, detail, status='paused', force=True)
                 last_manual = manual
             time.sleep(2)
+
+
+    def check_coordinated(self, flush):
+        def decision():
+            return coordinated_reason(self.job, meminfo().get('MemAvailable',0), memory_pressure())
+        reason = decision()
+        if reason == 'run':
+            return
+        # A pause is acknowledged only AFTER the caller has synchronized its writes.
+        if flush or self.pause_flush:
+            (flush or self.pause_flush)()
+        phase, percent = self.reporter.state['phase'], self.reporter.state['percent']
+        old_message = self.reporter.state['message']
+        messages = {'manual':'Pause demandée.',
+                    'critical':'Pause mémoire critique — toutes les tâches sont protégées.',
+                    'priority':'Pause automatique — une autre clé est prioritaire.',
+                    'handover':'Attente du point sûr de l’autre tâche avant reprise.'}
+        previous = None
+        critical_since = None
+        while True:
+            self.cancel()
+            if self.mount_check:
+                self.mount_check()
+            if reason == 'run':
+                if self.reporter.metrics:
+                    self.reporter.metrics.mark_pause()
+                self.reporter.emit(phase,percent,'Reprise : '+old_message,force=True,pause_reason=None)
+                return
+            if reason != previous:
+                memory = meminfo()
+                available = memory.get('MemAvailable')
+                psi = memory_pressure()
+                cg = current_cgroup_memory()
+                if self.reporter.metrics:
+                    self.reporter.metrics.mark_pause(reason)
+                self.reporter.emit(phase,percent,messages[reason] + f' RAM disponible : {gib(available) if available is not None else "indisponible"} ; PSI : {psi if psi is not None else "indisponible"}.',status='paused',force=True,pause_reason=reason,
+                    pause_memory={'available_bytes':available,'swap_free_bytes':memory.get('SwapFree'),'psi_full_avg10':psi,'service_cgroup':cg})
+                acknowledge_pause(self.job.name)
+                previous = reason
+            if reason == 'critical':
+                if critical_since is None:
+                    critical_since = time.monotonic()
+                if time.monotonic()-critical_since >= MEMORY_TIMEOUT:
+                    fail('Pression mémoire critique persistante. Arrêt propre ; reprise possible.')
+            else:
+                critical_since = None
+            time.sleep(2)
+            reason = decision()
 
 
 def advise(f, offset=0, length=0, sequential=False):
@@ -1233,8 +1325,16 @@ def check_loop_release(job, timeout=3):
         deadline = time.monotonic() + timeout
         while True:
             current = loop_inventory(record['iso_identity'])
+            if mounted is not None and mounted.get('diskseq'):
+                own = [r for r in current if loop_key(r) == loop_key(mounted)]
+                ambiguous = any(r['device']==mounted['device'] and not r.get('diskseq') for r in current)
+                if not own and not ambiguous:
+                    return {'status':'released', 'message':'Instance loop de cette tâche libérée après démontage.', 'loop':mounted}
+                if own and not mount_entries(job/'iso'):
+                    lines = Path('/proc/self/mountinfo').read_text(errors='surrogateescape').splitlines()
+                    if any(len(line.split()) > 4 and line.split()[2] == mounted['device'] for line in lines):
+                        return {'status':'shared','message':'Loop ISO encore utilisé par un autre montage ; conservé.', 'loop':mounted}
             remaining = [r for r in current if loop_key(r) not in baseline]
-            # Never mistake a loop with an unreadable sequence for release.
             if not remaining:
                 if shared:
                     return {'status':'shared', 'message':'Loop préexistant réutilisé ; non détaché par Mahal.', 'loop':mounted}
@@ -1378,9 +1478,17 @@ def perform(job, config, report, guard):
     checkpoint_save(job, cp, config['gid'])
     metrics.switch('inventory')
     report.emit(1, 9, 'Empreinte ISO enregistrée ; montage en lecture seule.', force=True)
-    resources = record_loop_before(job, config['iso_identity'])
-    cmd('mount', '-o', 'loop,ro,nosuid,nodev,noexec', iso, src)
-    record_loop_after(job, resources)
+    if config.get('coordinated'):
+        fd = os.open(BASE/'loop.lock',os.O_CREAT|os.O_RDWR|os.O_NOFOLLOW,0o600)
+        with os.fdopen(fd,'a') as loop_lock:
+            fcntl.flock(loop_lock,fcntl.LOCK_EX)
+            resources = record_loop_before(job, config['iso_identity'])
+            cmd('mount', '-o', 'loop,ro,nosuid,nodev,noexec', iso, src)
+            record_loop_after(job, resources)
+    else:
+        resources = record_loop_before(job, config['iso_identity'])
+        cmd('mount', '-o', 'loop,ro,nosuid,nodev,noexec', iso, src)
+        record_loop_after(job, resources)
     report.emit(1, 10, 'Inventaire et contrôle FAT32 / UEFI.', force=True)
     dirs, files = inventory(src, guard, lambda n, d: report.emit(
         1, 10, f'Inventaire : {n} fichiers, {d} dossiers recensés.'))
@@ -1496,6 +1604,11 @@ def perform(job, config, report, guard):
     cmd('mount', '-o', ('ro' if mode == 'verify' else 'rw') + ',nosuid,nodev,noexec,umask=077', part, dst)
     mount_check()
     guard.mount_check = mount_check
+    if mode != 'verify':
+        def pause_flush():
+            mount_check()
+            cmd('sync', '-f', dst)
+        guard.pause_flush = pause_flush
     if mode == 'create':
         free = shutil.disk_usage(dst).free
         metrics.metadata['capacity_free_after_format_bytes'] = free
@@ -1508,6 +1621,7 @@ def perform(job, config, report, guard):
         checkpoint_save(job, cp, config['gid'])
         guard.cancel()
         guard.mount_check = None
+        guard.pause_flush = None
         cmd('umount', '--', dst)
         disk = current_disk(expected, user)
         p = partition(disk, part)
@@ -1781,6 +1895,7 @@ def service_worker(job):
     report = Reporter(job, config)
     report.begin_session(config)
     guard = Guard(job, report)
+    guard.coordinated = bool(config.get('coordinated'))
     global stop_requested
 
     def terminate(*_):
@@ -1852,13 +1967,304 @@ def prepare_launch(uid):
     return gid
 
 
+def job_by_id(uid, ident):
+    if not isinstance(ident, str) or not re.fullmatch(r'[0-9a-f]{32}', ident):
+        fail('Identifiant de tâche invalide.')
+    job = user_dir(uid) / ident
+    if not job.is_dir():
+        fail('Tâche absente ou inaccessible.')
+    return job
+
+
+def registry_entries():
+    """Immutable atomic public index; no untrusted disk or file paths."""
+    path = BASE / 'active-tasks.json'
+    try:
+        data = read_json(path)
+    except FileNotFoundError:
+        return []
+    if data.get('schema') != 1 or not isinstance(data.get('tasks'), list):
+        fail('Registre des tâches illisible ; aucune nouvelle opération autorisée.')
+    rows = data['tasks']
+    seen = set()
+    for r in rows:
+        if not isinstance(r,dict):
+            fail('Registre des tâches invalide.')
+        if (not isinstance(r.get('id'), str) or not re.fullmatch(r'[0-9a-f]{32}', r['id'])
+                or type(r.get('uid')) is not int or r['uid'] <= 0
+                or r.get('unit') != UNIT_PREFIX + r['id'] + '.service'
+                or not isinstance(r.get('started'), (int, float)) or r['id'] in seen):
+            fail('Registre des tâches invalide.')
+        seen.add(r['id'])
+    return rows
+
+
+def active_entries(rows=None, state_fn=None):
+    state_fn = state_fn or unit_state
+    return [dict(r, service=state_fn(r['unit'])) for r in (registry_entries() if rows is None else rows)]
+
+
+def live_entries(rows=None, state_fn=None):
+    return [r for r in active_entries(rows, state_fn) if r['service'] not in INACTIVE_UNITS]
+
+
+
+def user_jobs(uid, recent=20):
+    """Read-only tab inventory: recent tasks plus all active reservations."""
+    root = user_dir(uid)
+    try:
+        directories = [p for p in root.iterdir() if re.fullmatch(r'[0-9a-f]{32}',p.name) and (p/'state.json').is_file()]
+    except FileNotFoundError:
+        directories = []
+    directories.sort(key=lambda p: (p/'state.json').stat().st_mtime,reverse=True)
+    result = {p.name:p for p in directories[:recent]}
+    for r in registry_entries():
+        if r['uid']==uid:
+            result[r['id']] = root/r['id']
+    latest = latest_job(uid)
+    if latest:
+        result[latest.name] = latest
+    return list(result.values())
+
+
+def legacy_busy(known):
+    # The single-task pointer is retained for old versions. A live legacy
+    # service not yet registered is incompatible with parallel operation.
+    try:
+        unit = read_json(BASE / 'active.json')['unit']
+    except FileNotFoundError:
+        return False
+    return unit not in known and unit_state(unit) not in INACTIVE_UNITS
+
+
 def ensure_idle():
-    active_file = BASE / 'active.json'
-    if active_file.exists():
-        previous = read_json(active_file)
-        state = unit_state(previous['unit'])
-        if state not in ('inactive', 'failed'):
-            fail(f'Une tâche V2 est active ou son état est indéterminé ({state}).')
+    rows = registry_entries()
+    if live_entries(rows) or legacy_busy({r['unit'] for r in rows}):
+        fail('Une tâche Mahal est active ou son état est indéterminé.')
+
+
+def disk_conflict(first, second):
+    # Replug and /dev name reuse are conservatively considered conflicts
+    # while the original task is still alive.
+    for key in ('path', 'major_minor', 'sysfs', 'diskseq'):
+        if first.get(key) and first.get(key) == second.get(key):
+            return True
+    if first.get('serial') and first.get('serial') == second.get('serial'):
+        return True
+    return False
+
+
+def usb_parent(disk):
+    physical = Path(disk['sysfs'])
+    for parent in physical.parents:
+        try:
+            if 'DEVTYPE=usb_device' in (parent / 'uevent').read_text().splitlines():
+                return str(parent)
+        except FileNotFoundError:
+            continue
+    fail('Périphérique USB physique non identifié ; parallélisme refusé.')
+
+
+def local_block_path(path):
+    """Conservative parallel-mode policy: positively identify local non-USB backing.
+
+    Resolve direct block storage and device-mapper slaves. Ambiguous FUSE,
+    network, overlay, loop or multi-device filesystems are not admitted to
+    parallel mode. This does not change the single-task engine.
+    """
+    path = Path(path).resolve(strict=True)
+    dev = path.stat().st_dev
+    # Require a known block-backed filesystem and inspect all backing devices.
+    mount_type = None
+    longest = -1
+    for line in Path('/proc/self/mountinfo').read_text(errors='surrogateescape').splitlines():
+        fields = line.split(' ')
+        sep = fields.index('-')
+        location = re.sub(r'\\([0-7]{3})', lambda m: chr(int(m.group(1), 8)), fields[4])
+        if (str(path) == location or str(path).startswith(location.rstrip('/') + '/')) and len(location) >= longest:
+            longest = len(location)
+            mount_type = fields[sep+1]
+    if mount_type not in ('ext2','ext3','ext4','xfs','f2fs','vfat','exfat','ntfs3'):
+        fail('Source ou Documents sur un montage non vérifiable en mode parallèle : ' + str(path))
+    visited = set()
+    def walk_back(node):
+        real = node.resolve(strict=True)
+        if real in visited:
+            return
+        visited.add(real)
+        if any(re.fullmatch(r'usb\d+', part) for part in real.parts):
+            fail('Source ISO ou Documents sur un disque USB : parallélisme refusé.')
+        if (real / 'partition').exists():
+            walk_back(real.parent)
+            return
+        slaves = real / 'slaves'
+        children = list(slaves.iterdir()) if slaves.is_dir() else []
+        if children:
+            for child in children:
+                walk_back(child)
+        elif '/virtual/' in str(real) or real.name.startswith(('loop','ram','zram')):
+            fail('Stockage virtuel non vérifiable en mode parallèle : ' + str(path))
+    walk_back(Path('/sys/dev/block') / f'{os.major(dev)}:{os.minor(dev)}')
+    return True
+
+
+def documents_for_uid(uid):
+    entry = pwd.getpwuid(uid)
+    result = subprocess.run(['/usr/bin/setpriv','--reuid='+str(uid),'--regid='+str(entry.pw_gid),
+        '--init-groups','--no-new-privs','--inh-caps=-all','--ambient-caps=-all',
+        '--bounding-set=-all','--reset-env','/usr/bin/xdg-user-dir','DOCUMENTS'],
+        capture_output=True,text=True,timeout=5,check=True)
+    path = Path(result.stdout.strip()) / 'Mahal'
+    if not path.is_absolute():
+        fail('Dossier Documents non vérifiable.')
+    while not path.exists() and path != path.parent:
+        path = path.parent
+    return path
+
+
+def parallel_sources(config):
+    local_block_path(config['iso'])
+    local_block_path(documents_for_uid(config['uid']))
+
+
+def admit_task(config, disk):
+    """Called under launch.lock before publishing a reservation or running systemd."""
+    rows = registry_entries()
+    if legacy_busy({r['unit'] for r in rows}):
+        fail('Une tâche antérieure à DEV11 est encore active ; attendre sa fin.')
+    live = live_entries(rows)
+    if any(r['service'] not in ('active','activating','reloading','deactivating') for r in live):
+        fail('État indéterminé d’un service Mahal ; lancement refusé.')
+    if live and any(r['uid'] != config['uid'] for r in live):
+        fail('Parallélisme réservé à une seule session utilisateur.')
+    if live:
+        m, psi = meminfo(), memory_pressure()
+        if 'MemAvailable' not in m or psi is None:
+            fail('Mesures mémoire indisponibles ; nouvelle tâche parallèle refusée.')
+        if m['MemAvailable'] < MIN_RECOVER or psi >= PSI_LIMIT:
+            fail('Pression mémoire critique ; nouvelle tâche refusée.')
+    if len(live) >= MAX_PARALLEL:
+        fail('Deux tâches Mahal sont déjà actives. Terminez-en une avant un nouveau lancement.')
+    expected = config['disk']
+    for r in live:
+        old = read_json(job_by_id(r['uid'], r['id']) / 'config.json')
+        if disk_conflict(old['disk'], expected):
+            fail('Cette clé USB est déjà réservée par une tâche Mahal.')
+        if not old['disk'].get('diskseq') or not expected.get('diskseq'):
+            fail('Identifiant d’instance USB manquant ; parallélisme refusé.')
+        if usb_parent(old['disk']) == usb_parent(expected):
+            fail('Même périphérique USB physique ; parallélisme refusé.')
+        # Never destroy the ISO or report storage of another active job.
+        parallel_sources(old)
+    if live:
+        parallel_sources(config)
+        no_active_swap(disk)
+    return [{k:r[k] for k in ('id','uid','unit','started')} for r in live]
+
+
+def preferred_task():
+    try:
+        ident = read_json(BASE / 'priority.json').get('id')
+        return ident if isinstance(ident,str) and re.fullmatch(r'[0-9a-f]{32}', ident) else None
+    except (OSError,ValueError,TypeError):
+        return None
+
+
+def schedule_policy(rows, available, psi, previous, preferred, now=None):
+    """Pure policy, independent of GTK and systemd. Paused is a safe-point ACK."""
+    now = time.monotonic() if now is None else now
+    severe = available < MIN_MEMORY or (psi is not None and psi >= PSI_LIMIT)
+    if previous.get('level') == 'critical' and (available < MIN_RECOVER or (psi is not None and psi > PSI_RECOVER)):
+        severe = True
+    limited = available < PARALLEL_LIMIT or (psi is not None and psi >= 3.0)
+    if previous.get('level') in ('limited','critical') and (available < PARALLEL_RECOVER or (psi is not None and psi > 1.0)):
+        limited = True
+    healthy_since = None
+    if not severe and not limited and previous.get('level') in ('limited','critical'):
+        healthy_since = previous.get('healthy_since')
+        if healthy_since is None:
+            healthy_since = now
+        if now - healthy_since < 6.0:
+            limited = True
+        else:
+            healthy_since = None
+    level = 'critical' if severe else 'limited' if limited else 'normal'
+    eligible = sorted((r for r in rows if not r['manual'] and not r['cancel'] and not r['terminal']),
+                      key=lambda r:(r['started'],r['id']))
+    ids = {r['id'] for r in eligible}
+    winner = preferred if preferred in ids else (eligible[0]['id'] if eligible else None)
+    reasons = {}
+    for row in rows:
+        ident = row['id']
+        if row['cancel'] or row['terminal']:
+            reason = 'run'
+        elif row['manual']:
+            reason = 'manual'
+        elif severe:
+            reason = 'critical'
+        elif level == 'limited' and ident != winner:
+            reason = 'priority'
+        elif level == 'limited' and any(r['id'] != ident and not r['terminal'] and not r['paused'] for r in rows):
+            # The other service must reach a safe point or finish its critical phase.
+            reason = 'handover'
+        else:
+            reason = 'run'
+        reasons[ident] = reason
+    return {'level':level, 'winner':winner if level != 'normal' else None,'healthy_since':healthy_since}, reasons
+
+
+@contextlib.contextmanager
+def scheduler_lock():
+    fd = os.open(BASE / 'scheduler.lock', os.O_CREAT|os.O_RDWR|os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd,'a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def scheduler_state():
+    try:
+        value = read_json(BASE/'scheduler.json')
+    except FileNotFoundError:
+        return {}
+    if value.get('boot_id') != boot_id():
+        return {}
+    if value.get('level') not in ('normal','limited','critical') or not isinstance(value.get('grants'),list):
+        fail('État ordonnanceur invalide.')
+    return value
+
+
+def acknowledge_pause(ident):
+    with scheduler_lock():
+        previous = scheduler_state()
+        if ident in previous.get('grants', []):
+            previous['grants'] = [i for i in previous['grants'] if i != ident]
+            atomic_json(BASE/'scheduler.json',previous,0o644)
+
+
+def coordinated_reason(job, available, psi):
+    """Workers elect the same winner under a short root-only scheduler lock."""
+    with scheduler_lock():
+        previous = scheduler_state()
+        grants = set(previous.get('grants', []))
+        rows = []
+        for r in live_entries():
+            other = job_by_id(r['uid'], r['id'])
+            st = read_json(other / 'state.json')
+            rows.append(dict(id=r['id'],started=r['started'],
+                manual=st.get('phase') in (2,3) and (other/'pause').exists(),
+                cancel=(other/'cancel').exists(),terminal=False,
+                paused=st.get('status') == 'paused' and r['id'] not in grants))
+        ids = {r['id'] for r in rows}
+        if job.name not in ids:
+            fail('Réservation de tâche absente ; arrêt prudent.')
+        decision, reasons = schedule_policy(rows,available,psi,previous,preferred_task())
+        grants &= ids
+        if reasons[job.name] == 'run':
+            grants.add(job.name)
+        decision.update(boot_id=boot_id(),grants=sorted(grants))
+        if decision != previous:
+            atomic_json(BASE/'scheduler.json',decision,0o644)
+        return reasons[job.name]
 
 
 def launch_locked(config, previous_checkpoint=None):
@@ -1866,7 +2272,9 @@ def launch_locked(config, previous_checkpoint=None):
     ident = uuid.uuid4().hex
     unit = 'thorinux-cle-usb-v2-' + ident + '.service'
     config['unit'] = unit
-    ensure_selected(config)
+    disk, _, _ = ensure_selected(config)
+    reservations = admit_task(config, disk)
+    config['coordinated'] = True
     job = user_dir(uid) / ident
     protected_dir(job, 0o750, gid)
     atomic_json(job / 'config.json', config)
@@ -1890,7 +2298,11 @@ def launch_locked(config, previous_checkpoint=None):
         os.fsync(f.fileno())
     os.replace(pointer, user_dir(uid) / 'latest')
     fsync_dir(user_dir(uid))
-    atomic_json(BASE / 'active.json', {'unit': unit})
+    # Publish before systemd-run, while launch.lock excludes other launchers.
+    # A missing unit after a crash is not a running reservation.
+    reservations.append({'id':ident,'uid':uid,'unit':unit,'started':time.time()})
+    atomic_json(BASE / 'active-tasks.json', {'schema':1,'tasks':reservations}, 0o644)
+    atomic_json(BASE / 'active.json', {'unit': reservations[0]['unit']})
     try:
         cmd('systemd-run', '--unit=' + unit, '--property=Type=exec',
             '--property=Nice=10', '--property=MemoryAccounting=yes',
@@ -1900,6 +2312,7 @@ def launch_locked(config, previous_checkpoint=None):
     except Exception as exc:
         report.finish('error', str(exc))
         raise
+    print(json.dumps({'job_id': ident}), flush=True)
 
 
 def launch(mode, iso_name, expected_json, selected_major, selected_uuid):
@@ -1909,10 +2322,11 @@ def launch(mode, iso_name, expected_json, selected_major, selected_uuid):
     gid = prepare_launch(uid)
     with (BASE / 'launch.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        ensure_idle()
         previous_job = latest_job(uid)
-        if previous_job and any(mount_entries(previous_job / name) for name in ('iso', 'usb')):
-            fail('La tâche précédente laisse des montages actifs. Utilise Nettoyer la dernière tâche.')
+        if previous_job:
+            previous_state = read_json(previous_job / 'state.json')
+            if unit_state(previous_state['unit']) in INACTIVE_UNITS and any(mount_entries(previous_job / name) for name in ('iso', 'usb')):
+                fail('La tâche précédente laisse des montages résiduels. Utilise Nettoyer cette tâche.')
         iso = Path(iso_name).resolve(strict=True)
         if iso.suffix.lower() != '.iso':
             fail('Sélectionne une image ISO.')
@@ -1927,10 +2341,7 @@ def recover_latest(ident):
     gid = prepare_launch(uid)
     with (BASE / 'launch.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        ensure_idle()
-        job = latest_job(uid)
-        if not job or job.name != ident:
-            fail('La dernière tâche a changé depuis la proposition de reprise.')
+        job = job_by_id(uid, ident)
         old = read_json(job / 'config.json')
         state = read_json(job / 'state.json')
         if old['uid'] != uid or unit_state(old['unit']) not in ('inactive', 'failed'):
@@ -1969,17 +2380,19 @@ def recover_latest(ident):
         launch_locked(config, cp)
 
 
-def control(action):
+def control(action, ident=None):
     uid = auth_uid()
     if not BASE.exists():
         fail('Aucune tâche précédente.')
     with (BASE / 'launch.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        return control_locked(action, uid)
+        return control_locked(action, uid, ident)
 
 
-def control_locked(action, uid):
-    job = latest_job(uid)
+def control_locked(action, uid, ident=None):
+    if ident is None and len(live_entries()) > 1:
+        fail('Plusieurs tâches actives : identifiant explicite obligatoire.')
+    job = job_by_id(uid, ident) if ident else latest_job(uid)
     if not job:
         fail('Aucune tâche précédente.')
     config = read_json(job / 'config.json')
@@ -1988,7 +2401,13 @@ def control_locked(action, uid):
     state = unit_state(config['unit'])
     if action in ('cancel', 'pause') and (read_json(job / 'state.json').get('removal') or {}).get('status') in ('running', 'confirmed'):
         fail('Finalisation en cours ou terminée : ne pas interrompre le retrait sécurisé.')
-    if action == 'cancel':
+    if action == 'priority':
+        if state not in ('active', 'activating', 'reloading'):
+            fail('Aucune tâche active à prioriser.')
+        if not any(r['id'] == job.name and r['uid'] == uid for r in registry_entries()):
+            fail('Tâche antérieure au parallélisme.')
+        atomic_json(BASE / 'priority.json', {'id': None if preferred_task() == job.name else job.name}, 0o644)
+    elif action == 'cancel':
         if state not in ('active', 'activating', 'reloading'):
             fail('Aucune tâche active à annuler.')
         (job / 'cancel').touch(mode=0o600)
@@ -2233,7 +2652,7 @@ def gui_main(abnormal, log_event):
     user = pwd.getpwuid(uid).pw_name
     window = Gtk.Window(title=f'Mahal — USB Forge & Diagnostics {VERSION}')
     window.set_icon_name('mahal')
-    window.set_default_size(850, 580)
+    window.set_default_size(1030, 660)
     window.set_border_width(18)
     box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
     window.add(box)
@@ -2257,36 +2676,64 @@ def gui_main(abnormal, log_event):
     benchmark_button = Gtk.Button(label='Benchmark USB')
     recovery_box.pack_start(benchmark_button, True, True, 0)
     box.pack_start(recovery_box, False, False, 0)
-    recover_button = Gtk.Button(label='Reprendre la dernière tâche')
+    recover_button = Gtk.Button(label='Reprendre cette tâche')
     journal_button = Gtk.Button(label='Consulter le journal')
     recovery_box.pack_start(recover_button, True, True, 0)
     recovery_box.pack_start(journal_button, True, True, 0)
-    bars = []
-    for title in ('1. Préparation', '2. Copie / reprise', '3. Vérification SHA-256'):
-        box.pack_start(Gtk.Label(label=title, xalign=0), False, False, 0)
-        b = Gtk.ProgressBar(show_text=True)
-        b.set_text('0 %')
-        bars.append(b)
-        box.pack_start(b, False, False, 0)
-    info = Gtk.Label(label='Sélectionne une opération.', xalign=0)
-    info.set_line_wrap(True)
-    info.set_selectable(True)
-    box.pack_start(info, True, True, 0)
-    removal_info = Gtk.Label(xalign=0)
-    removal_info.set_line_wrap(True)
-    removal_info.set_selectable(True)
-    manual_removal = None
-    manual_ejecting = False
-    box.pack_start(removal_info, False, False, 0)
+    notebook = Gtk.Notebook()
+    notebook.set_scrollable(True)
+    box.pack_start(notebook, True, True, 0)
+    pages = {}
+    def add_page(ident, label):
+        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=7)
+        page.set_border_width(10)
+        tab = Gtk.Label(label=label)
+        bars = []
+        for title in ('1. Préparation', '2. Copie / reprise', '3. Vérification SHA-256'):
+            page.pack_start(Gtk.Label(label=title, xalign=0), False, False, 0)
+            b = Gtk.ProgressBar(show_text=True)
+            b.set_text('0 %')
+            bars.append(b)
+            page.pack_start(b, False, False, 0)
+        info = Gtk.Label(label='Choisis Créer, Reprendre ou Vérifier pour ouvrir un nouvel onglet.', xalign=0)
+        info.set_line_wrap(True)
+        info.set_selectable(True)
+        page.pack_start(info, True, True, 0)
+        removal = Gtk.Label(xalign=0)
+        removal.set_line_wrap(True)
+        removal.set_selectable(True)
+        page.pack_start(removal, False, False, 0)
+        notebook.append_page(page, tab)
+        pages[ident] = dict(page=page, tab=tab, bars=bars, info=info, removal=removal)
+        page.show_all()
+        return pages[ident]
+    add_page(None, '+ Nouvelle tâche')
+    def selected_id():
+        page = notebook.get_nth_page(notebook.get_current_page())
+        return next((ident for ident, data in pages.items() if data['page'] == page), None)
+    def selected_job():
+        ident = selected_id()
+        return user_dir(uid)/ident if ident else None
+    def select_id(ident):
+        if ident in pages:
+            notebook.set_current_page(notebook.page_num(pages[ident]['page']))
     controls = Gtk.Box(spacing=8)
     box.pack_end(controls, False, False, 0)
     pause = Gtk.Button(label='Pause / reprendre')
     cancel = Gtk.Button(label='Annuler proprement')
-    clean = Gtk.Button(label='Nettoyer la dernière tâche')
+    clean = Gtk.Button(label='Nettoyer cette tâche')
+    priority = Gtk.Button(label='Prioritaire')
     eject_button = Gtk.Button(label='Éjecter la clé USB')
-    close = Gtk.Button(label='Fermer (service indépendant)')
-    for b in (pause, cancel, clean, eject_button, close):
+    close = Gtk.Button(label='Fermer Mahal')
+    for b in (pause, cancel, clean, priority, eject_button, close):
         controls.pack_start(b, True, True, 0)
+    manual_results = {}
+    manual_ejecting = False
+    manual_ejecting_for = None
+    refreshing = False
+    initialized_tabs = False
+    task_count = 0
+    global_busy = False
     launching = False
     restart_required = False
     update_candidate = None
@@ -2350,8 +2797,7 @@ def gui_main(abnormal, log_event):
                     errors += reports.reconcile_user(root)
                     errors += reports.reconcile_engine(uid, unit_state, root)
                 else:
-                    job = latest_job(uid)
-                    if job:
+                    for job in user_jobs(uid, recent=2):
                         reports.engine_sync(job, root=root, unit_state=unit_state)
             except Exception as exc:
                 errors.append(str(exc))
@@ -2396,18 +2842,21 @@ def gui_main(abnormal, log_event):
         d.destroy()
         return value
 
-    def finished(error):
+    def finished(error, new_id=None):
         nonlocal launching
         launching = False
         if error:
             dialog('Action refusée ou interrompue', error, Gtk.MessageType.ERROR)
         refresh()
+        if new_id:
+            select_id(new_id)
+            refresh()
         return False
 
     def invoke(args):
-        nonlocal launching, manual_removal
+        nonlocal launching
         if args[0] in ('--launch', '--recover'):
-            manual_removal = None
+            manual_results.pop(None, None)
         if launching:
             return
         launching = True
@@ -2415,6 +2864,7 @@ def gui_main(abnormal, log_event):
 
         def thread():
             previous_job = None
+            new_id = None
             try:
                 if args[0] == '--launch':
                     previous_job = latest_job(uid)
@@ -2422,6 +2872,14 @@ def gui_main(abnormal, log_event):
                                          str(Path(__file__).resolve()), *args],
                                         capture_output=True, text=True, errors='replace')
                 error = (result.stdout + result.stderr).strip() or f'Code {result.returncode}' if result.returncode else None
+                if not error and args[0] in ('--launch', '--recover'):
+                    for line in result.stdout.splitlines():
+                        try:
+                            candidate = json.loads(line).get('job_id')
+                            if isinstance(candidate,str) and re.fullmatch(r'[0-9a-f]{32}',candidate):
+                                new_id = candidate
+                        except (ValueError,TypeError,AttributeError):
+                            pass
             except Exception as exc:
                 error = str(exc)
             if error and args[0] == '--launch':
@@ -2433,11 +2891,12 @@ def gui_main(abnormal, log_event):
                         op.event(error, 'error')
                 except Exception as exc:
                     error += '\nRapport non enregistré : ' + str(exc)
-            GLib.idle_add(finished, error)
+            GLib.idle_add(finished, error, new_id)
         threading.Thread(target=thread, daemon=True).start()
 
     def start(mode):
-        if update_flow.blocked:
+        refresh()
+        if update_flow.blocked or launching or task_count >= MAX_PARALLEL:
             return
         try:
             missing = [x for x in DEPS if not shutil.which(x)]
@@ -2451,6 +2910,14 @@ def gui_main(abnormal, log_event):
             if not folder:
                 return
             disk, node, _ = selected_disk(folder, user)
+            for reservation in live_entries():
+                if reservation['uid'] != uid:
+                    fail('Une autre session utilise Mahal.')
+                cp = load_checkpoint(user_dir(uid)/reservation['id'])
+                if not cp or not cp.get('disk'):
+                    fail('Identité de la clé réservée indisponible.')
+                if disk_conflict(cp['disk'],identity(disk)):
+                    fail('Cette clé USB est déjà utilisée par Mahal.')
             desktop = Path.home() / 'Bureau'
             filename = chooser('Sélectionne l’image ISO de référence', Gtk.FileChooserAction.OPEN,
                                desktop if desktop.is_dir() else Path.home(), True)
@@ -2522,7 +2989,7 @@ def gui_main(abnormal, log_event):
 
     def show_summary(*_):
         try:
-            job = latest_job(uid)
+            job = selected_job()
             if not job:
                 return
             state = read_json(job / 'state.json')
@@ -2536,7 +3003,7 @@ def gui_main(abnormal, log_event):
         except Exception as exc:
             dialog('Bilan indisponible', str(exc), Gtk.MessageType.WARNING)
             return
-        d = Gtk.Dialog(title='Bilan technique de la dernière tâche', transient_for=window, modal=True)
+        d = Gtk.Dialog(title='Bilan technique de la tâche sélectionnée', transient_for=window, modal=True)
         d.add_button('Copier le bilan', 1)
         d.add_button('Fermer', Gtk.ResponseType.CLOSE)
         d.set_default_size(850, 600)
@@ -2553,7 +3020,7 @@ def gui_main(abnormal, log_event):
 
     def offer_recovery(automatic=False):
         try:
-            job = latest_job(uid)
+            job = selected_job()
             if not job:
                 if abnormal and automatic:
                     dialog('Fermeture anormale détectée', 'Aucune tâche RC2 enregistrée.')
@@ -2609,87 +3076,132 @@ def gui_main(abnormal, log_event):
         return False
 
     def refresh():
-        nonlocal update_idle
-        busy = False
-        has_job = False
-        can_pause = False
-        can_recover = False
-        s = {}
+        nonlocal update_idle, task_count, global_busy, refreshing, initialized_tabs
+        if refreshing:
+            return True
+        refreshing = True
+        status_by_id = {}
+        can_start = False
+        error = None
         try:
             m = meminfo()
             psi = memory_pressure()
             psi_text = f'{psi:.2f} %' if psi is not None else 'non disponible'
-            mem.set_text(f'RAM disponible : {gib(m.get("MemAvailable", 0))} / {gib(m.get("MemTotal", 0))}  |  '
-                         f'SWAP libre : {gib(m.get("SwapFree", 0))} / {gib(m.get("SwapTotal", 0))}\n'
-                         f'Pression mémoire PSI (full avg10) : {psi_text}')
-            job = latest_job(uid)
-            if job:
-                has_job = True
+            active = active_entries()
+            states_by_unit = {r['unit']: r['service'] for r in active}
+            live = [r for r in active if r['service'] not in INACTIVE_UNITS]
+            task_count = len(live)
+            global_busy = bool(live)
+            all_known = all(r['service'] in ('active','activating','reloading','deactivating') for r in live)
+            own_tasks = all(r['uid'] == uid for r in live)
+            latest = latest_job(uid)
+            pref = preferred_task()
+            jobs = {p.name:p for p in user_jobs(uid)}
+            jobs.update({ident:user_dir(uid)/ident for ident in pages if ident and (user_dir(uid)/ident/'state.json').is_file()})
+            for job in jobs.values():
                 s = read_json(job / 'state.json')
-                u = unit_state(s['unit'])
-                busy = u in ('active', 'activating', 'reloading', 'deactivating', 'unknown')
-                can_pause = busy and s['phase'] in (2, 3) and s['status'] not in TERMINAL and (s.get('removal') or {}).get('status') != 'running'
-                status = recovery_status(s, u)
+                u = states_by_unit.get(s['unit'])
+                if u is None:
+                    u = unit_state(s['unit']) if s['status'] not in TERMINAL or job == latest else 'inactive'
+                busy = u not in INACTIVE_UNITS
+                if busy and s['unit'] not in states_by_unit:
+                    # A legacy worker cannot be admitted alongside a DEV11 task.
+                    global_busy = True
+                    task_count = MAX_PARALLEL
+                status = recovery_status(s,u)
+                if not (busy or job == latest or job.name in pages or status in ('interrupted','error','cancelled')):
+                    continue
+                data = pages.get(job.name) or add_page(job.name, s.get('model') or 'USB')
+                status_by_id[job.name] = (job,s,u,status,busy)
+                name = (s.get('model') or 'USB')[:24]
+                cap = (s.get('metrics') or {}).get('metadata',{}).get('support',{}).get('capacity_bytes')
+                if cap is None:
+                    cp = load_checkpoint(job) or {}
+                    cap = (cp.get('disk') or {}).get('size')
+                tag = {'paused':'Pause','running':'En cours','queued':'Attente','success':'Terminé','interrupted':'Interrompu','error':'Erreur','cancelled':'Annulé'}.get(status,status)
+                data['tab'].set_text(f'{name} {gib(cap) if cap else ""} · {job.name[:6]} · {tag}' + (' ★' if pref==job.name and busy else ''))
                 text = s['message']
-                if not manual_ejecting and manual_removal is None:
-                    removal_info.set_text(removal_label(s, status, busy))
-                can_recover = not busy and status != 'success' and bool(recovery_mode(load_checkpoint(job)))
                 if status == 'interrupted':
-                    text += '\nService arrêté sans résultat final. ' + ('Reprise proposée.' if can_recover else 'Aucun point de reprise sûr.')
+                    text += '\nService arrêté sans résultat final. ' + ('Reprise disponible.' if recovery_mode(load_checkpoint(job)) else 'Aucun point de reprise sûr.')
                 if abnormal and busy:
-                    text += '\nFermeture anormale de l’interface détectée ; reconnexion au service.'
+                    text += '\nFermeture anormale précédente ; service retrouvé.'
                 if not busy and s.get('metrics'):
-                    m = s['metrics']
-                    c = m['counts']
+                    metrics = s['metrics']; c = metrics['counts']
                     def short_rate(value):
                         return 'n/a' if value is None else f'{value/1e6:.2f} Mo/s'
-                    text += (f"\nBilan : {m['elapsed_seconds']:.1f} s ; {c['copied_files']} copiés, "
+                    text += (f"\nBilan : {metrics['elapsed_seconds']:.1f} s ; {c['copied_files']} copiés, "
                              f"{c['retained_files']} conservés, {c['verified_files']} vérifiés.\n"
-                             f"Copie : {short_rate(m['copy_logical_bytes_per_second'])} ; "
-                             f"vérification logique : {short_rate(m['verified_logical_bytes_per_second'])}.")
-                    if m.get('ended') is None:
-                        text += ' Mesures partielles (dernier état enregistré).'
+                             f"Copie : {short_rate(metrics['copy_logical_bytes_per_second'])} ; "
+                             f"vérification logique : {short_rate(metrics['verified_logical_bytes_per_second'])}.")
+                    if metrics.get('ended') is None:
+                        text += ' Mesures partielles.'
                 if busy:
                     io = load_io_monitor().read_summary(job)
-                    if io and not io.get('finished') and time.time() - io['updated'] < 8:
-                        text += '\n' + load_io_monitor().short_text(io)
-                    else:
-                        text += '\nE/S bloc : mesure indisponible (ou en attente du premier relevé).'
-                for b, value in zip(bars, s['bars']):
-                    b.set_fraction(value / 100)
-                    b.set_text(f'{value} %')
-                info.set_text(f'{s["iso"]} — {s["disk"]}\nÉtat : {status} / service {u}\n{text}\nJournal : {job / "operations.log"}')
+                    text += '\n' + (load_io_monitor().short_text(io) if io and not io.get('finished') and time.time()-io['updated']<8 else 'E/S bloc : mesure indisponible.')
+                for b,value in zip(data['bars'],s['bars']):
+                    b.set_fraction(value/100); b.set_text(f'{value} %')
+                data['info'].set_text(f'{s["iso"]} — {s["disk"]}\nÉtat : {status} / service {u}\n{text}\nJournal : {job / "operations.log"}')
+                removal = manual_results.get(job.name)
+                rtext = removal_label({'removal':removal},'success',busy) if removal else removal_label(s,status,busy)
+                if manual_ejecting and manual_ejecting_for == job.name:
+                    rtext = 'Retrait sécurisé en cours — ne retirez pas la clé USB.'
+                color = '#18783a' if rtext.startswith(SAFE_REMOVE) else '#a14b00'
+                data['removal'].set_markup('<span foreground="'+color+'" weight="bold">'+GLib.markup_escape_text(rtext)+'</span>')
+            if not initialized_tabs:
+                initialized_tabs = True
+                current = next((ident for ident,row in status_by_id.items() if row[4]), None)
+                if current is None:
+                    current = next((ident for ident,row in status_by_id.items() if row[3]=='interrupted'), latest.name if latest else None)
+                select_id(current)
+            mem.set_text(f'RAM disponible : {gib(m.get("MemAvailable", 0))} / {gib(m.get("MemTotal", 0))}  |  '
+                         f'SWAP libre : {gib(m.get("SwapFree", 0))} / {gib(m.get("SwapTotal", 0))}\n'
+                         f'PSI (full avg10) : {psi_text} — tâches actives : {task_count}/{MAX_PARALLEL}')
+            can_start = task_count < MAX_PARALLEL and all_known and own_tasks and (not live or (psi is not None and psi < PSI_LIMIT and m.get('MemAvailable',0) >= MIN_RECOVER))
         except Exception as exc:
-            info.set_text(f'État indisponible : {exc}')
-            removal_info.set_text(UNSAFE_REMOVE)
-            busy = True
-        if manual_ejecting:
-            removal_info.set_text('Retrait sécurisé en cours — ne retirez pas la clé USB.')
-        elif launching:
-            removal_info.set_text('Action en cours — retrait non autorisé par Mahal.')
-        elif manual_removal is not None:
-            removal_info.set_text(removal_label({'removal': manual_removal}, 'success', busy))
-        ready = not update_flow.blocked
-        for b in buttons.values():
-            b.set_sensitive(ready and not busy and not launching)
-        pause.set_sensitive(can_pause and not launching)
-        finalizing = bool(has_job and (s.get('removal') or {}).get('status') in ('running', 'confirmed'))
-        cancel.set_sensitive(busy and has_job and not launching and not finalizing)
-        clean.set_sensitive(ready and has_job and not busy and not launching)
-        eject_button.set_sensitive(ready and not busy and not launching)
-        recover_button.set_sensitive(ready and can_recover and not launching)
-        journal_button.set_sensitive(has_job and not launching and (ready or busy))
-        summary_button.set_sensitive(has_job and not launching and (ready or busy))
-        diagnostics_button.set_sensitive(ready and not launching)
-        ports_button.set_sensitive(ready and not busy and not launching)
-        benchmark_button.set_sensitive(ready and not busy and not launching)
-        text = removal_info.get_text()
-        color = '#18783a' if text.startswith(SAFE_REMOVE) else '#a14b00'
-        removal_info.set_markup('<span foreground="' + color + '" weight="bold">' + GLib.markup_escape_text(text) + '</span>')
-        update_idle = not busy and not launching
-        channel.set_sensitive(ready and not update_flow.checking and not launching)
-        check_button.set_sensitive(ready and not update_flow.checking and not launching)
-        install_button.set_sensitive(ready and bool(update_candidate) and update_idle and not update_flow.checking)
+            error = str(exc)
+            global_busy = True
+            task_count = MAX_PARALLEL
+            pages[None]['info'].set_text('État des tâches indisponible : '+error)
+        try:
+            current = selected_id()
+            row = status_by_id.get(current)
+            has_job = row is not None
+            job,s,u,status,busy = row or (None,{},'inactive','',False)
+            if error and current in pages:
+                pages[current]['info'].set_text('État indisponible : '+error)
+                pages[current]['removal'].set_text(UNSAFE_REMOVE)
+            if not error:
+                pages[None]['info'].set_text('Choisis Créer, Reprendre ou Vérifier pour une autre clé. Maximum : deux services simultanés. Les commandes de suivi ciblent uniquement l’onglet sélectionné.')
+                removal = manual_results.get(None)
+                pages[None]['removal'].set_text('Retrait sécurisé en cours.' if manual_ejecting and manual_ejecting_for is None else removal_label({'removal':removal},'success',False) if removal else '')
+            ready = not update_flow.blocked and not error
+            for b in buttons.values():
+                b.set_sensitive(ready and can_start and not launching)
+            finalizing = bool(has_job and ((s.get('removal') or {}).get('status') in ('running','confirmed') or s.get('status') in TERMINAL))
+            pause.set_sensitive(has_job and busy and s.get('phase') in (2,3) and not finalizing and not launching and not error)
+            cancel.set_sensitive(has_job and busy and not finalizing and not launching and not error)
+            priority.set_sensitive(has_job and busy and not finalizing and not launching and not error and current in {r['id'] for r in live if r['uid']==uid} if not error else False)
+            priority.set_label('Retirer la priorité' if has_job and preferred_task()==current else 'Prioritaire')
+            clean.set_sensitive(ready and has_job and not busy and not launching)
+            eject_button.set_sensitive(ready and not global_busy and not launching)
+            can_recover = has_job and not busy and status != 'success' and bool(recovery_mode(load_checkpoint(job)))
+            recover_button.set_sensitive(ready and can_start and can_recover and not launching)
+            journal_button.set_sensitive(has_job and not launching and (ready or busy))
+            summary_button.set_sensitive(has_job and not launching and (ready or busy))
+            diagnostics_button.set_sensitive(ready and not launching)
+            ports_button.set_sensitive(ready and not global_busy and not launching)
+            benchmark_button.set_sensitive(ready and not global_busy and not launching)
+            update_idle = not global_busy and not launching and not error
+            channel.set_sensitive(ready and not update_flow.checking and not launching)
+            check_button.set_sensitive(ready and not update_flow.checking and not launching)
+            install_button.set_sensitive(ready and bool(update_candidate) and update_idle and not update_flow.checking)
+        except Exception as exc:
+            update_idle = False
+            for b in (*buttons.values(), pause,cancel,clean,priority,eject_button,recover_button,install_button,benchmark_button,ports_button):
+                b.set_sensitive(False)
+            pages[None]['info'].set_text('État indisponible : '+str(exc))
+        finally:
+            refreshing = False
         return True
 
     def update_done(error, actual_version, expected_version):
@@ -2871,11 +3383,11 @@ def gui_main(abnormal, log_event):
     ports_button.connect('clicked', open_ports)
 
     def open_benchmark(*_):
-        nonlocal launching, manual_removal
+        nonlocal launching
         refresh()
         if update_flow.blocked or not update_idle:
             return
-        manual_removal = None
+        manual_results.pop(None, None)
         request = False
         # Also prevent update prompts while the volume chooser or modal test is open.
         launching = True
@@ -2909,18 +3421,23 @@ def gui_main(abnormal, log_event):
 
     benchmark_button.connect('clicked', open_benchmark)
 
-    def open_eject(*_, preferred=None):
-        nonlocal launching, manual_ejecting, manual_removal
+    def open_eject(*_, preferred=None, task_id=None):
+        nonlocal launching, manual_ejecting, manual_ejecting_for
         refresh()
         if update_flow.blocked or not update_idle:
             return
         try:
+            if task_id:
+                cp = load_checkpoint(user_dir(uid)/task_id) or {}
+                preferred = cp.get('disk')
+                if not preferred:
+                    fail('Identité de cette tâche indisponible ; utilise le bouton sur Nouvelle tâche.')
             candidates = []
             for disk in disks():
                 try:
                     check_disk(disk, user)
                     expected = identity(disk)
-                    if expected.get('diskseq'):
+                    if expected.get('diskseq') and (preferred is None or expected == preferred):
                         candidates.append((disk, expected))
                 except (RuntimeError, OSError):
                     continue
@@ -2957,15 +3474,16 @@ def gui_main(abnormal, log_event):
         except Exception as exc:
             dialog('Retrait indisponible', str(exc), Gtk.MessageType.ERROR)
             return
-        manual_removal = None
+        manual_results.pop(task_id, None)
+        manual_ejecting_for = task_id
         manual_ejecting = True
         launching = True
         refresh()
         def done(result, error, export_error):
-            nonlocal launching, manual_ejecting, manual_removal
+            nonlocal launching, manual_ejecting
             launching = False
             manual_ejecting = False
-            manual_removal = result or {'status': 'not_confirmed', 'message': error}
+            manual_results[task_id] = result or {'status': 'not_confirmed', 'message': error}
             refresh()
             message = SAFE_REMOVE if result and removal_is_current(result) else UNSAFE_REMOVE
             detail = f'{expected["path"]} — {expected.get("model") or "USB"}\n' + (error or '')
@@ -3010,19 +3528,31 @@ def gui_main(abnormal, log_event):
             GLib.idle_add(done, result, error, export_error)
         threading.Thread(target=thread, daemon=True).start()
 
-    eject_button.connect('clicked', open_eject)
+    eject_button.connect('clicked', lambda *_: open_eject(task_id=selected_id()))
 
 
     for mode, b in buttons.items():
         b.connect('clicked', lambda _b, m=mode: start(m))
-    pause.connect('clicked', lambda *_: invoke(['--pause']))
-    cancel.connect('clicked', lambda *_: invoke(['--cancel']) if dialog(
-        'Annuler la tâche ?', 'Les écritures seront synchronisées et les montages démontés si possible.',
-        Gtk.MessageType.WARNING, True) else None)
-    clean.connect('clicked', lambda *_: invoke(['--cleanup']))
+    def selected_action(action, confirm=False):
+        ident = selected_id()
+        if not ident:
+            return
+        if confirm and not dialog('Annuler cette tâche ?',
+            f'Tâche {ident[:8]} : les écritures seront synchronisées et les montages démontés si possible. Les autres tâches continuent.',
+            Gtk.MessageType.WARNING, True):
+            return
+        invoke([action,ident])
+    pause.connect('clicked', lambda *_: selected_action('--pause'))
+    cancel.connect('clicked', lambda *_: selected_action('--cancel',True))
+    clean.connect('clicked', lambda *_: selected_action('--cleanup'))
+    priority.connect('clicked', lambda *_: selected_action('--priority'))
     recover_button.connect('clicked', lambda *_: offer_recovery())
-    journal_button.connect('clicked', lambda *_: show_journal(latest_job(uid)) if latest_job(uid) else None)
+    journal_button.connect('clicked', lambda *_: show_journal(selected_job()) if selected_job() else None)
     summary_button.connect('clicked', show_summary)
+    notebook.connect('switch-page', lambda *_: GLib.idle_add(refresh_once))
+    def refresh_once():
+        refresh()
+        return False
     def close_window(*_):
         if launching or update_flow.phase in ('installing', 'restart', 'repair'):
             dialog('Action en cours', 'Attends la réponse de systemd ou de la demande d’autorisation avant de fermer.')
@@ -3117,6 +3647,163 @@ def self_test():
         def verify(self):
             stage_verify(self.src, self.dst, self.dirs, self.files, self.guard, self.report)
 
+        def scheduler_rows(self, *, paused=(False,False), manual=(False,False)):
+            return [dict(id=str(i),started=i,manual=manual[i],cancel=False,terminal=False,paused=paused[i]) for i in range(2)]
+
+        def test_parallel_normal_memory_runs_both(self):
+            decision,reasons=schedule_policy(self.scheduler_rows(),4*2**30,0,{},None,0)
+            self.assertEqual(decision['level'],'normal')
+            self.assertEqual(reasons,{'0':'run','1':'run'})
+
+        def test_parallel_low_memory_waits_for_safe_ack(self):
+            rows=self.scheduler_rows()
+            decision,reasons=schedule_policy(rows,2**30,0,{},None,0)
+            self.assertEqual(decision['winner'],'0')
+            self.assertEqual(reasons,{'0':'handover','1':'priority'})
+            rows[1]['paused']=True
+            self.assertEqual(schedule_policy(rows,2**30,0,decision,None,2)[1],{'0':'run','1':'priority'})
+
+        def test_parallel_priority_change_waits_for_old_winner(self):
+            rows=self.scheduler_rows(paused=(False,True))
+            decision,reasons=schedule_policy(rows,2**30,0,{},'1',0)
+            self.assertEqual(decision['winner'],'1')
+            self.assertEqual(reasons,{'0':'priority','1':'handover'})
+            rows[0]['paused']=True
+            self.assertEqual(schedule_policy(rows,2**30,0,decision,'1',2)[1],{'0':'priority','1':'run'})
+
+        def test_parallel_manual_pause_never_overridden(self):
+            rows=self.scheduler_rows(paused=(True,False),manual=(True,False))
+            self.assertEqual(schedule_policy(rows,2**30,0,{},'0',0)[1],{'0':'manual','1':'run'})
+            self.assertEqual(schedule_policy(rows,4*2**30,0,{},'0',0)[1],{'0':'manual','1':'run'})
+
+        def test_parallel_critical_pauses_all_and_hysteresis(self):
+            rows=self.scheduler_rows(paused=(True,True))
+            decision,reasons=schedule_policy(rows,256*2**20,0,{},'1',0)
+            self.assertEqual(reasons,{'0':'critical','1':'critical'})
+            self.assertEqual(schedule_policy(rows,640*2**20,0,decision,'1',2)[0]['level'],'critical')
+            decision,reasons=schedule_policy(rows,4*2**30,0,decision,'1',3)
+            self.assertEqual(decision['level'],'limited')
+            self.assertEqual(reasons,{'0':'priority','1':'run'})
+            self.assertEqual(schedule_policy(rows,4*2**30,0,decision,'1',10)[0]['level'],'normal')
+
+        def test_parallel_psi_severe_even_with_ram(self):
+            self.assertEqual(schedule_policy(self.scheduler_rows(),8*2**30,12,{},None,0)[0]['level'],'critical')
+
+        def test_parallel_oldest_after_cancel(self):
+            rows=self.scheduler_rows(paused=(True,True)); rows[0]['cancel']=True
+            self.assertEqual(schedule_policy(rows,2**30,0,{},None,0)[0]['winner'],'1')
+
+        def test_parallel_disk_conflict_replug_and_alias(self):
+            d={'path':'/dev/sdb','major_minor':'8:16','sysfs':'/a','diskseq':'3','serial':'s'}
+            self.assertTrue(disk_conflict(d,dict(d,path='/dev/sdc',major_minor='8:32',sysfs='/b',diskseq='4')))
+            self.assertTrue(disk_conflict(d,{'path':'/dev/sdb','diskseq':'5'}))
+            self.assertFalse(disk_conflict(d,{'path':'/dev/sdc','major_minor':'8:32','sysfs':'/b','diskseq':'5','serial':'t'}))
+
+        def test_parallel_update_blocks_even_if_first_unit_finished(self):
+            rows=[dict(id='a'*32,uid=1000,unit=UNIT_PREFIX+'a'*32+'.service',started=1),dict(id='b'*32,uid=1000,unit=UNIT_PREFIX+'b'*32+'.service',started=2)]
+            with patch.object(module,'registry_entries',return_value=rows),patch.object(module,'unit_state',side_effect=lambda u:'active' if 'b'*32 in u else 'inactive'),patch.object(module,'legacy_busy',return_value=False):
+                with self.assertRaisesRegex(RuntimeError,'active'):
+                    ensure_idle()
+
+        def parallel_fixture(self):
+            base=self.root/'registry';base.mkdir(); uid=1000; folder=base/str(uid);folder.mkdir()
+            d1=dict(path='/dev/sdb',major_minor='8:16',sysfs='/one',diskseq='10',serial='one')
+            d2=dict(path='/dev/sdc',major_minor='8:32',sysfs='/two',diskseq='11',serial='two')
+            ids=['a'*32,'b'*32]; rows=[]
+            for i,ident in enumerate(ids):
+                job=folder/ident;job.mkdir()
+                unit=UNIT_PREFIX+ident+'.service';rows.append(dict(id=ident,uid=uid,unit=unit,started=i))
+                atomic_json(job/'config.json',dict(uid=uid,unit=unit,disk=[d1,d2][i]))
+                atomic_json(job/'state.json',dict(phase=2,status='paused',unit=unit))
+            atomic_json(base/'active-tasks.json',dict(schema=1,tasks=rows))
+            return base,uid,d1,d2,ids,rows
+
+        def test_parallel_registry_and_safe_admission(self):
+            base,uid,d1,d2,ids,rows=self.parallel_fixture()
+            with patch.object(module,'BASE',base),patch.object(module,'unit_state',side_effect=lambda u:'active' if ids[0] in u else 'inactive'),patch.object(module,'meminfo',return_value={'MemAvailable':4*2**30}),patch.object(module,'memory_pressure',return_value=0),patch.object(module,'usb_parent',side_effect=lambda d:d['sysfs']),patch.object(module,'parallel_sources'),patch.object(module,'no_active_swap'):
+                self.assertEqual(registry_entries(),rows)
+                self.assertEqual(admit_task({'uid':uid,'disk':d2},{}),rows[:1])
+                with self.assertRaisesRegex(RuntimeError,'réservée'):
+                    admit_task({'uid':uid,'disk':d1},{})
+
+        def test_parallel_refuse_same_physical_usb(self):
+            base,uid,d1,d2,ids,rows=self.parallel_fixture()
+            with patch.object(module,'BASE',base),patch.object(module,'unit_state',side_effect=lambda u:'active' if ids[0] in u else 'inactive'),patch.object(module,'meminfo',return_value={'MemAvailable':4*2**30}),patch.object(module,'memory_pressure',return_value=0),patch.object(module,'usb_parent',return_value='/same'),patch.object(module,'parallel_sources'):
+                with self.assertRaisesRegex(RuntimeError,'physique'):
+                    admit_task({'uid':uid,'disk':d2},{})
+
+        def test_parallel_limit_and_other_user(self):
+            base,uid,d1,d2,ids,rows=self.parallel_fixture()
+            with patch.object(module,'BASE',base),patch.object(module,'unit_state',return_value='active'),patch.object(module,'meminfo',return_value={'MemAvailable':4*2**30}),patch.object(module,'memory_pressure',return_value=0):
+                with self.assertRaisesRegex(RuntimeError,'Deux tâches'):
+                    admit_task({'uid':uid,'disk':d2},{})
+                with self.assertRaisesRegex(RuntimeError,'session'):
+                    admit_task({'uid':uid+1,'disk':d2},{})
+
+        def test_parallel_no_admission_without_metrics(self):
+            base,uid,d1,d2,ids,rows=self.parallel_fixture()
+            with patch.object(module,'BASE',base),patch.object(module,'unit_state',side_effect=lambda u:'active' if ids[0] in u else 'inactive'),patch.object(module,'meminfo',return_value={}),patch.object(module,'memory_pressure',return_value=None):
+                with self.assertRaisesRegex(RuntimeError,'indisponibles'):
+                    admit_task({'uid':uid,'disk':d2},{})
+
+        def test_parallel_unknown_unit_blocks_launch(self):
+            base,uid,d1,d2,ids,rows=self.parallel_fixture()
+            with patch.object(module,'BASE',base),patch.object(module,'unit_state',return_value='unknown'):
+                with self.assertRaisesRegex(RuntimeError,'indéterminé'):
+                    admit_task({'uid':uid,'disk':d2},{})
+
+        def test_parallel_grant_prevents_stale_pause_ack(self):
+            base,uid,d1,d2,ids,rows=self.parallel_fixture()
+            with patch.object(module,'BASE',base),patch.object(module,'unit_state',return_value='active'),patch.object(module,'boot_id',return_value='testboot'):
+                a,b=(user_dir(uid)/i for i in ids)
+                self.assertEqual(coordinated_reason(a,2**30,0),'run')
+                # State.json still says paused, but a owns an execution grant.
+                atomic_json(base/'priority.json',{'id':b.name})
+                self.assertEqual(coordinated_reason(b,2**30,0),'handover')
+                self.assertEqual(coordinated_reason(a,2**30,0),'priority')
+                acknowledge_pause(a.name)
+                self.assertEqual(coordinated_reason(b,2**30,0),'run')
+
+        def test_parallel_targeted_controls_do_not_touch_latest(self):
+            base,uid,d1,d2,ids,rows=self.parallel_fixture()
+            with patch.object(module,'BASE',base),patch.object(module,'unit_state',return_value='active'):
+                a,b=(user_dir(uid)/i for i in ids)
+                (user_dir(uid)/'latest').write_text(b.name)
+                control_locked('pause',uid,a.name)
+                self.assertTrue((a/'pause').exists());self.assertFalse((b/'pause').exists())
+                control_locked('cancel',uid,a.name)
+                self.assertTrue((a/'cancel').exists());self.assertFalse((b/'cancel').exists())
+                control_locked('priority',uid,b.name)
+                self.assertEqual(preferred_task(),b.name)
+
+        def test_parallel_no_implicit_latest_control_with_two_tasks(self):
+            base,uid,d1,d2,ids,rows=self.parallel_fixture()
+            with patch.object(module,'BASE',base),patch.object(module,'unit_state',return_value='active'):
+                with self.assertRaisesRegex(RuntimeError,'identifiant explicite'):
+                    control_locked('cancel',uid)
+                self.assertFalse(any((user_dir(uid)/i/'cancel').exists() for i in ids))
+
+        def test_parallel_tab_inventory_retains_both_reserved_ids(self):
+            base,uid,d1,d2,ids,rows=self.parallel_fixture()
+            with patch.object(module,'BASE',base):
+                self.assertEqual({p.name for p in user_jobs(uid,recent=0)},set(ids))
+
+        def test_parallel_pause_metrics_exclude_acknowledged_wait(self):
+            now=[0.0];m=SessionMetrics(clock=lambda:now[0],wall=lambda:0.0)
+            now[0]=2;m.mark_pause('priority');now[0]=8
+            self.assertEqual(m.snapshot()['pause_seconds'],6)
+            m.mark_pause();now[0]=10;m.finish()
+            self.assertEqual(m.snapshot()['elapsed_excluding_pauses_seconds'],4)
+
+        def test_parallel_guard_flushes_before_ack(self):
+            guard=Guard(self.root,self.report); guard.coordinated=True
+            events=[]
+            def emit(*args,**kw):
+                events.append('paused' if kw.get('status')=='paused' else 'running')
+            with patch.object(module,'coordinated_reason',side_effect=['priority','run']),patch.object(module,'acknowledge_pause',side_effect=lambda _:events.append('ack')),patch.object(module,'meminfo',return_value={'MemAvailable':2**30}),patch.object(module,'memory_pressure',return_value=0),patch.object(self.report,'emit',side_effect=emit),patch.object(time,'sleep'):
+                guard.check_coordinated(lambda:events.append('flush'))
+            self.assertEqual(events,['flush','paused','ack','running'])
+
         def test_cleanup_mountinfo_exact_and_nested(self):
             lines = (r'1 0 7:0 / /task\040one/iso ro - iso9660 /dev/loop0 ro' + '\n' +
                      r'2 1 7:1 / /task\040one/iso/nested ro - ext4 /dev/loop1 ro' + '\n' +
@@ -3193,15 +3880,41 @@ def self_test():
 
         def test_cleanup_shared_loop_preserved(self):
             loop=self.cleanup_loop(); job=self.cleanup_record([loop],loop)
-            with patch.object(module,'loop_inventory',return_value=[loop]), patch.object(module,'cmd') as command:
+            with self.cleanup_mount_table(''), \
+                    patch.object(module,'loop_inventory',return_value=[loop]), \
+                    patch.object(module,'cmd') as command:
                 self.assertEqual(check_loop_release(job,0)['status'],'shared')
             command.assert_not_called()
 
+        @staticmethod
+        def cleanup_mount_table(text):
+            # The fake loop number can exist on the host (e.g. a Snap mount).
+            # Supply a complete synthetic mount table for both mount queries;
+            # leave job JSON and all other file reads untouched.
+            read_text = Path.read_text
+            def fake(path, *args, **kwargs):
+                if path == Path('/proc/self/mountinfo'):
+                    return text
+                return read_text(path, *args, **kwargs)
+            return patch.object(Path, 'read_text', autospec=True, side_effect=fake)
+
         def test_cleanup_remaining_loop_not_detached(self):
             loop=self.cleanup_loop(); job=self.cleanup_record([],loop)
-            with patch.object(module,'loop_inventory',return_value=[loop]), patch.object(module,'cmd') as command:
+            table = '10 1 7:10 / /snap/unrelated/1 ro - squashfs /dev/loop10 ro\n'
+            with self.cleanup_mount_table(table), \
+                    patch.object(module,'loop_inventory',return_value=[loop]), \
+                    patch.object(module,'cmd') as command:
                 result=check_loop_release(job,0)
             self.assertEqual(result['status'],'remaining'); self.assertEqual(result['remaining'],[loop]); command.assert_not_called()
+
+        def test_cleanup_new_loop_shared_with_another_mount(self):
+            loop=self.cleanup_loop(); job=self.cleanup_record([],loop)
+            table = '10 1 7:0 / /snap/shared/1 ro - squashfs /dev/loop0 ro\n'
+            with self.cleanup_mount_table(table), \
+                    patch.object(module,'loop_inventory',return_value=[loop]), \
+                    patch.object(module,'cmd') as command:
+                result=check_loop_release(job,0)
+            self.assertEqual(result['status'],'shared'); self.assertEqual(result['loop'],loop); command.assert_not_called()
 
         def test_cleanup_unobserved_and_unknown_are_not_confirmed(self):
             job=self.cleanup_record([],None)
@@ -3691,7 +4404,7 @@ def self_test():
                     patch.object(module, 'auth_uid', return_value=1000), \
                     patch.object(module, 'prepare_launch', return_value=1000), \
                     patch.object(module, 'ensure_idle'), \
-                    patch.object(module, 'latest_job', return_value=job), \
+                    patch.object(module, 'job_by_id', return_value=job), \
                     patch.object(module, 'unit_state', return_value='failed'), \
                     patch.object(module, 'locate_recovery_disk', return_value=(disk, part)), \
                     patch.object(module.pwd, 'getpwuid', return_value=Mock(pw_name='test')), \
@@ -4095,8 +4808,10 @@ if __name__ == '__main__':
             recover_latest(sys.argv[2])
         elif len(sys.argv) == 3 and sys.argv[1] == '--service':
             sys.exit(service_worker(Path(sys.argv[2])))
-        elif sys.argv[1:] in (['--cancel'], ['--cleanup'], ['--pause']):
-            control(sys.argv[1][2:])
+        elif len(sys.argv) in (2,3) and sys.argv[1] in ('--cancel','--cleanup','--pause','--priority'):
+            if sys.argv[1]=='--priority' and len(sys.argv)!=3:
+                fail('Identifiant de tâche obligatoire pour une priorité.')
+            control(sys.argv[1][2:], sys.argv[2] if len(sys.argv)==3 else None)
         else:
             fail('Arguments invalides.')
     except Exception as exc:
