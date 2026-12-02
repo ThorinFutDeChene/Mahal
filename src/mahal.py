@@ -179,7 +179,7 @@ def volume_label(src, files, iso):
     return label or fallback
 
 
-VERSION = '2.0.0-rc3-dev2'
+VERSION = '2.0.0-rc3-dev3'
 # Keep the original root-owned job store and global lock for RC1/RC2 compatibility.
 # Changing it would hide earlier checkpoints and permit concurrent legacy workers.
 BASE = Path('/var/lib/thorinux-cle-usb-v2')
@@ -1203,6 +1203,21 @@ def load_diagnostics():
     return sys.modules[name]
 
 
+def load_ports():
+    import importlib.util
+    name = 'mahal_usb_ports'
+    if name not in sys.modules:
+        spec = importlib.util.spec_from_file_location(name, Path(__file__).with_name('usb_ports.py'))
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[name] = module
+        try:
+            spec.loader.exec_module(module)
+        except BaseException:
+            sys.modules.pop(name, None)
+            raise
+    return sys.modules[name]
+
+
 def load_updates():
     import importlib.util
     name = 'mahal_updates'
@@ -1306,6 +1321,8 @@ def gui_main(abnormal, log_event):
     diagnostics_button = Gtk.Button(label='Diagnostic USB')
     action_box.pack_start(diagnostics_button, True, True, 0)
     recovery_box = Gtk.Box(spacing=8)
+    ports_button = Gtk.Button(label='Tester les ports USB')
+    recovery_box.pack_start(ports_button, True, True, 0)
     box.pack_start(recovery_box, False, False, 0)
     recover_button = Gtk.Button(label='Reprendre la dernière tâche')
     journal_button = Gtk.Button(label='Consulter le journal')
@@ -1576,6 +1593,7 @@ def gui_main(abnormal, log_event):
         recover_button.set_sensitive(can_recover and not launching)
         journal_button.set_sensitive(has_job and not launching)
         diagnostics_button.set_sensitive(not launching)
+        ports_button.set_sensitive(not busy and not launching)
         update_idle = not busy and not launching
         channel.set_sensitive(not checking_update and not launching)
         check_button.set_sensitive(not checking_update and not launching)
@@ -1690,6 +1708,17 @@ def gui_main(abnormal, log_event):
             dialog('Diagnostic indisponible', str(exc), Gtk.MessageType.ERROR)
 
     diagnostics_button.connect('clicked', open_diagnostics)
+
+    def open_ports(*_):
+        refresh()
+        if not update_idle:
+            return
+        try:
+            load_ports().show_dialog(window)
+        except Exception as exc:
+            dialog('Test des ports indisponible', str(exc), Gtk.MessageType.ERROR)
+
+    ports_button.connect('clicked', open_ports)
 
     for mode, b in buttons.items():
         b.connect('clicked', lambda _b, m=mode: start(m))
@@ -2115,11 +2144,14 @@ if __name__ == '__main__':
             engine_result = self_test()
             diagnostic_result = load_diagnostics().self_test()
             update_result = load_updates().self_test()
-            sys.exit(1 if engine_result or diagnostic_result or update_result else 0)
+            ports_result = load_ports().self_test()
+            sys.exit(1 if engine_result or diagnostic_result or update_result or ports_result else 0)
         elif len(sys.argv) == 3 and sys.argv[1] == '--check-update':
             print(json.dumps(load_updates().check(sys.argv[2]), ensure_ascii=False, indent=2))
         elif len(sys.argv) == 7 and sys.argv[1] == '--install-update':
             privileged_update(*sys.argv[2:])
+        elif sys.argv[1:] == ['--usb-ports']:
+            print(json.dumps(load_ports().snapshot(), ensure_ascii=False, indent=2))
         elif sys.argv[1:] == ['--list-usb']:
             print(json.dumps(load_diagnostics().discover(), ensure_ascii=False, indent=2))
         elif len(sys.argv) == 3 and sys.argv[1] == '--diagnostic-json':

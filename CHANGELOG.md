@@ -1,3 +1,10 @@
+## 2.0.0-rc3-dev3
+
+- Bouton Tester les ports USB : détection guidée du prochain branchement, sélection manuelle et comparaison avec une clé de référence.
+- Vitesse négociée, inventaire des ports logiques y compris inoccupés, liens pairs USB 2/SuperSpeed lorsque le noyau les expose.
+- Cartographie nommée par l'utilisateur et historique JSON local par machine. Aucune écriture sur les supports USB.
+- 17 tests supplémentaires, 64 tests historiques conservés. Benchmark reporté au lot suivant.
+
 ## 2.0.0-rc3-dev2
 
 - Vérification automatique des releases GitHub au démarrage, hors thread GTK.

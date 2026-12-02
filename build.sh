@@ -3,7 +3,7 @@ set -euo pipefail
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
 export LC_ALL=C.UTF-8
 umask 022
-version=2.0.0-rc3-dev2
+version=2.0.0-rc3-dev3
 # The internal Debian Version remains 2.0.0~rc3~dev2. Avoid tilde in GitHub asset names.
 package="mahal_${version}_all.deb"
 for cmd in dpkg-deb python3 install gzip sha256sum; do
@@ -20,6 +20,7 @@ chmod 0755 "$stage"
 install -m 0644 packaging/control "$stage/DEBIAN/control"
 install -m 0644 src/mahal.py "$stage/opt/mahal/mahal.py"
 install -m 0644 src/usb_diagnostics.py "$stage/opt/mahal/usb_diagnostics.py"
+install -m 0644 src/usb_ports.py "$stage/opt/mahal/usb_ports.py"
 install -m 0644 src/updates.py "$stage/opt/mahal/updates.py"
 install -m 0755 packaging/mahal "$stage/usr/bin/mahal"
 install -m 0644 packaging/mahal.desktop "$stage/usr/share/applications/mahal.desktop"

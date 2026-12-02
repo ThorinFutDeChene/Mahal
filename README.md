@@ -2,7 +2,7 @@
 
 Logiciel de Thorinux Systems pour Ubuntu, développé en Python 3 / GTK 3.
 
-**État : développement 2.0.0-rc3-dev2.** Cette version ajoute le mécanisme de mise à jour au démarrage au diagnostic RC3-dev1. La branche `main` est réservée aux versions stables après validation.
+**État : développement 2.0.0-rc3-dev3.** Cette version ajoute le test rapide et la cartographie des ports USB au diagnostic RC3-dev1 et aux mises à jour RC3-dev2. La branche `main` est réservée aux versions stables après validation.
 
 ## Périmètre actuel
 
@@ -49,13 +49,27 @@ La première installation de RC3-dev2 est manuelle si la version précédente ne
 
 Pour le contrôle CLI sans installation : `mahal --check-update dev` ou `mahal --check-update stable` (JSON ou erreur ; aucune installation automatique dans ce mode).
 
+## Test des ports USB (RC3-dev3)
+
+Le bouton **Tester les ports USB** ouvre un diagnostic indépendant. Aucune ISO, écriture sur le support, modification de sysfs ni autorisation administrative. Le bouton est désactivé pendant une tâche de création/reprise/vérification dans Mahal.
+
+1. Sélectionner une clé USB 3 connue déjà branchée, ou cliquer sur **Détecter le prochain branchement**, puis brancher la clé sur le port à tester. Les nouveaux périphériques sont détectés sur deux relevés successifs ; en cas d'ambiguïté, choisir manuellement.
+2. Lire immédiatement la vitesse négociée et le résultat. **USB 3 confirmé** signifie qu'une liaison SuperSpeed a effectivement été négociée ; un chemin USB 3 peut aussi être indiqué par la topologie noyau, grâce aux ports pairs exposés dans sysfs. Une liaison à 480 Mbit/s ne prouve pas qu'un connecteur est exclusivement USB 2.0. Les ports logiques ne correspondent pas forcément à des connecteurs physiques externes.
+3. Facultatif : définir le périphérique comme référence ; les identifiants sont comparés lors des tests suivants, sans présumer une identité physique si le numéro de série manque ou si les identifiants changent.
+4. Nommer le connecteur (gauche, droite, façade…), puis **Enregistrer ce port**. L'historique local des 500 dernières observations par machine conserve l'identité du périphérique, la vitesse, le chemin logique et le résultat. Les noms sont choisis par l'utilisateur, pas déduits de la topologie. Les données restent dans `$XDG_DATA_HOME/mahal/usb-ports/` (par défaut `~/.local/share/mahal/usb-ports/`), avec un identifiant de machine haché. Les identifiants matériels restent locaux.
+5. Éjecter proprement le support monté dans le gestionnaire de fichiers avant de le déplacer ; ne jamais débrancher un support actif. Tester directement sur l'ordinateur pour distinguer l'effet d'un hub ou d'un câble. Répéter avec le même périphérique sur chaque port.
+
+La vue **Topologie Linux** affiche les ports logiques exposés, y compris les ports inoccupés et les liens `peer` disponibles (voir [documentation Linux](https://www.kernel.org/doc/html/latest/driver-api/usb/power-management.html)). Si ces liens sont absents, Mahal ne déduit pas de capacité maximale physique. Le test ne mesure pas le débit réel de lecture/écriture.
+
+Commande sans sudo : `mahal --usb-ports` (inventaire JSON en lecture seule).
+
 ## Installation sur Ubuntu MATE
 
 Télécharger le paquet et `SHA256SUMS.txt` depuis la publication GitHub, vérifier les empreintes des fichiers téléchargés puis :
 
 ```sh
 sha256sum --check SHA256SUMS.txt
-sudo apt install ./mahal_2.0.0-rc3-dev2_all.deb
+sudo apt install ./mahal_2.0.0-rc3-dev3_all.deb
 mahal --version
 mahal --self-test
 ```
@@ -68,12 +82,13 @@ Lancer ensuite **Mahal** depuis le menu des applications ou avec `mahal` (sans s
 bash build.sh
 ```
 
-La construction exécute les 64 tests unitaires non destructifs (28 moteur historique, 4 verrou de mise à jour, 15 diagnostic, 17 mise à jour) avant de générer le paquet dans `dist/`. Aucun disque USB n'est utilisé par ces tests. Le paquet est indépendant de l'architecture CPU, mais le média produit est destiné au démarrage UEFI x86-64.
+La construction exécute les 81 tests unitaires non destructifs (28 moteur historique, 4 verrou de mise à jour, 15 diagnostic, 17 mise à jour, 17 ports USB) avant de générer le paquet dans `dist/`. Aucun disque USB n'est utilisé par ces tests. Le paquet est indépendant de l'architecture CPU, mais le média produit est destiné au démarrage UEFI x86-64.
 
 ## Implantation
 
 - `/opt/mahal/mahal.py` : code installé, appartenant à root.
 - `/opt/mahal/usb_diagnostics.py` : module de diagnostic en lecture seule.
+- `/opt/mahal/usb_ports.py` : test rapide et cartographie des ports.
 - `/opt/mahal/updates.py` : vérification et installation des publications GitHub.
 - `$XDG_CONFIG_HOME/mahal/updates.json` (par défaut `~/.config/mahal/updates.json`) : canal de mises à jour.
 - `/usr/bin/mahal` : lanceur.
@@ -84,7 +99,7 @@ La construction exécute les 64 tests unitaires non destructifs (28 moteur histo
 
 ## Validation et feuille de route
 
-Les tests unitaires intégrés ne constituent pas une validation matérielle ou un audit de sécurité. Avant de promouvoir en stable : installer sur Ubuntu MATE, valider Polkit, tester création/reprise après arrêt/redémarrage sur une clé USB dédiée et confirmer l'amorçage UEFI. Tester aussi le diagnostic sur des ports USB 2 et USB 3, des supports montés et non montés, et un journal inaccessible. Le benchmark, le contrôle F3, l'historique comparatif et l'écran d'accueil ne sont pas inclus dans cette version. La mise à jour doit encore être validée en conditions réelles (GTK, Polkit, APT et redémarrage).
+Les tests unitaires intégrés ne constituent pas une validation matérielle ou un audit de sécurité. Avant de promouvoir en stable : installer sur Ubuntu MATE, valider Polkit, tester création/reprise après arrêt/redémarrage sur une clé USB dédiée et confirmer l'amorçage UEFI. Tester aussi le diagnostic sur des ports USB 2 et USB 3, des supports montés et non montés, et un journal inaccessible. Le benchmark, le contrôle F3, l'historique comparatif des débits et l'écran d'accueil ne sont pas inclus dans cette version. La mise à jour doit encore être validée en conditions réelles (GTK, Polkit, APT et redémarrage).
 
 ## Licence
 

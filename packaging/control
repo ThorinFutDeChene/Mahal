@@ -1,5 +1,5 @@
 Package: mahal
-Version: 2.0.0~rc3~dev2
+Version: 2.0.0~rc3~dev3
 Section: utils
 Priority: optional
 Architecture: all
@@ -14,4 +14,6 @@ Description: Windows and SCCM USB creator with read-only USB diagnostics
  .
  Read-only USB diagnostics report negotiated link speed, topology, mount
  options, block cache information and accessible kernel events.
+ Guided USB port testing reports negotiated speed and kernel peer topology,
+ with a local per-machine observation history.
  This is a development preview, not a general-purpose ISO writer.
