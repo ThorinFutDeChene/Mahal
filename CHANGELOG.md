@@ -1,3 +1,9 @@
+## 2.0.0-rc3-dev14
+
+- Annulation volontaire : finalisation coopérative, synchronisation ciblée du montage en écriture de Mahal, démontage normal puis tentative de retrait sécurisé automatique du disque réservé, même pendant une autre création.
+- Résultat d'annulation distinct de l'éjection, checkpoints et rapports préservés. Refus de l'éjection automatique en cas d'interruption externe, erreur de synchronisation ou de démontage. Aucune autorisation sans confirmation UDisks2.
+- 12 tests supplémentaires (265 au total) ; recette matérielle/GTK requise.
+
 ## 2.0.0-rc3-dev13
 
 - Fermeture des onglets terminaux après absence logique confirmée pendant six secondes, sans restauration des anciennes tâches terminées au démarrage ; préservation des reprises et nettoyages nécessaires.

@@ -1,10 +1,9 @@
-# Mahal 2.0.0-rc3-dev13 (préversion DEV)
+# Mahal 2.0.0-rc3-dev14 (préversion DEV)
 
-Corrections prioritaires issues de la recette : cycle des onglets et capacité insuffisante.
+Correction prioritaire : retrait sécurisé après « Annuler proprement ».
 
-- Fermeture automatique des onglets terminés après absence logique observée pendant six secondes. Au lancement, restauration des tâches actives ou réellement récupérables/à nettoyer, pas des anciens résultats. Rapports et checkpoints préservés.
-- Alerte rouge et gras de capacité insuffisante, disponible, requis et manque. Retrait sécurisé automatique ciblé du support refusé, indépendamment de l'autre création, si les contrôles de démontage, identité et UDisks2 réussissent. Échec de création distinct du résultat de l'éjection. Aucun formatage en cas de refus initial.
-- Bandeau de résultat après fermeture de l'onglet. UDisks2 peut masquer logiquement la clé avant son retrait physique ; ne jamais déduire une autorisation de la seule absence du périphérique.
-- 253 tests automatisés, recette réelle GTK/USB à effectuer. Le refus reste prudent ; pas de modification des algorithmes de copie ni des seuils mémoire.
+- Arrêt coopératif, synchronisation ciblée des écritures puis démontage normal. Tentative d'éjection UDisks2 de la seule clé annulée, même pendant une autre création. Autorisation affichée uniquement après confirmation positive et disparition vérifiée.
+- Annulation distincte d'une réussite de création ; fichiers partiels, éventuels checkpoints, journaux et rapports préservés. Pas d'éjection automatique après un arrêt brutal, un échec de synchronisation ou de démontage ou une erreur générique. Aucun démontage forcé.
+- 265 tests automatisés. Recette réelle GTK/USB nécessaire. Aucun changement des algorithmes de copie ni des seuils mémoire.
 
 Mettre à jour uniquement une fois toutes les tâches arrêtées. Ne pas rétrograder pendant une opération.

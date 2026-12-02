@@ -211,7 +211,7 @@ def volume_label(src, files, iso):
     return label or fallback
 
 
-VERSION = '2.0.0-rc3-dev13'
+VERSION = '2.0.0-rc3-dev14'
 # Keep the original root-owned job store and global lock for RC1/RC2 compatibility.
 # Changing it would hide earlier checkpoints and permit concurrent legacy workers.
 BASE = Path('/var/lib/thorinux-cle-usb-v2')
@@ -707,6 +707,14 @@ def task_summary(state):
                   'Surveillance arrêtée : ' + ('Oui' if cleanup['monitor_stopped'] else 'Non confirmé'),
                   'Erreurs de montage / nettoyage : ' + ('; '.join(cleanup['mount_errors'] + temps['errors']) or 'Aucune signalée'),
                   cleanup['cache_policy']]
+    cancellation = state.get('cancellation')
+    if cancellation:
+        lines += ['', 'ANNULATION VOLONTAIRE',
+                  'Synchronisation de la destination : ' + val(cancellation.get('sync_message')),
+                  'Durée de cette synchronisation : ' + duration(cancellation.get('sync_seconds')),
+                  'Finalisation propre : ' + ('Confirmée' if cancellation.get('clean') is True else
+                                             'Non confirmée' if cancellation.get('clean') is False else 'En cours'),
+                  'Éventuels fichiers partiels et point de reprise conservés ; la création n’est pas déclarée réussie.']
     refusal = capacity_problem_text(state)
     if refusal:
         lines += ['', 'REFUS DE CAPACITÉ', refusal]
@@ -1923,14 +1931,17 @@ def service_worker(job):
     status, message = 'error', 'Traitement interrompu.'
     exporter = report_watcher(job, config)
     capacity_failure = None
+    user_cancelled = False
     try:
         report.start_monitor(config)
         perform(job, config, report, guard)
         status, message = 'success', 'Fichiers identiques à l’ISO ; clé démontée. Démarrage UEFI à tester sur la cible.'
     except Cancelled as exc:
-        # SIGTERM from outside the application is not a deliberate user cancellation.
-        status = 'cancelled' if (job / 'cancel').exists() else 'interrupted'
-        message = str(exc) if status == 'cancelled' else 'Service arrêté par un signal ; reprise possible si le point de contrôle existe.'
+        # Only a cooperative, acknowledged UI cancellation permits automatic
+        # removal. A SIGTERM is an external interruption even if a marker exists.
+        user_cancelled = (job / 'cancel').exists() and not stop_requested
+        status = 'cancelled' if user_cancelled else 'interrupted'
+        message = str(exc) if user_cancelled else 'Service arrêté par un signal ; reprise possible si le point de contrôle existe.'
     except CapacityInsufficient as exc:
         capacity_failure = exc.detail
         report.state['capacity_failure'] = capacity_failure
@@ -1939,31 +1950,74 @@ def service_worker(job):
         status, message = 'error', str(exc)
     finally:
         if report.metrics:
+            if user_cancelled:
+                report.metrics.mark_pause()  # a paused writer is now finalizing
             report.metrics.switch('cleanup')
+        sync_error = None
+        if user_cancelled:
+            # perform() has unwound; file descriptors and WinPE child are closed.
+            # The callback exists only while a validated RW target mount may be
+            # present. Do not sync a guessed device, a stale path or the host FS.
+            cancellation = {'clean': None, 'sync_status': 'pending',
+                            'sync_seconds': None, 'sync_message': 'En cours.'}
+            report.state['cancellation'] = cancellation
+            phase, percent = report.state.get('phase', 1), report.state.get('percent', 0)
+            report.emit(phase, percent, 'Annulation demandée : synchronisation et démontage en cours — ne retirez pas la clé USB.',
+                        force=True, removal={'status': 'running'})
+            if guard.pause_flush is not None:
+                started = time.monotonic()
+                try:
+                    guard.pause_flush()  # mount_check + sync -f on this target only
+                    cancellation.update(sync_status='confirmed', sync_message='Synchronisation ciblée réussie.')
+                except Exception as exc:
+                    sync_error = str(exc) or type(exc).__name__
+                    cancellation.update(sync_status='failed', sync_message='Échec : ' + sync_error)
+                finally:
+                    cancellation['sync_seconds'] = max(0.0, time.monotonic() - started)
+            else:
+                cancellation.update(sync_status='not_needed', sync_message='Pas de montage en écriture de Mahal à synchroniser explicitement ; démontage et UDisks2 requis.')
+            report.emit(phase, percent, cancellation['sync_message'], force=True, removal={'status': 'running'})
         errors = unmount_owned(job)
         report.state['cleanup_unmount_ok'] = not errors
         if errors:
             status = 'error'
             message += ' Démontage incomplet : ' + '; '.join(errors)
-        removal = {'status': 'not_confirmed', 'message': 'Opération non terminée avec succès ; utilisez le bouton d’éjection après contrôle.'}
-        # Capacity refusals are safe to finalize after a normal cleanup, even
-        # while another coordinated job runs on its own reserved device.
-        # Never route generic failures or ambiguous ENOSPC/EIO into this path.
-        if (status == 'success' or capacity_failure is not None) and not errors and not stop_requested and not (job / 'cancel').exists():
+        if sync_error is not None:
+            status = 'error'
+            message += ' Synchronisation de l’annulation échouée : ' + sync_error
+        if user_cancelled:
+            cancellation['clean'] = not errors and sync_error is None and not stop_requested
+            if stop_requested and status == 'cancelled':
+                status = 'interrupted'
+                message += ' Finalisation interrompue par un signal externe.'
+            if cancellation['clean']:
+                message = 'Annulation propre terminée ; éventuels fichiers partiels et point de reprise conservés. Création non validée.'
+        removal = {'status': 'not_confirmed', 'message': 'Finalisation non validée pour le retrait automatique ; utilisez le bouton d’éjection après contrôle.'}
+        # Success (including a late cancel marker after all checks), explicit
+        # capacity refusal, or clean voluntary cancellation. Generic failures,
+        # sync failures and external interruptions must not route to PowerOff.
+        clean_cancel = user_cancelled and status == 'cancelled'
+        capacity_eject = capacity_failure is not None and not (job / 'cancel').exists()
+        if (status == 'success' or capacity_eject or clean_cancel) and not errors and sync_error is None and not stop_requested:
             if report.metrics:
                 report.metrics.switch('eject')
             def announce(text):
-                phase, percent = (report.state.get('phase', 1), report.state.get('percent', 0)) if capacity_failure else (3, 99)
+                phase, percent = (report.state.get('phase', 1), report.state.get('percent', 0)) if capacity_failure or clean_cancel else (3, 99)
                 report.emit(phase, percent, text, force=True, removal={'status': 'running'})
             try:
-                if capacity_failure:
+                if clean_cancel:
+                    announce(message + ' Retrait sécurisé automatique — ne retirez pas la clé USB.')
+                elif capacity_failure:
                     announce(message + ' Retrait sécurisé automatique du support refusé — ne retirez pas la clé USB.')
-                    # At preflight the original session volume can still be mounted.
-                    # UDisks must unmount it normally, revalidate identity and power it off.
+                else:
+                    announce('Retrait sécurisé en cours — ne retirez pas la clé USB.')
+                # During early cancellation or preflight refusal, an original
+                # session volume can still be mounted. Only normal, validated
+                # UDisks unmounts are permitted, then PowerOff of this disk.
+                if clean_cancel or capacity_failure:
                     removal = eject_disk(config['disk'], pwd.getpwuid(config['uid']).pw_name,
                                          allow_unmount=True, progress=announce)
                 else:
-                    announce('Retrait sécurisé en cours — ne retirez pas la clé USB.')
                     removal = eject_disk(config['disk'], pwd.getpwuid(config['uid']).pw_name, progress=announce)
             except Exception as exc:
                 removal = {'status': 'not_confirmed', 'message': str(exc)}
@@ -3144,7 +3198,7 @@ def gui_main(abnormal, log_event):
             m = meminfo()
             if not m.get('SwapTotal'):
                 detail += '\n\nATTENTION : aucun SWAP actif. Recommandé pour une opération volumineuse.'
-            detail += '\n\nAprès réussite ou refus explicite de capacité, Mahal tentera le retrait sécurisé du support. Attendez la confirmation explicite.'
+            detail += '\n\nAprès réussite, refus explicite de capacité ou annulation propre, Mahal tentera le retrait sécurisé du support. Attendez la confirmation explicite.'
             if dialog(title, detail, Gtk.MessageType.WARNING, True):
                 invoke(['--launch', mode, str(iso), json.dumps(identity(disk)),
                         node['maj:min'], node.get('uuid') or ''])
@@ -3251,7 +3305,7 @@ def gui_main(abnormal, log_event):
                     f'{state["message"]}\n{detail}\n\n'
                     'Le service contrôlera l’identité de la clé et l’empreinte de l’ISO. '
                     'Seuls les montages résiduels de cette tâche seront nettoyés. Aucun formatage. '
-                     'Après réussite, Mahal tentera le retrait sécurisé.')
+                     'Après réussite ou annulation propre, Mahal tentera le retrait sécurisé.')
             while True:
                 d = Gtk.MessageDialog(transient_for=window, modal=True, message_type=Gtk.MessageType.WARNING,
                                       buttons=Gtk.ButtonsType.NONE, text='Une tâche précédente doit être récupérée')
@@ -3784,7 +3838,7 @@ def gui_main(abnormal, log_event):
         if not ident:
             return
         if confirm and not dialog('Annuler cette tâche ?',
-            f'Tâche {ident[:8]} : les écritures seront synchronisées et les montages démontés si possible. Les autres tâches continuent.',
+            f'Tâche {ident[:8]} : les écritures seront synchronisées et les montages démontés si possible, puis Mahal tentera automatiquement le retrait sécurisé. Attends l’autorisation explicite avant de retirer la clé. Les autres tâches continuent.',
             Gtk.MessageType.WARNING, True):
             return
         invoke([action,ident])
@@ -5095,6 +5149,150 @@ def self_test():
             for busy,status,present,protected in ((True,'success',False,False),(False,'running',False,False),
                     (False,'success',None,False),(False,'success',True,False),(False,'interrupted',False,True)):
                 self.assertEqual(tab_close_after_absence(busy,status,present,10,20,protected=protected),(None,False))
+
+        def cancellation_worker_fixture(self, *, phase=2, paused=False, marker=True,
+                                        writable=True, sync_error=None, unmount_error=None,
+                                        eject_error=None, external=False, signal_during_sync=False,
+                                        outcome='cancel'):
+            job = self.root / 'job'; job.mkdir()
+            cp = job / 'recovery.json'
+            cp.write_text('checkpoint preserved')
+            if marker:
+                (job / 'cancel').touch()
+            expected = {'path': '/dev/test', 'diskseq': '123'}
+            config = {'uid': 1000, 'disk': expected, 'coordinated': True}
+            fake = Mock(); fake.state = {'phase': phase, 'percent': 42,
+                                         'status': 'paused' if paused else 'running'}
+            order = []
+            def flush():
+                order.append('sync')
+                if signal_during_sync:
+                    module.stop_requested = True
+                if sync_error:
+                    raise RuntimeError(sync_error)
+            def operation(job, cfg, report, guard):
+                self.assertTrue(guard.coordinated)
+                guard.pause_flush = flush if writable else None
+                if outcome == 'cancel':
+                    raise Cancelled('Annulation demandée.')
+                if outcome == 'error':
+                    raise RuntimeError('Erreur E/S générique')
+            def unmount(job):
+                order.append('unmount')
+                return [unmount_error] if unmount_error else []
+            def eject(disk, user, **kwargs):
+                order.append('eject')
+                self.assertEqual(disk, expected)
+                self.assertEqual(user, 'test')
+                kwargs['progress']('Démontage contrôlé ; retrait de la seule clé réservée.')
+                if eject_error:
+                    raise RuntimeError(eject_error)
+                return {'status': 'confirmed', 'message': SAFE_REMOVE, 'disk': disk}
+            with patch.object(module, 'read_json', return_value=config), \
+                    patch.object(os, 'geteuid', return_value=0), patch.object(signal, 'signal'), \
+                    patch.object(module, 'stop_requested', external), \
+                    patch.object(module, 'Reporter', return_value=fake), patch.object(module, 'report_watcher'), \
+                    patch.object(module, 'finish_report_watcher'), patch.object(module, 'perform', side_effect=operation), \
+                    patch.object(module, 'unmount_owned', side_effect=unmount), \
+                    patch.object(module, 'cleanup_result', return_value={'message': 'Nettoyage terminé.'}), \
+                    patch.object(module, 'ensure_idle', side_effect=AssertionError('Une autre clé peut continuer')), \
+                    patch.object(module, 'eject_disk', side_effect=eject) as remove, \
+                    patch.object(module.pwd, 'getpwuid', return_value=Mock(pw_name='test')):
+                code = service_worker(job)
+            self.assertEqual(cp.read_text(), 'checkpoint preserved')
+            return code, fake, remove, order
+
+        def test_cancel_clean_sync_unmount_eject_only_selected_disk(self):
+            code, report, eject, order = self.cancellation_worker_fixture()
+            self.assertEqual(order, ['sync', 'unmount', 'eject'])
+            self.assertEqual(code, 1)
+            self.assertEqual(report.finish.call_args.args[0], 'cancelled')
+            self.assertEqual(report.state['removal']['status'], 'confirmed')
+            self.assertTrue(report.state['cancellation']['clean'])
+            self.assertEqual(report.state['cancellation']['sync_status'], 'confirmed')
+            self.assertTrue(eject.call_args.kwargs['allow_unmount'])
+            self.assertTrue(all(call.args[:2] == (2, 42) for call in report.emit.call_args_list))
+            self.assertIn('Création non validée', report.finish.call_args.args[1])
+
+        def test_cancel_while_paused_ends_pause_before_cleanup(self):
+            _, report, _, order = self.cancellation_worker_fixture(paused=True)
+            self.assertEqual(order, ['sync', 'unmount', 'eject'])
+            report.metrics.mark_pause.assert_called_once_with()
+            self.assertEqual(report.metrics.method_calls[0][0], 'mark_pause')
+            self.assertEqual(report.finish.call_args.args[0], 'cancelled')
+
+        def test_cancel_preparation_unmount_original_volume_with_udisks(self):
+            _, report, eject, order = self.cancellation_worker_fixture(phase=1, writable=False)
+            self.assertEqual(order, ['unmount', 'eject'])
+            self.assertEqual(report.state['cancellation']['sync_status'], 'not_needed')
+            self.assertTrue(eject.call_args.kwargs['allow_unmount'])
+            self.assertTrue(all(call.args[:2] == (1, 42) for call in report.emit.call_args_list))
+
+        def test_cancel_verify_readonly_preserves_partial_verification(self):
+            _, report, _, order = self.cancellation_worker_fixture(phase=3, writable=False)
+            self.assertEqual(order, ['unmount', 'eject'])
+            self.assertEqual(report.finish.call_args.args[0], 'cancelled')
+            self.assertTrue(all(call.args[:2] == (3, 42) for call in report.emit.call_args_list))
+
+        def test_cancel_sync_failure_never_powers_off(self):
+            _, report, eject, order = self.cancellation_worker_fixture(sync_error='syncfs EIO')
+            self.assertEqual(order, ['sync', 'unmount'])
+            eject.assert_not_called()
+            self.assertFalse(report.state['cancellation']['clean'])
+            self.assertEqual(report.state['cancellation']['sync_status'], 'failed')
+            self.assertEqual(report.state['removal']['status'], 'not_confirmed')
+            self.assertEqual(report.finish.call_args.args[0], 'error')
+            self.assertIn('syncfs EIO', report.finish.call_args.args[1])
+
+        def test_cancel_unmount_failure_never_powers_off(self):
+            _, report, eject, order = self.cancellation_worker_fixture(unmount_error='Montage occupé')
+            self.assertEqual(order, ['sync', 'unmount'])
+            eject.assert_not_called()
+            self.assertFalse(report.state['cleanup_unmount_ok'])
+            self.assertFalse(report.state['cancellation']['clean'])
+            self.assertEqual(report.finish.call_args.args[0], 'error')
+
+        def test_cancel_ejection_failure_keeps_cancelled_and_warns(self):
+            _, report, eject, order = self.cancellation_worker_fixture(eject_error='PowerOff refusé')
+            self.assertEqual(order, ['sync', 'unmount', 'eject'])
+            eject.assert_called_once()
+            self.assertTrue(report.state['cancellation']['clean'])
+            self.assertEqual(report.state['removal']['status'], 'not_confirmed')
+            self.assertEqual(report.finish.call_args.args[0], 'cancelled')
+            self.assertIn(UNSAFE_REMOVE, report.finish.call_args.args[1])
+
+        def test_cancel_external_signal_even_with_marker_is_not_clean_cancel(self):
+            _, report, eject, order = self.cancellation_worker_fixture(external=True)
+            self.assertEqual(order, ['unmount'])
+            eject.assert_not_called()
+            self.assertNotIn('cancellation', report.state)
+            self.assertEqual(report.finish.call_args.args[0], 'interrupted')
+
+        def test_cancel_missing_marker_is_not_clean_cancel(self):
+            _, report, eject, order = self.cancellation_worker_fixture(marker=False)
+            self.assertEqual(order, ['unmount'])
+            eject.assert_not_called()
+            self.assertEqual(report.finish.call_args.args[0], 'interrupted')
+
+        def test_cancel_signal_during_sync_prevents_ejection(self):
+            _, report, eject, order = self.cancellation_worker_fixture(signal_during_sync=True)
+            self.assertEqual(order, ['sync', 'unmount'])
+            eject.assert_not_called()
+            self.assertFalse(report.state['cancellation']['clean'])
+            self.assertEqual(report.finish.call_args.args[0], 'interrupted')
+
+        def test_cancel_marker_does_not_convert_generic_error_to_ejection(self):
+            _, report, eject, order = self.cancellation_worker_fixture(outcome='error')
+            self.assertEqual(order, ['unmount'])
+            eject.assert_not_called()
+            self.assertEqual(report.finish.call_args.args[0], 'error')
+
+        def test_cancel_late_marker_after_success_does_not_skip_ejection(self):
+            code, report, eject, order = self.cancellation_worker_fixture(outcome='success', writable=False)
+            self.assertEqual(code, 0)
+            self.assertEqual(order, ['unmount', 'eject'])
+            self.assertNotIn('allow_unmount', eject.call_args.kwargs)
+            self.assertEqual(report.finish.call_args.args[0], 'success')
 
         def test_eject_service_preserves_creation_result_on_ejection_failure(self):
             job=self.root/'job'; job.mkdir()
