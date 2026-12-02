@@ -1,4 +1,4 @@
-"""Mahal sequential USB benchmark, GPL-3.0-only.
+"""Mahal file-based USB benchmarks, GPL-3.0-only.
 
 Only normal files, created exclusively on the selected mounted USB filesystem.
 The privileged supervisor in mahal.py holds the common operation lock; this
@@ -24,7 +24,9 @@ import uuid
 
 MIB = 2 ** 20
 CHUNK = 4 * MIB
-SIZES = (64, 256, 1024, 2048)
+SIZES = (64, 256, 1024, 2048, 3072)
+SMALL_SIZES = (4096, 16384, 65536, 262144)
+SMALL_REPEAT = 500
 DEFAULT_SIZE = 256
 RESERVE = 64 * MIB
 SYNC_WINDOW = 64 * MIB
@@ -44,6 +46,219 @@ def test_size(value):
     if not isinstance(value, int) or isinstance(value, bool) or value not in SIZES:
         raise ValueError('Taille de benchmark non autorisée.')
     return value * MIB
+
+
+
+def profile(value):
+    """Strict allowlist shared by the root supervisor and unprivileged worker."""
+    if value == 'small':
+        return 'small-files', sum(SMALL_SIZES) * SMALL_REPEAT
+    if not isinstance(value, str) or value not in tuple(str(n) for n in SIZES):
+        raise ValueError('Profil de benchmark non autorisé.')
+    return ('prolonged' if value == '3072' else 'sequential'), test_size(int(value))
+
+
+def latency_stats(samples):
+    # Nearest-rank percentiles. Input times are measured in seconds.
+    if not samples:
+        return None
+    import math
+    values = sorted(samples)
+    def percentile(p):
+        return round(values[max(0, math.ceil(p * len(values)) - 1)] * 1000, 3)
+    return dict(count=len(values), mean_ms=round(sum(values)*1000/len(values),3),
+                p50_ms=percentile(.5), p95_ms=percentile(.95),
+                p99_ms=percentile(.99), max_ms=round(values[-1]*1000,3))
+
+
+def sync_directory(fd):
+    try:
+        os.fsync(fd)
+        return True
+    except OSError as exc:
+        if exc.errno not in UNSUPPORTED:
+            raise
+        return False
+
+
+def read_small_file(dfd, name, original, size, direct):
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC |
+                 (os.O_DIRECT if direct else 0), dir_fd=dfd)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or not same_inode(st, original) or st.st_size != size or st.st_nlink != 1:
+            raise RuntimeError('Fichier de benchmark remplacé ou taille modifiée.')
+        digest = hashlib.sha256()
+        done = 0
+        with mmap.mmap(-1, size) as buf:
+            while done < size:
+                view = memoryview(buf)[:size-done]
+                try:
+                    n = os.readv(fd, [view])
+                    if n <= 0 or n > len(view):
+                        raise RuntimeError('Lecture de taille incohérente.')
+                    digest.update(view[:n])
+                finally:
+                    view.release()
+                done += n
+        if os.fstat(fd).st_size != size:
+            raise RuntimeError('Taille modifiée pendant la lecture.')
+        if not direct:
+            fadvise_drop(fd)
+        return digest.hexdigest()
+    finally:
+        os.close(fd)
+
+
+def run_small_files(dfd, guard, cancelled, emit, *, repeat=SMALL_REPEAT, force_buffered=False):
+    """Only a newly created directory and an explicit inventory of owned files.
+
+    Never recursively delete a directory, even on cancellation. Root path and
+    mount are pinned by fd; a changed identity prevents further cleanup.
+    Each file is synced before closing. No global cache drop.
+    """
+    if type(repeat) is not int or not 1 <= repeat <= SMALL_REPEAT:
+        raise ValueError('Nombre de fichiers non autorisé.')
+    sizes = SMALL_SIZES * repeat
+    total = sum(sizes)
+    count = len(sizes)
+    report = dict(profile='small-files', bytes=total, files=count, sizes_bytes=list(SMALL_SIZES),
+                  files_per_size=repeat, files_written=0, files_verified=0,
+                  written_bytes=0, verified_bytes=0, status='error', cleanup='not-created',
+                  write=None, read=None, integrity=None, error=None,
+                  direct_files=0, buffered_files=0, directory_sync=True)
+    name = '.mahal-benchmark-' + uuid.uuid4().hex + '.dir'
+    owned = []
+    tfd = None
+    created = False
+    ws, rs, ss = [], [], []
+    cache_drop = True
+    write_start = read_start = None
+    def check(force=False):
+        if cancelled():
+            raise Cancelled('Annulation demandée.')
+        guard.check(force=force)
+    def verify_directory():
+        a = os.stat(name, dir_fd=dfd, follow_symlinks=False)
+        b = os.fstat(tfd)
+        if not stat.S_ISDIR(a.st_mode) or not same_inode(a,b) or fd_mount(tfd)['id'] != fd_mount(dfd)['id']:
+            raise RuntimeError('Dossier temporaire remplacé ou remonté.')
+    try:
+        check(True)
+        v = os.fstatvfs(dfd)
+        allocation = max(v.f_frsize, v.f_bsize, 1)
+        # Estimate per-file cluster rounding plus conservative directory overhead.
+        needed = sum(((n+allocation-1)//allocation)*allocation for n in sizes) + count*allocation
+        report['required_estimated_bytes'] = needed + RESERVE
+        report['free_before_bytes'] = space_check(dfd, needed)
+        if v.f_files and v.f_favail < count+1:
+            raise RuntimeError('Nombre d’inodes disponibles insuffisant.')
+        os.mkdir(name, 0o700, dir_fd=dfd)
+        created = True
+        report.update(cleanup='pending', temporary_file=name)
+        tfd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dfd)
+        verify_directory()
+        write_start = time.monotonic()
+        report['directory_sync'] = sync_directory(dfd)
+        emit('write', 0, total, None, f'Création de {count} fichiers temporaires')
+        for i, size in enumerate(sizes):
+            check()
+            verify_directory()
+            data = os.urandom(size)
+            digest = hashlib.sha256(data).hexdigest()
+            filename = f'{i:05d}.dat'
+            t = time.monotonic()
+            fd = os.open(filename, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                         0o600, dir_fd=tfd)
+            try:
+                owned.append((filename, os.fstat(fd), size, digest))
+                write_all(fd, data)
+                report['written_bytes'] += size
+                started = time.monotonic()
+                os.fsync(fd)
+                ss.append(elapsed(started))
+                cache_drop = fadvise_drop(fd) and cache_drop
+            finally:
+                os.close(fd)
+            ws.append(elapsed(t))
+            report['files_written'] += 1
+            emit('write', report['written_bytes'], total, rate(report['written_bytes'], elapsed(write_start)),
+                 f"Fichiers créés et synchronisés : {i+1}/{count}")
+        check(True)
+        verify_directory()
+        emit('sync', total, total, None, 'Synchronisation du dossier temporaire')
+        report['directory_sync'] = sync_directory(tfd) and report['directory_sync']
+        duration = elapsed(write_start)
+        report['write'] = dict(seconds=round(duration,6), mib_s=rate(total,duration),
+                               files_s=round(count/duration,2), sync_count=len(ss),
+                               sync_seconds=round(sum(ss),6), mode='per-file-fsync')
+        report['cache_drop_requested'] = cache_drop
+        direct = not force_buffered and hasattr(os,'O_DIRECT')
+        read_start = time.monotonic()
+        emit('read', 0, total, None, 'Relecture et vérification SHA-256 de chaque fichier')
+        for i,(filename, original, size, digest) in enumerate(owned):
+            check()
+            verify_directory()
+            t = time.monotonic()
+            try:
+                actual = read_small_file(tfd, filename, original, size, direct)
+            except OSError as exc:
+                if not direct or exc.errno not in UNSUPPORTED:
+                    raise
+                report['direct_fallback'] = str(exc)
+                direct = False
+                actual = read_small_file(tfd, filename, original, size, False)
+            if actual != digest:
+                report['integrity'] = False
+                raise RuntimeError('Empreinte SHA-256 différente : '+filename)
+            rs.append(elapsed(t))
+            report['direct_files' if direct else 'buffered_files'] += 1
+            report['files_verified'] += 1
+            report['verified_bytes'] += size
+            emit('read', report['verified_bytes'], total, rate(report['verified_bytes'], elapsed(read_start)),
+                 f"Fichiers vérifiés : {i+1}/{count} ({'O_DIRECT' if direct else 'tamponné'})")
+        check(True)
+        verify_directory()
+        duration = elapsed(read_start)
+        report['read'] = dict(seconds=round(duration,6), mib_s=rate(total,duration), files_s=round(count/duration,2),
+                              mode='mixed' if report['direct_files'] and report['buffered_files'] else ('direct' if direct else 'buffered'))
+        report.update(status='success', integrity=True)
+    except Cancelled as exc:
+        report.update(status='cancelled', error=str(exc))
+    except Exception as exc:
+        report.update(status='error', error=str(exc))
+    finally:
+        report['latencies'] = dict(write_file=latency_stats(ws), fsync_file=latency_stats(ss), read_verify_file=latency_stats(rs))
+        if created:
+            try:
+                if tfd is None:
+                    raise RuntimeError('Impossible de confirmer l’identité du dossier créé.')
+                guard.check(force=True) # even when cancelled, do not clean a changed mount
+                verify_directory()
+                for filename, original, _, _ in owned:
+                    try:
+                        st = os.stat(filename, dir_fd=tfd, follow_symlinks=False)
+                    except FileNotFoundError:
+                        continue
+                    if not stat.S_ISREG(st.st_mode) or not same_inode(st,original) or st.st_nlink != 1:
+                        raise RuntimeError('Fichier remplacé : nettoyage interrompu, aucune suppression de ce fichier.')
+                    os.unlink(filename, dir_fd=tfd)
+                if os.listdir(tfd):
+                    raise RuntimeError('Contenu inattendu : dossier temporaire conservé.')
+                report['directory_sync'] = sync_directory(tfd) and report['directory_sync']
+                guard.check(force=True)
+                verify_directory()
+                os.rmdir(name, dir_fd=dfd)
+                report['directory_sync'] = sync_directory(dfd) and report['directory_sync']
+                report['cleanup'] = 'deleted' if report['directory_sync'] else 'deleted-directory-sync-unavailable'
+            except Exception as exc:
+                report.update(cleanup='failed', cleanup_error=str(exc))
+                if report['status'] == 'success':
+                    report.update(status='error',error='Test réussi, nettoyage non confirmé.')
+            finally:
+                if tfd is not None:
+                    os.close(tfd)
+    return report
 
 
 def unescape(value):
@@ -308,9 +523,9 @@ def emit_json(event):
     print(json.dumps(event, ensure_ascii=False), flush=True)
 
 
-def worker(engine, payload, size_mib):
+def worker(engine, payload, selection):
     require_user()
-    total = test_size(size_mib)
+    kind, total = profile(selection)
     # Revalidate the selection AFTER privilege drop, using the existing engine protections.
     user = engine.pwd.getpwuid(os.getuid()).pw_name
     disk, node, path = engine.selected_disk(payload['path'], user)
@@ -350,13 +565,14 @@ def worker(engine, payload, size_mib):
     try:
         guard = MountGuard(path, dfd, node['maj:min'], payload['disk'])
         usb = engine.load_diagnostics().usb_details(engine.load_diagnostics().block_sysfs(disk['kname']))
-        report = run_io(dfd, total, guard, cancelled, emit)
-        report.update(schema=1, timestamp=dt.datetime.now(dt.timezone.utc).isoformat(),
+        report = (run_small_files(dfd, guard, cancelled, emit) if kind == "small-files"
+                  else run_io(dfd, total, guard, cancelled, emit))
+        report.update(schema=2, profile=kind, mahal_version=engine.VERSION, timestamp=dt.datetime.now(dt.timezone.utc).isoformat(),
                       disk=payload['disk'], volume=dict(path=path, uuid=node.get('uuid'),
                       partuuid=node.get('partuuid'), filesystem=guard.record['filesystem'],
                       mount_options=guard.record['options'], super_options=guard.record['super_options']),
                       usb=usb, limitations=['Débit applicatif : génération aléatoire et SHA-256 inclus.',
-                      'Fsync tous les 64 Mio et à la fin ; les caches internes du support restent actifs.',
+                      ('Fsync par fichier, latences applicatives ; les caches internes restent actifs.' if kind == 'small-files' else 'Fsync tous les 64 Mio et à la fin ; les caches internes du support restent actifs.'),
                       'O_DIRECT est demandé lorsque possible ; le mode tamponné ne garantit pas une lecture sans cache.',
                       'Un test partiel ne certifie ni la capacité réelle ni la fiabilité de toute la mémoire.'])
         emit_json(dict(event='result', report=report))
@@ -387,13 +603,25 @@ def save_report(report, base=None):
 def summary(report):
     lines = [f"Résultat : {dict(success='réussi', cancelled='annulé', error='échec').get(report['status'], report['status'])}",
              f"Taille : {report['bytes']/MIB:g} Mio"]
+    if report.get('profile') == 'small-files':
+        lines.append(f"Petits fichiers : {report['files_written']}/{report['files']} écrits ; {report['files_verified']}/{report['files']} vérifiés.")
     if report.get('write'):
         w = report['write']
         lines.append(f"Écriture synchronisée : {w['mib_s']:.2f} Mio/s ({w['seconds']:.2f} s, fsync {w['sync_seconds']:.2f} s)")
+        if 'files_s' in w:
+            lines.append(f"Écriture : {w['files_s']:.2f} fichiers/s")
     if report.get('read'):
         r = report['read']
-        mode = 'O_DIRECT accepté (contournement du cache demandé)' if r['mode'] == 'direct' else 'tamponnée (cache non garanti)'
+        mode = {'direct':'O_DIRECT accepté (contournement du cache demandé)', 'mixed':'mixte O_DIRECT/tamponnée (cache non garanti)'}.get(r['mode'],'tamponnée (cache non garanti)')
         lines.append(f"Lecture + SHA-256 : {r['mib_s']:.2f} Mio/s ({r['seconds']:.2f} s, {mode})")
+    if report.get('profile') == 'small-files':
+        lines.append(f"Relectures : {report['direct_files']} directes, {report['buffered_files']} tamponnées.")
+        if report.get('read'):
+            lines.append(f"Lecture : {report['read']['files_s']:.2f} fichiers/s")
+        for key,label in [('write_file','Création + écriture + fsync'),('fsync_file','Fsync'),('read_verify_file','Lecture + SHA-256')]:
+            stats = report.get('latencies',{}).get(key)
+            if stats:
+                lines.append(f"{label} : médiane {stats['p50_ms']:.3f} ms, P95 {stats['p95_ms']:.3f} ms, P99 {stats['p99_ms']:.3f} ms, max {stats['max_ms']:.3f} ms ({stats['count']} mesures)")
     if report.get('integrity') is not None:
         lines.append('Intégrité SHA-256 : ' + ('identique' if report['integrity'] else 'DIFFÉRENTE'))
     speed = (report.get('usb') or {}).get('speed', {})
@@ -403,7 +631,7 @@ def summary(report):
     if report['cleanup'] == 'failed':
         lines.append('Nettoyage non confirmé : ' + report.get('temporary_file', '') + ' — ' + report.get('cleanup_error', ''))
     elif report['cleanup'].startswith('deleted'):
-        lines.append('Fichier temporaire supprimé.' + (' Synchronisation du dossier non prise en charge.' if report['cleanup'] != 'deleted' else ''))
+        lines.append(('Dossier et fichiers temporaires supprimés.' if report.get('profile') == 'small-files' else 'Fichier temporaire supprimé.') + (' Synchronisation du dossier non prise en charge.' if report['cleanup'] != 'deleted' else ''))
     elif report['cleanup'] == 'absent':
         lines.append('Fichier temporaire déjà absent.')
     lines.append('Mesures applicatives, pas le débit théorique du bus. Test partiel, pas une certification de capacité.')
@@ -415,8 +643,8 @@ def show_dialog(parent, payload, executable, reports):
     import gi
     gi.require_version('Gtk', '3.0')
     from gi.repository import Gtk, GLib
-    dialog = Gtk.Dialog(title='Mahal — Benchmark séquentiel USB', transient_for=parent, modal=True)
-    dialog.set_default_size(710, 430)
+    dialog = Gtk.Dialog(title='Mahal — Benchmark USB', transient_for=parent, modal=True)
+    dialog.set_default_size(790, 560)
     dialog.add_button('Éjecter la clé USB', 1)
     dialog.add_button('Fermer', Gtk.ResponseType.CLOSE)
     area = dialog.get_content_area()
@@ -426,17 +654,18 @@ def show_dialog(parent, payload, executable, reports):
     desc.set_line_wrap(True)
     desc.set_selectable(True)
     area.pack_start(desc, False, False, 0)
-    warning = Gtk.Label(label='Écriture et relecture d’un fichier temporaire. Aucun formatage. Sauvegarder la clé : un support défectueux ou contrefait peut corrompre ses données existantes.', xalign=0)
+    warning = Gtk.Label(label='Écriture et relecture de fichiers temporaires. Aucun formatage. Sauvegarder la clé : un support défectueux ou contrefait peut corrompre ses données existantes.', xalign=0)
     warning.set_line_wrap(True)
     area.pack_start(warning, False, False, 0)
     row = Gtk.Box(spacing=8)
     size = Gtk.ComboBoxText()
     for n in SIZES:
-        size.append(str(n), f'{n} Mio' if n < 1024 else f'{n//1024} Gio')
+        size.append(str(n), f'{n} Mio' if n < 1024 else (f'{n//1024} Gio — prolongé' if n == 3072 else f'{n//1024} Gio'))
+    size.append('small', '2 000 petits fichiers — latences (166 Mio)')
     size.set_active_id(str(DEFAULT_SIZE))
     start = Gtk.Button(label='Lancer le benchmark')
     cancel = Gtk.Button(label='Annuler le test')
-    row.pack_start(Gtk.Label(label='Taille du fichier :'), False, False, 0)
+    row.pack_start(Gtk.Label(label='Profil :'), False, False, 0)
     for w in (size, start, cancel):
         row.pack_start(w, False, False, 0)
     area.pack_start(row, False, False, 0)
@@ -500,18 +729,20 @@ def show_dialog(parent, payload, executable, reports):
     def run(*_):
         if state['busy']:
             return
-        mib = int(size.get_active_id())
+        selection = size.get_active_id()
+        kind,total = profile(selection)
+        description = f'{total/MIB:.2f} Mio' + (' répartis en 2 000 fichiers synchronisés individuellement' if kind == 'small-files' else ' dans un fichier')
         confirm = Gtk.MessageDialog(transient_for=dialog, modal=True, message_type=Gtk.MessageType.WARNING,
                                     buttons=Gtk.ButtonsType.OK_CANCEL, text='Confirmer le test d’écriture ?')
-        confirm.format_secondary_text(f'{mib} Mio seront écrits puis relus sur {payload["path"]}. Utiliser uniquement un support sauvegardé.')
+        confirm.format_secondary_text(f'{description} seront écrits puis relus sur {payload["path"]}. Utiliser uniquement un support sauvegardé.')
         confirm.set_default_response(Gtk.ResponseType.CANCEL)
         accepted = confirm.run() == Gtk.ResponseType.OK
         confirm.destroy()
         if not accepted:
             return
         try:
-            operation = reports.Operation('benchmark-sequentiel', payload['disk'].get('model') or 'USB')
-            operation.event(f'Test de {mib} Mio demandé ; autorisation et contrôle du volume.')
+            operation = reports.Operation({'small-files':'benchmark-petits-fichiers','prolonged':'benchmark-prolonge','sequential':'benchmark-sequentiel'}[kind], payload['disk'].get('model') or 'USB')
+            operation.event(f'Test de {description} demandé ; autorisation et contrôle du volume.')
         except Exception as exc:
             info.set_text('Rapport non initialisé : ' + str(exc))
             return
@@ -530,7 +761,7 @@ def show_dialog(parent, payload, executable, reports):
             journal_error = None
             try:
                 args = ['/usr/bin/pkexec', '/usr/bin/python3', '-I', '-B', executable,
-                        '--benchmark', json.dumps(payload, ensure_ascii=False), str(mib)]
+                        '--benchmark', json.dumps(payload, ensure_ascii=False), selection]
                 with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                       stderr=subprocess.STDOUT) as proc:
                     with lock:
@@ -746,6 +977,152 @@ def self_test():
             text = summary(report)
             self.assertIn('cache non garanti', text)
             self.assertIn('Fichier temporaire supprimé', text)
+
+        def small_files(self, cancelled=lambda: False, **kwargs):
+            kwargs.setdefault('force_buffered', True)
+            return run_small_files(self.fd,self.guard,cancelled,lambda *e: self.events.append(e),repeat=1,**kwargs)
+
+        def test_profiles_allowlist(self):
+            self.assertEqual(profile('small'),('small-files',174080000))
+            self.assertEqual(profile('3072'),('prolonged',3*2**30))
+            self.assertEqual(profile('256'),('sequential',256*MIB))
+            for bad in (None,64,True,'0','4096','+64',' 64','../../small','small-files'):
+                with self.assertRaises(ValueError): profile(bad)
+
+        def test_small_files_integrity_and_cleanup(self):
+            report=self.small_files()
+            self.assertEqual(report['status'],'success',report)
+            self.assertTrue(report['integrity'])
+            self.assertEqual(report['files_written'],4)
+            self.assertEqual(report['files_verified'],4)
+            self.assertEqual(report['write']['sync_count'],4)
+            self.assertEqual(report['buffered_files'],4)
+            self.assertEqual(report['verified_bytes'],sum(SMALL_SIZES))
+            self.assertEqual(report['latencies']['write_file']['count'],4)
+            self.assertEqual(report['latencies']['read_verify_file']['count'],4)
+            self.assertEqual(list(self.path.iterdir()),[])
+            self.assertIn('P95',summary(report))
+
+        def test_small_files_direct_or_fallback(self):
+            r=self.small_files(force_buffered=False)
+            self.assertEqual(r['status'],'success',r)
+            self.assertEqual(r['direct_files']+r['buffered_files'],4)
+            self.assertTrue(r['integrity'])
+
+        def test_small_files_direct_unsupported(self):
+            real=read_small_file
+            def fake(dfd,name,original,size,direct):
+                if direct: raise OSError(errno.EINVAL,'unsupported')
+                return real(dfd,name,original,size,direct)
+            with patch.object(module,'read_small_file',side_effect=fake):
+                r=self.small_files(force_buffered=False)
+            self.assertEqual(r['status'],'success',r)
+            self.assertEqual(r['buffered_files'],4)
+            if hasattr(os,'O_DIRECT'): self.assertIn('direct_fallback',r)
+
+        def test_small_files_io_error_no_fallback(self):
+            with patch.object(module,'read_small_file',side_effect=OSError(errno.EIO,'read error')) as reader:
+                r=self.small_files(force_buffered=False)
+            self.assertEqual(r['status'],'error')
+            self.assertEqual(reader.call_count,1)
+            self.assertEqual(list(self.path.iterdir()),[])
+
+        def test_small_files_cancelled_before_create(self):
+            r=self.small_files(cancelled=lambda: True)
+            self.assertEqual(r['status'],'cancelled')
+            self.assertEqual(r['cleanup'],'not-created')
+            self.assertEqual(list(self.path.iterdir()),[])
+
+        def test_small_files_cancelled_after_first_write(self):
+            r=self.small_files(cancelled=lambda: any(e[0]=='write' and e[1]>0 for e in self.events))
+            self.assertEqual(r['status'],'cancelled',r)
+            self.assertEqual(r['files_written'],1)
+            self.assertEqual(list(self.path.iterdir()),[])
+
+        def test_small_files_cancelled_after_first_read(self):
+            r=self.small_files(cancelled=lambda: any(e[0]=='read' and e[1]>0 for e in self.events))
+            self.assertEqual(r['status'],'cancelled',r)
+            self.assertEqual(r['files_verified'],1)
+            self.assertEqual(list(self.path.iterdir()),[])
+
+        def test_small_files_low_space(self):
+            with patch.object(module,'space_check',side_effect=RuntimeError('insufficient')):
+                r=self.small_files()
+            self.assertEqual(r['status'],'error')
+            self.assertEqual(r['cleanup'],'not-created')
+            self.assertEqual(list(self.path.iterdir()),[])
+
+        def test_small_files_sync_failure(self):
+            real=os.fsync
+            def fake(fd):
+                if stat.S_ISREG(os.fstat(fd).st_mode): raise OSError(errno.EIO,'sync error')
+                return real(fd)
+            with patch.object(os,'fsync',side_effect=fake): r=self.small_files()
+            self.assertEqual(r['status'],'error')
+            self.assertEqual(r['files_written'],0)
+            self.assertIsNone(r['read'])
+            self.assertEqual(list(self.path.iterdir()),[])
+
+        def test_small_files_directory_sync_unsupported(self):
+            real=os.fsync
+            def fake(fd):
+                if stat.S_ISDIR(os.fstat(fd).st_mode): raise OSError(errno.EINVAL,'unsupported')
+                return real(fd)
+            with patch.object(os,'fsync',side_effect=fake): r=self.small_files()
+            self.assertEqual(r['status'],'success',r)
+            self.assertFalse(r['directory_sync'])
+            self.assertEqual(r['cleanup'],'deleted-directory-sync-unavailable')
+
+        def test_small_files_integrity_failure(self):
+            with patch.object(module,'read_small_file',return_value='0'*64): r=self.small_files()
+            self.assertEqual(r['status'],'error')
+            self.assertFalse(r['integrity'])
+            self.assertEqual(list(self.path.iterdir()),[])
+
+        def test_small_files_collision_preserves_directory(self):
+            ident='0'*32
+            target=self.path/('.mahal-benchmark-'+ident+'.dir'); target.mkdir()
+            (target/'keep').write_bytes(b'keep')
+            with patch.object(uuid,'uuid4',return_value=Mock(hex=ident)): r=self.small_files()
+            self.assertEqual(r['cleanup'],'not-created')
+            self.assertEqual((target/'keep').read_bytes(),b'keep')
+
+        def test_small_files_replacement_not_deleted(self):
+            def replace(*e):
+                if e[0]=='write' and e[1]==SMALL_SIZES[0]:
+                    target=next(self.path.iterdir())/'00000.dat'
+                    target.rename(target.with_name('original'))
+                    target.write_bytes(b'new')
+            r=run_small_files(self.fd,self.guard,lambda:False,replace,repeat=1,force_buffered=True)
+            self.assertEqual(r['status'],'error',r)
+            self.assertEqual(r['cleanup'],'failed')
+            self.assertEqual((next(self.path.iterdir())/'00000.dat').read_bytes(),b'new')
+
+        def test_small_files_extra_file_not_deleted(self):
+            def add(*e):
+                if e[0]=='write' and e[1]==0: (next(self.path.iterdir())/'keep').write_bytes(b'keep')
+            r=run_small_files(self.fd,self.guard,lambda:False,add,repeat=1,force_buffered=True)
+            self.assertEqual(r['status'],'error')
+            self.assertEqual(r['cleanup'],'failed')
+            self.assertEqual((next(self.path.iterdir())/'keep').read_bytes(),b'keep')
+
+        def test_small_files_guard_failure_preserves_created_files(self):
+            def check(force=False):
+                if any(e[0]=='write' and e[1]>0 for e in self.events): raise RuntimeError('changed')
+            self.guard.check.side_effect=check
+            r=self.small_files()
+            self.assertEqual(r['status'],'error')
+            self.assertEqual(r['cleanup'],'failed')
+            self.assertTrue((next(self.path.iterdir())/'00000.dat').exists())
+
+        def test_latency_percentiles(self):
+            self.assertIsNone(latency_stats([]))
+            r=latency_stats([.001,.002,.003,.004,.100])
+            self.assertEqual(r['count'],5)
+            self.assertEqual(r['p50_ms'],3)
+            self.assertEqual(r['p95_ms'],100)
+            self.assertEqual(r['p99_ms'],100)
+            self.assertEqual(r['max_ms'],100)
 
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(Tests)
     return 0 if unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful() else 1

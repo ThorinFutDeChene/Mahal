@@ -288,7 +288,7 @@ def volume_label(src, files, iso):
     return label or fallback
 
 
-VERSION = '2.0.0-rc3-dev16'
+VERSION = '2.0.0-rc3-dev17'
 # Keep the original root-owned job store and global lock for RC1/RC2 compatibility.
 # Changing it would hide earlier checkpoints and permit concurrent legacy workers.
 BASE = Path('/var/lib/thorinux-cle-usb-v2')
@@ -2859,7 +2859,7 @@ def privileged_benchmark(payload, size):
     uid = auth_uid()
     if not installed_location():
         fail('Benchmark réservé au paquet Debian installé.')
-    load_benchmark().test_size(int(size))
+    load_benchmark().profile(size)
     os.environ['PATH'] = '/usr/sbin:/usr/bin:/sbin:/bin'
     protected_dir(BASE)
     gid = pwd.getpwuid(uid).pw_gid
@@ -2897,7 +2897,7 @@ def benchmark_worker(payload, size, fd_text):
         fail('Verrou de benchmark absent ou invalide.')
     fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     try:
-        return module.worker(sys.modules[__name__], json.loads(payload), int(size))
+        return module.worker(sys.modules[__name__], json.loads(payload), size)
     finally:
         os.close(fd)
 

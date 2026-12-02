@@ -1,3 +1,10 @@
+## 2.0.0-rc3-dev17
+
+- Profil de référence : 2 000 petits fichiers de quatre tailles, fsync par fichier, relecture SHA-256, débits et fichiers/s, latences applicatives moyenne/P50/P95/P99/max.
+- Profil prolongé de 3 Gio avec les protections et la méthode du benchmark séquentiel existant.
+- Lecture directe si possible, repli explicite sans masquer les erreurs E/S. Inventaire des fichiers temporaires, nettoyage non récursif, annulation et refus en cas de modification du support ; archivage automatique par profil et version.
+- 17 tests supplémentaires (297 au total). Recette GTK/USB requise.
+
 ## 2.0.0-rc3-dev16
 
 - Sélecteur direct de volumes pour création, reprise, vérification et benchmark ; actualisation, identification disque/partition et confirmation d’effacement du disque entier. Plus de sélecteur de dossier racine.

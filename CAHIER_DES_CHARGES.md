@@ -3,9 +3,9 @@
 **Éditeur :** Thorinux Systems  
 **Projet :** `ThorinFutDeChene/Mahal` (public, GPL-3.0-only)  
 **Révision :** 2 décembre 2026 — retour de recette n° 001 et exigences complémentaires  
-**Référence de développement :** `2.0.0-rc3-dev16` (lot préparé sur la base de la DEV15 publiée).
+**Référence de développement :** `2.0.0-rc3-dev17` (lot préparé sur la base de la DEV16 publiée).
 
-Ce document complète le cahier des charges existant et rassemble les chantiers de la conversation et du retour de recette n° 001. Les éléments marqués « à développer » ne sont pas inclus dans le lot DEV16. Les validations logicielles ne remplacent pas la recette matérielle.
+Ce document complète le cahier des charges existant et rassemble les chantiers de la conversation et du retour de recette n° 001. Les éléments marqués « à développer » ne sont pas inclus dans le lot DEV17. Les validations logicielles ne remplacent pas la recette matérielle.
 
 ## 1. Contraintes permanentes
 
@@ -222,8 +222,8 @@ Afficher dans l'interface et les rapports :
 | 2.0.0-rc3-dev13 | Cycle des onglets, refus de capacité visible et éjection ciblée | Publiée — recette matérielle requise |
 | 2.0.0-rc3-dev14 | Retrait sécurisé après annulation propre | Publiée — recette matérielle requise |
 | 2.0.0-rc3-dev15 | Fermeture des onglets annulés et reprise explicite | Publiée — recette matérielle requise |
-| 2.0.0-rc3-dev16 | Sélection directe des volumes USB | Implémentation DEV — priorité 1 |
-| 2.0.0-rc3-dev17 | Petits fichiers, latences, test prolongé | À développer — priorité 2 |
+| 2.0.0-rc3-dev16 | Sélection directe des volumes USB | Publiée — recette matérielle requise |
+| 2.0.0-rc3-dev17 | Petits fichiers, latences, test prolongé | Implémentation DEV — priorité 2 |
 | 2.0.0-rc3-dev18 | Comparatif par clé/port/FS/méthode | À développer — priorité 2 |
 | 2.0.0-rc3 | Recette consolidée des lots précédents | À valider |
 | 2.0.0-rc4 | F3 et historique avancé | À développer |
@@ -284,3 +284,12 @@ La répartition des lots est une proposition et ne constitue pas un engagement d
 - Création : volumes montés ou non et disque USB sans partition ; toujours confirmer l’effacement du disque entier. Reprise/vérification : partition EFI FAT32 identifiable, montée ou non. Benchmark : volume monté en écriture dans la session, montage vérifiable ; monter via Disques si nécessaire puis actualiser. Aucun montage automatique par Mahal pour le benchmark.
 - Exclure les supports système, non USB, en lecture seule, complexes, non identifiables et réservés. Conserver un instantané de l’identité du disque et du volume ; revalider au lancement privilégié et avant les opérations destructives. Conserver le contrôle SWAP, les réservations, la confirmation, les points de reprise et les protections du moteur.
 - Recette : sélectionner une clé montée, une non montée et une sans partition ; vérifier le filtrage des supports occupés, le refus après débranchement/rebranchement ou changement de partition, la confirmation explicite du disque entier, la reprise et le benchmark sans navigation dans les dossiers. Ne pas utiliser de support contenant des données non sauvegardées.
+
+
+## 18. DEV17 — Profils de benchmark complémentaires
+
+- Profil fixe de 2 000 fichiers : 500 par taille (4, 16, 64, 256 Kio). Données aléatoires, création exclusive dans un dossier dédié, fsync individuel et contrôle SHA-256. Débit, fichiers/s, latences applicatives de création/écriture/synchronisation, synchronisation seule et lecture/vérification (moyenne, P50, P95, P99, maximum et nombre de mesures). Les latences ne sont pas des latences matérielles pures. Lecture directe si possible, repli tamponné identifié, aucune erreur E/S masquée.
+- Profil facultatif 3 Gio, méthode séquentielle existante, sans dépasser la limite de taille d'un fichier FAT32. Contrôle d'espace avec réserve ; profil petits fichiers avec arrondi et marge estimés. Les tests ne certifient pas la capacité physique.
+- Préserver le sélecteur DEV16, le verrou exclusif, les contrôles d'identité du disque et du montage, la confirmation et la perte des privilèges avant écriture. Nettoyage d'un inventaire explicite de fichiers créés par le test, jamais récursif ni d'anciens résidus ; refus si montage/dossier/fichier modifié. En cas d'interruption brutale, conserver et signaler les résidus éventuels pour intervention manuelle.
+- Rapport automatique par profil dans Benchmarks, journal dans Journaux, index dans Historique, méthode et version Mahal, aucune sélection de destination. Comparatif graphique dans DEV18.
+- Recette : profils séquentiels, petits fichiers et 3 Gio sur clé USB sauvegardée ; relever le mode de lecture, les latences et les débits, vérifier l'intégrité, le nettoyage et l'archivage ; simuler manque d'espace, annulation et déconnexion. Les 297 tests unitaires ne remplacent pas cette recette.
