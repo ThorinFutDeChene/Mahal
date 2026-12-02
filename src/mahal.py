@@ -288,7 +288,7 @@ def volume_label(src, files, iso):
     return label or fallback
 
 
-VERSION = '2.0.0-rc3-dev17'
+VERSION = '2.0.0-rc3-dev18'
 # Keep the original root-owned job store and global lock for RC1/RC2 compatibility.
 # Changing it would hide earlier checkpoints and permit concurrent legacy workers.
 BASE = Path('/var/lib/thorinux-cle-usb-v2')
@@ -2197,6 +2197,89 @@ def user_jobs(uid, recent=20):
     return list(result.values())
 
 
+def attempt_inventory(jobs):
+    """Read the privileged per-attempt records; never infer lineage from a disk name.
+
+    Historical damaged records cannot be used to hide a different attempt.
+    The regular tab refresh still reports errors for any displayed record.
+    """
+    states, reusable = {}, set()
+    for job in jobs:
+        if not re.fullmatch(r'[0-9a-f]{32}', job.name):
+            continue
+        try:
+            state = read_json(job / 'state.json')
+            if not isinstance(state, dict) or not state.get('unit'):
+                continue
+            states[job.name] = state
+            if state.get('previous_job') and (state.get('status') == 'success' or
+                    recovery_mode(load_checkpoint(job))):
+                reusable.add(job.name)
+        except (OSError, ValueError, TypeError, KeyError, AttributeError):
+            continue
+    return states, reusable
+
+
+def recovery_successors(states, reusable):
+    """Map a superseded attempt to the sole proven descendant at its chain tip.
+
+    Each edge is a root-written previous_job link and the descendant must have
+    a usable checkpoint or be successful. A branch/cycle is ambiguous: do not
+    collapse any ancestor whose path passes through it. Independent attempts
+    with identical disk model, serial, path or ISO are not merged.
+    """
+    children = {}
+    for ident, state in states.items():
+        parent = state.get('previous_job')
+        if (ident not in reusable or not isinstance(parent, str) or
+                parent not in states):
+            continue
+        children.setdefault(parent, set()).add(ident)
+    result = {}
+    for start in children:
+        seen = {start}
+        tip = start
+        while tip in children:
+            options = children[tip]
+            if len(options) != 1:
+                break
+            next_id = next(iter(options))
+            if next_id in seen:
+                break
+            seen.add(next_id)
+            tip = next_id
+        else:
+            if tip != start:
+                result[start] = tip
+    return result
+
+
+def replacement_tabs(successors, rows):
+    """Only hide a stopped ancestor with no unresolved mount cleanup."""
+    return {old: new for old, new in successors.items()
+            if old in rows and new in rows and not rows[old][4]
+            and not rows[old][6] and rows[old][1].get('cleanup_unmount_ok') is not False}
+
+
+def page_task_id(pages, page):
+    return next((ident for ident, data in pages.items() if data['page'] == page), None)
+
+
+def rebind_task_page(pages, old, new, *, show_new, remove_page, new_estimator):
+    """Reuse a visible ancestor widget, or remove it if the tip already has one."""
+    data = pages.pop(old, None)
+    if data is None:
+        return
+    if data.get('graph_window') is not None:
+        data['graph_window'].destroy()
+        data.pop('graph_window', None)
+    if show_new and new not in pages:
+        data.update(estimator=new_estimator(), absence_since=None, restored=False)
+        pages[new] = data
+    else:
+        remove_page(data['page'])
+
+
 TAB_CLOSE_DELAY = 6.0
 
 
@@ -2233,7 +2316,8 @@ def tab_needs_attention(state, status, checkpoint, residual_mount=False):
     # Retain its checkpoint for explicit recovery, not automatic restoration.
     # Always keep a task whose mounts still need attention.
     return (residual_mount or state.get('cleanup_unmount_ok') is False or
-            (status not in ('success', 'cancelled') and not capacity_problem_text(state)
+            status == 'interrupted' or
+            (status == 'error' and not capacity_problem_text(state)
              and bool(recovery_mode(checkpoint))))
 
 
@@ -2245,10 +2329,13 @@ def archived_cancellations(uid):
     Include older jobs outside the recent-tab window, without creating tabs.
     """
     result = []
-    for job in user_jobs(uid, recent=None):
+    jobs = user_jobs(uid, recent=None)
+    states, reusable = attempt_inventory(jobs)
+    superseded = recovery_successors(states, reusable)
+    for job in jobs:
         try:
-            state = read_json(job / 'state.json')
-            if state.get('status') != 'cancelled':
+            state = states.get(job.name) or read_json(job / 'state.json')
+            if job.name in superseded or state.get('status') != 'cancelled':
                 continue
             cp = load_checkpoint(job)
             if not recovery_mode(cp) or not isinstance(cp.get('disk'), dict):
@@ -3021,12 +3108,16 @@ def gui_main(abnormal, log_event):
         if ident is not None:
             page.pack_start(graph, False, False, 0)
             def open_graph(*_):
-                data = pages[ident]
+                # The same widget can be rebound to a new service on recovery.
+                current = page_task_id(pages, page)
+                if current is None:
+                    return
+                data = pages[current]
                 if data.get('graph_window') is not None:
                     data['graph_window'].present()
                     return
                 try:
-                    d = progress_view.show_graph(window, user_dir(uid)/ident, tab.get_text(), Gtk, GLib)
+                    d = progress_view.show_graph(window, user_dir(uid)/current, tab.get_text(), Gtk, GLib)
                     data['graph_window'] = d
                     d.connect('destroy', lambda *_: data.pop('graph_window', None))
                 except Exception as exc:
@@ -3078,13 +3169,15 @@ def gui_main(abnormal, log_event):
 
     def selected_id():
         page = notebook.get_nth_page(notebook.get_current_page())
-        return next((ident for ident, data in pages.items() if data['page'] == page), None)
+        return page_task_id(pages, page)
     def selected_job():
         ident = selected_id()
         return user_dir(uid)/ident if ident else None
     def select_id(ident):
         if ident in pages:
-            notebook.set_current_page(notebook.page_num(pages[ident]['page']))
+            number = notebook.page_num(pages[ident]['page'])
+            if number != notebook.get_current_page():
+                notebook.set_current_page(number)
     controls = Gtk.Box(spacing=8)
     box.pack_end(controls, False, False, 0)
     pause = Gtk.Button(label='Pause / reprendre')
@@ -3505,35 +3598,28 @@ def gui_main(abnormal, log_event):
         d.destroy()
         return chosen
 
-    def offer_recovery(automatic=False):
+    def offer_recovery():
+        # Only the user's click on the selected tab (or archived cancellation
+        # selector) enters this path. Never propose one arbitrary job at startup.
         try:
-            job = selected_job()
-            if not job and not automatic:
-                job = choose_archived_cancellation()
+            job = selected_job() or choose_archived_cancellation()
             if not job:
-                if abnormal and automatic:
-                    dialog('Fermeture anormale détectée', 'Aucune tâche active ou récupérable à afficher. Les journaux et rapports précédents restent disponibles.')
                 return False
             state = read_json(job / 'state.json')
             unit = unit_state(state['unit'])
-            if unit not in ('inactive', 'failed'):
-                if automatic:
-                    log_event('Reconnexion au service ' + state['unit'] + ' : ' + unit)
-                return False
+            if unit not in INACTIVE_UNITS:
+                fail('Cette tâche est encore active ou son état est indéterminé.')
+            states, reusable = attempt_inventory(user_jobs(uid, recent=None))
+            if job.name in recovery_successors(states, reusable):
+                fail('Cette tentative a déjà été reprise. Sélectionne son onglet de reprise actuel.')
             status = recovery_status(state, unit)
-            if status == 'success' or (status == 'cancelled' and automatic):
+            if status == 'success':
                 return False
             cp = load_checkpoint(job)
             mode = recovery_mode(cp)
-            detail = failure_detail(state['unit'], cp) if status == 'interrupted' else state['message']
-            if automatic:
-                log_event(f'Tâche {job.name} : {status} ; {detail}')
             if not mode:
-                if automatic:
-                    dialog('Tâche précédente interrompue ou en échec',
-                           detail + '\nAucun point de reprise sûr enregistré (RC1 ou préparation interrompue). '
-                           'Consulte le journal ; aucun formatage automatique.', Gtk.MessageType.WARNING)
-                return False
+                fail('Aucun point de reprise sûr. Aucun formatage automatique.')
+            detail = failure_detail(state['unit'], cp) if status == 'interrupted' else state['message']
             target = cp['target']
             title = 'Relancer la vérification' if mode == 'verify' else 'Reprendre sans formatage'
             body = (f'ISO : {cp["iso"]}\nClé : {cp["disk"].get("model") or "USB"} — '
@@ -3547,7 +3633,7 @@ def gui_main(abnormal, log_event):
             while True:
                 d = Gtk.MessageDialog(transient_for=window, modal=True, message_type=Gtk.MessageType.WARNING,
                                       buttons=Gtk.ButtonsType.NONE,
-                                      text='Reprendre la tâche annulée ?' if status == 'cancelled' else 'Une tâche précédente doit être récupérée')
+                                      text='Reprendre la tâche annulée ?' if status == 'cancelled' else 'Reprendre cette tâche ?')
                 d.format_secondary_text(body)
                 d.add_button('Ignorer', Gtk.ResponseType.CANCEL)
                 d.add_button('Consulter le journal', 1)
@@ -3571,6 +3657,7 @@ def gui_main(abnormal, log_event):
             return True
         refreshing = True
         status_by_id = {}
+        successors = {}
         can_start = False
         error = None
         try:
@@ -3586,17 +3673,36 @@ def gui_main(abnormal, log_event):
             own_tasks = all(r['uid'] == uid for r in live)
             latest = latest_job(uid)
             pref = preferred_task()
+            # The full lineage prevents an old interrupted ancestor from
+            # reappearing, even after its successor leaves the recent window.
+            all_jobs = user_jobs(uid, recent=None)
+            states, reusable = attempt_inventory(all_jobs)
+            successors = recovery_successors(states, reusable)
             jobs = {p.name:p for p in user_jobs(uid)}
             jobs.update({ident:user_dir(uid)/ident for ident in pages if ident and (user_dir(uid)/ident/'state.json').is_file()})
+            # Recover every unresolved interruption, not just the latest task.
+            # Include residual mount work even outside the recent window.
+            mount_table = Path('/proc/self/mountinfo').read_text(encoding='utf-8', errors='surrogateescape')
+            for ident, state in states.items():
+                job = user_dir(uid)/ident
+                needs_cleanup = (state.get('cleanup_unmount_ok') is False or
+                                 any(mount_entries(job/name, mount_table) for name in ('iso','usb')))
+                if needs_cleanup or (ident not in successors and
+                        (state.get('status') not in TERMINAL or state.get('status') == 'interrupted')):
+                    jobs[ident] = job
+            for ident in tuple(jobs):
+                if ident in successors:
+                    tip = successors[ident]
+                    jobs[tip] = user_dir(uid)/tip
             available = None
             inventory_read = False
-            mount_table = None
             selected_before = selected_id()
+            rows = {}
             for job in jobs.values():
                 s = read_json(job / 'state.json')
                 u = states_by_unit.get(s['unit'])
                 if u is None:
-                    u = unit_state(s['unit']) if s['status'] not in TERMINAL or job == latest else 'inactive'
+                    u = unit_state(s['unit']) if s['status'] not in TERMINAL or job == latest or job.name in successors else 'inactive'
                 busy = u not in INACTIVE_UNITS
                 if busy and s['unit'] not in states_by_unit:
                     # A legacy worker cannot be admitted alongside a DEV11 task.
@@ -3607,11 +3713,26 @@ def gui_main(abnormal, log_event):
                 residual = False
                 attention = False
                 if not busy:
-                    if mount_table is None:
-                        mount_table = Path('/proc/self/mountinfo').read_text(encoding='utf-8', errors='surrogateescape')
                     residual = any(mount_entries(job/name, mount_table) for name in ('iso','usb'))
                     attention = tab_needs_attention(s, status, cp, residual)
-                if busy:
+                rows[job.name] = (job,s,u,status,busy,cp,residual,attention)
+            replacements = replacement_tabs(successors, rows)
+            for old, new in replacements.items():
+                if manual_ejecting and manual_ejecting_for == old:
+                    continue
+                hidden_tabs.add(old)
+                target = rows[new]
+                show_new = tab_visible(target[4], target[3], initial=not initialized_tabs,
+                                       hidden=new in hidden_tabs, attention=target[7])
+                rebind_task_page(pages, old, new, show_new=show_new,
+                                 remove_page=lambda page: notebook.remove_page(notebook.page_num(page)),
+                                 new_estimator=progress_view.Estimate)
+                if selected_before == old:
+                    selected_before = new
+            for job,s,u,status,busy,cp,residual,attention in rows.values():
+                if job.name in replacements and not (manual_ejecting and manual_ejecting_for == job.name):
+                    continue
+                if busy or residual or s.get('cleanup_unmount_ok') is False:
                     hidden_tabs.discard(job.name)
                 if not tab_visible(busy, status, initial=not initialized_tabs, hidden=job.name in hidden_tabs, attention=attention):
                     hidden_tabs.add(job.name)
@@ -3652,7 +3773,11 @@ def gui_main(abnormal, log_event):
                 data['tab'].set_text(f'{name} {gib(cap) if cap else ""} · {job.name[:6]} · {tag}' + (' ★' if pref==job.name and busy else ''))
                 text = s['message']
                 if status == 'interrupted':
-                    text += '\nService arrêté sans résultat final. ' + ('Reprise disponible.' if recovery_mode(load_checkpoint(job)) else 'Aucun point de reprise sûr.')
+                    text += '\nService arrêté sans résultat final. ' + ('Reprise disponible dans cet onglet.' if recovery_mode(cp) else 'Aucun point de reprise sûr ; aucun formatage automatique.')
+                if job.name in successors:
+                    text += '\nTentative remplacée ; cet onglet est conservé uniquement pour contrôle ou nettoyage.'
+                elif s.get('previous_job'):
+                    text += '\nReprise de la tentative ' + str(s['previous_job'])[:8] + ' ; anciens rapports et journaux archivés.'
                 if abnormal and busy:
                     text += '\nFermeture anormale précédente ; service retrouvé.'
                 if not busy and s.get('metrics'):
@@ -3689,8 +3814,11 @@ def gui_main(abnormal, log_event):
                 if current is None:
                     current = next((ident for ident,row in status_by_id.items() if row[3]=='interrupted'), next(iter(status_by_id), None))
                 select_id(current)
-            elif selected_before is not None and selected_before not in pages:
-                select_id(next((ident for ident,row in status_by_id.items() if row[4]), None))
+            elif selected_before is not None:
+                if selected_before in pages:
+                    select_id(selected_before)
+                else:
+                    select_id(next((ident for ident,row in status_by_id.items() if row[4]), None))
             refresh_notices()
             mem.set_text(f'RAM disponible : {gib(m.get("MemAvailable", 0))} / {gib(m.get("MemTotal", 0))}  |  '
                          f'SWAP libre : {gib(m.get("SwapFree", 0))} / {gib(m.get("SwapTotal", 0))}\n'
@@ -3723,7 +3851,7 @@ def gui_main(abnormal, log_event):
             priority.set_label('Retirer la priorité' if has_job and preferred_task()==current else 'Prioritaire')
             clean.set_sensitive(ready and has_job and not busy and not launching)
             eject_button.set_sensitive(ready and not global_busy and not launching)
-            can_recover = has_job and not busy and status != 'success' and bool(recovery_mode(load_checkpoint(job)))
+            can_recover = has_job and not busy and status != 'success' and current not in successors and bool(recovery_mode(load_checkpoint(job)))
             # On the new-task page, recovery of a hidden cancelled task is an
             # explicit user action; no archived tab is restored by this menu.
             recover_button.set_label('Reprendre cette tâche' if has_job else 'Reprendre une annulation')
@@ -4107,9 +4235,9 @@ def gui_main(abnormal, log_event):
     GLib.timeout_add_seconds(10, sync_reports)
     sync_reports()
     def startup():
-        # Preserve access to an existing task or a recovery request. No new
-        # operation starts before the initial check/decision on an idle launch.
-        offer_recovery(True)
+        # Every interrupted task is restored in its own tab by refresh().
+        # No recovery dialog or implicit selection starts a job on launch.
+        # The existing startup update decision remains unchanged.
         refresh()
         if not update_idle:
             update_flow.defer()
@@ -5461,6 +5589,120 @@ def self_test():
             self.assertGreater(failure.exception.detail['required_bytes'],0)
             self.assertEqual(failure.exception.detail['available_bytes'],0)
             self.assertEqual(self.report.metrics.counts['written_bytes'],0)
+
+        def test_recovery_two_independent_chains(self):
+            a,b,c,d,e = (f'{i:032x}' for i in range(1,6))
+            states = {a:{'status':'interrupted','disk':'/dev/sda'},
+                      b:{'status':'interrupted','disk':'/dev/sdb'},
+                      c:{'status':'error','previous_job':a,'disk':'/dev/sdb'},
+                      d:{'status':'running','previous_job':b,'disk':'/dev/sda'},
+                      e:{'status':'queued','previous_job':c,'disk':'/dev/sda'}}
+            self.assertEqual(recovery_successors(states,{c,d,e}),{a:e,c:e,b:d})
+
+        def test_recovery_does_not_merge_independent_identical_keys(self):
+            a,b = 'a'*32,'b'*32
+            states={a:{'model':'USB','disk':'/dev/sda','status':'interrupted'},
+                    b:{'model':'USB','disk':'/dev/sda','status':'interrupted'}}
+            self.assertEqual(recovery_successors(states,{a,b}),{})
+
+        def test_recovery_ambiguous_lineage_and_cycles_not_collapsed(self):
+            a,b,c = 'a'*32,'b'*32,'c'*32
+            self.assertEqual(recovery_successors({a:{},b:{'previous_job':a},c:{'previous_job':a}},{b,c}),{})
+            self.assertEqual(recovery_successors({a:{'previous_job':b},b:{'previous_job':a}},{a,b}),{})
+            self.assertEqual(recovery_successors({a:{'previous_job':a},b:{'previous_job':a}},{a,b}),{})
+            self.assertEqual(recovery_successors({a:{'previous_job':c}},{a}),{})
+
+        def test_recovery_invalid_successor_checkpoint_preserves_old_tab(self):
+            a,b='a'*32,'b'*32
+            old=self.root/a; new=self.root/b; old.mkdir(); new.mkdir()
+            (old/'state.json').write_text(json.dumps({'status':'interrupted','unit':'old'}))
+            (new/'state.json').write_text(json.dumps({'status':'error','unit':'new','previous_job':a}))
+            (new/'recovery.json').write_text('invalid')
+            states,reusable=attempt_inventory([old,new])
+            self.assertEqual(recovery_successors(states,reusable),{})
+            (new/'recovery.json').write_text(json.dumps({'target':{'uuid':'FAT','partuuid':'GPT'},'iso_sha256':'a'*64}))
+            states,reusable=attempt_inventory([old,new])
+            self.assertEqual(recovery_successors(states,reusable),{a:b})
+            (new/'recovery.json').unlink()
+            (new/'state.json').write_text(json.dumps({'status':'success','unit':'new','previous_job':a}))
+            states,reusable=attempt_inventory([old,new])
+            self.assertEqual(recovery_successors(states,reusable),{a:b})
+
+        def test_recovery_replacements_preserve_busy_unknown_and_cleanup(self):
+            a,b,c,d,e,f = (f'{i:032x}' for i in range(1,7))
+            def row(ident,busy=False,residual=False,cleanup=True):
+                return (ident,{'cleanup_unmount_ok':cleanup},'unknown' if busy else 'inactive',
+                        'interrupted',busy,{},residual,True)
+            rows={a:row(a),b:row(b,busy=True),c:row(c,residual=True),d:row(d,cleanup=False),e:row(e),f:row(f)}
+            self.assertEqual(replacement_tabs({a:f,b:f,c:f,d:f,e:'absent'},rows),{a:f})
+
+        def test_recovery_same_widget_retargets_graph_and_selected_actions(self):
+            a,b,c,d='a'*32,'b'*32,'c'*32,'d'*32
+            first,second,graph=object(),object(),Mock()
+            pages={None:{'page':object()},a:{'page':first,'estimator':'old','graph_window':graph,'restored':True,'absence_since':10},
+                   b:{'page':second,'estimator':'second'}}
+            remove=Mock(); estimator=object()
+            rebind_task_page(pages,a,c,show_new=True,remove_page=remove,new_estimator=lambda:estimator)
+            self.assertEqual(page_task_id(pages,first),c)
+            self.assertEqual(page_task_id(pages,second),b)
+            self.assertIs(pages[c]['estimator'],estimator)
+            self.assertIsNone(pages[c]['absence_since'])
+            self.assertFalse(pages[c]['restored'])
+            graph.destroy.assert_called_once(); remove.assert_not_called()
+            rebind_task_page(pages,b,d,show_new=True,remove_page=remove,new_estimator=lambda:object())
+            self.assertEqual(page_task_id(pages,first),c)
+            self.assertEqual(page_task_id(pages,second),d)
+            self.assertNotIn(a,pages); self.assertNotIn(b,pages)
+
+        def test_recovery_duplicate_widget_removed_without_closing_other_task(self):
+            a,b,c='a'*32,'b'*32,'c'*32
+            old,new,other=object(),object(),object()
+            pages={a:{'page':old},b:{'page':new},c:{'page':other}}
+            remove=Mock()
+            rebind_task_page(pages,a,b,show_new=True,remove_page=remove,new_estimator=Mock())
+            self.assertEqual(set(pages),{b,c})
+            remove.assert_called_once_with(old)
+            self.assertEqual(page_task_id(pages,new),b)
+            self.assertEqual(page_task_id(pages,other),c)
+
+        def test_recovery_completed_chain_does_not_reopen_old_page(self):
+            a,b='a'*32,'b'*32
+            old=object(); pages={a:{'page':old}}
+            remove=Mock()
+            rebind_task_page(pages,a,b,show_new=False,remove_page=remove,new_estimator=Mock())
+            self.assertEqual(pages,{})
+            remove.assert_called_once_with(old)
+            self.assertFalse(tab_visible(False,'success',initial=True,hidden=False,attention=False))
+
+        def test_interrupted_preparation_without_checkpoint_visible_no_resume(self):
+            for state in ({'status':'running'},{'status':'queued'}):
+                status=recovery_status(state,'inactive')
+                self.assertEqual(status,'interrupted')
+                attention=tab_needs_attention(state,status,{})
+                self.assertTrue(tab_visible(False,status,initial=True,hidden=False,attention=attention))
+                self.assertIsNone(recovery_mode({}))
+
+        def test_archived_cancellation_already_resumed_not_offered(self):
+            a,b='a'*32,'b'*32
+            jobs=[self.root/a,self.root/b]
+            for job in jobs: job.mkdir()
+            (jobs[0]/'state.json').write_text(json.dumps({'status':'cancelled','unit':'a'}))
+            (jobs[0]/'recovery.json').write_text(json.dumps({'target':{'uuid':'FAT','partuuid':'GPT'},'iso_sha256':'a'*64,'disk':{'model':'USB'}}))
+            (jobs[1]/'state.json').write_text(json.dumps({'status':'success','unit':'b','previous_job':a}))
+            with patch.object(module,'user_jobs',return_value=jobs),patch.object(module,'unit_state',return_value='inactive'):
+                self.assertEqual(archived_cancellations(1000),[])
+            self.assertTrue((jobs[0]/'recovery.json').is_file())
+
+        def test_startup_has_no_automatic_recovery_invocation(self):
+            # Structural regression check; GTK itself is exercised on hardware.
+            import ast, inspect
+            tree=ast.parse(inspect.getsource(gui_main))
+            startup=next(n for n in ast.walk(tree) if isinstance(n,ast.FunctionDef) and n.name=='startup')
+            calls={n.func.id for n in ast.walk(startup) if isinstance(n,ast.Call) and isinstance(n.func,ast.Name)}
+            self.assertNotIn('offer_recovery',calls)
+            self.assertNotIn('invoke',calls)
+            self.assertIn('refresh',calls)
+            self.assertIn('check_updates',calls)
 
         def test_tab_completed_hidden_on_startup_but_active_and_recovery_visible(self):
             for status in ('success','error','cancelled','interrupted'):

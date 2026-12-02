@@ -1,8 +1,7 @@
-# Mahal 2.0.0-rc3-dev17 (préversion DEV)
+# Mahal 2.0.0-rc3-dev18 (préversion DEV)
 
-- Benchmark de 2 000 petits fichiers (500 × 4, 16, 64 et 256 Kio), fsync individuel et SHA-256 fichier par fichier. Débit, fichiers/s, latences applicatives et percentiles.
-- Profil séquentiel prolongé 3 Gio. Aucun formatage. Les méthodes directes et tamponnées sont distinguées.
-- Contrôles de montage et de l’espace, verrou commun, écriture non privilégiée, fichiers temporaires exclusifs et nettoyage non récursif, journaux automatiques. Utiliser uniquement un support sauvegardé.
-- 297 tests automatisés ; recette réelle GTK/USB nécessaire. Aucun changement de copie, reprise, éjection ou ordonnanceur.
+- Reprise uniquement à la demande dans l'onglet concerné : plus de dialogue de reprise au lancement, y compris après interruption de plusieurs clés.
+- Une reprise réutilise l'onglet précédent et réaffecte les commandes au nouveau service. Anciens rapports, journaux, checkpoints et identifiants conservés. Les montages résiduels et les chaînes ambiguës restent visibles.
+- 308 tests automatisés ; recette GTK/USB nécessaire. Aucun changement de copie, reprise privilégiée, éjection ou ordonnanceur.
 
 Mettre à jour uniquement une fois toutes les tâches arrêtées. Ne pas rétrograder pendant une opération.

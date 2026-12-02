@@ -1,3 +1,9 @@
+## 2.0.0-rc3-dev18
+
+- Suppression du dialogue automatique de reprise au démarrage ; chaque interruption est présentée dans son onglet, même sans checkpoint exploitable.
+- Regroupement des tentatives liées par previous_job : reprise dans le même onglet, commandes et graphique ciblant le nouveau service. Conservation des historiques, montages à nettoyer et états ambigus ; aucun changement du moteur de copie/reprise.
+- 11 tests supplémentaires (308 au total). Recette GTK/USB requise.
+
 ## 2.0.0-rc3-dev17
 
 - Profil de référence : 2 000 petits fichiers de quatre tailles, fsync par fichier, relecture SHA-256, débits et fichiers/s, latences applicatives moyenne/P50/P95/P99/max.

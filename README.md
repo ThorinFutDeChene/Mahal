@@ -2,7 +2,7 @@
 
 Logiciel de Thorinux Systems pour Ubuntu, développé en Python 3 / GTK 3.
 
-**État : développement 2.0.0-rc3-dev17.** Benchmark de 2 000 petits fichiers, latences applicatives et profil prolongé de 3 Gio. Sélection directe des volumes USB, sans recherche du dossier racine. Les annulations volontaires suivent le cycle des onglets terminés ; reprise explicite depuis Nouvelle tâche. Retrait sécurisé automatique après annulation volontaire et propre. Fermeture automatique des onglets terminés, refus de capacité en rouge et gras, tentative de retrait sécurisé après refus de capacité. Suivi individuel et graphique des E/S bloc conservés. Les deux tâches simultanées, priorités et contrôles de la DEV11 restent intégrés. La branche `main` reste réservée aux versions stables après validation.
+**État : développement 2.0.0-rc3-dev18.** Reprise explicite depuis chaque onglet interrompu, sans proposition automatique au lancement ; une reprise réutilise le même onglet et archive la tentative précédente. Benchmark de 2 000 petits fichiers, latences applicatives et profil prolongé de 3 Gio. Sélection directe des volumes USB, sans recherche du dossier racine. Les annulations volontaires suivent le cycle des onglets terminés ; reprise explicite depuis Nouvelle tâche. Retrait sécurisé automatique après annulation volontaire et propre. Fermeture automatique des onglets terminés, refus de capacité en rouge et gras, tentative de retrait sécurisé après refus de capacité. Suivi individuel et graphique des E/S bloc conservés. Les deux tâches simultanées, priorités et contrôles de la DEV11 restent intégrés. La branche `main` reste réservée aux versions stables après validation.
 
 ## Périmètre actuel
 
@@ -176,13 +176,20 @@ La méthode de lecture et les nombres de fichiers directs/tamponnés sont archiv
 
 Les rapports, journaux et index sont enregistrés automatiquement dans `Documents/Mahal` ; profil, version Mahal, USB, partition, tailles, intégrité, erreurs et mesures sont distincts des créations réelles. Préserver les données de l'utilisateur et sauvegarder le support : l'utilisation de l'espace libre ne protège pas contre les supports frauduleux ou défectueux.
 
+## Reprise individuelle après interruption (RC3-dev18)
+
+- Au lancement, restaurer les services actifs et les tâches interrompues dans leurs onglets respectifs. Aucun dialogue de reprise automatique ni relance implicite, même après une fermeture anormale. Une interruption sans checkpoint sûr reste visible avec un message explicite ; le bouton de reprise est désactivé. Les mises à jour gardent leur fonctionnement habituel.
+- Sélectionner l'onglet concerné, cliquer sur **Reprendre cette tâche**, puis confirmer la reprise sans formatage. Chaque nouvelle tentative conserve son identifiant de service, ses checkpoints, son journal et son rapport. L'interface réutilise le widget de l'onglet et actualise l'identifiant ciblé par toutes les commandes ; l'estimateur est réinitialisé et l'ancien graphique se ferme. Les autres onglets ne sont pas modifiés.
+- Les tentatives précédentes sont regroupées uniquement à partir des liens explicites `previous_job` des enregistrements privilégiés, si le successeur possède un checkpoint exploitable ou a réussi. Ne jamais associer deux tâches indépendantes sur le modèle, le chemin du disque ou le nom de l'ISO. En cas de liens ambigus ou cycliques, conserver les onglets ; conserver également les anciens services actifs/indéterminés et les montages restant à nettoyer. Les anciennes annulations déjà reprises ne sont plus proposées dans le sélecteur d'annulations. Aucun effacement de données historiques, aucune modification du moteur de reprise ou de ses contrôles d'identité.
+- Recette : deux supports sauvegardés, deux créations interrompues, redémarrage sans dialogue de reprise ; reprendre chaque tâche explicitement, dans son onglet, et vérifier que les rapports de toutes les tentatives sont conservés. Répéter une interruption et vérifier que seule la tentative courante reste affichée. Tester également une reprise refusée, un checkpoint absent, une annulation, un ancien montage résiduel et la fermeture du graphique de la tentative précédente. Les tests unitaires ne remplacent pas cette recette GTK/USB.
+
 ## Installation sur Ubuntu MATE
 
 Télécharger le paquet et `SHA256SUMS.txt` depuis la publication GitHub, vérifier les empreintes des fichiers téléchargés puis :
 
 ```sh
 sha256sum --check SHA256SUMS.txt
-sudo apt install ./mahal_2.0.0-rc3-dev17_all.deb
+sudo apt install ./mahal_2.0.0-rc3-dev18_all.deb
 mahal --version
 mahal --self-test
 ```
@@ -195,7 +202,7 @@ Lancer ensuite **Mahal** depuis le menu des applications ou avec `mahal` (sans s
 bash build.sh
 ```
 
-La construction exécute les 297 tests unitaires sur fichiers temporaires et simulations (150 moteur, superviseurs, retrait, mesures, capacité, nettoyage, parallélisme et cycle des onglets, 15 diagnostic, 26 mise à jour et parcours de démarrage, 17 ports USB, 35 benchmark, 22 rapports, 16 surveillance bloc/noyau, 16 progression et graphiques) avant de générer le paquet dans `dist/`. Aucun disque USB n'est utilisé par ces tests. Le paquet est indépendant de l'architecture CPU, mais le média produit est destiné au démarrage UEFI x86-64.
+La construction exécute les 308 tests unitaires sur fichiers temporaires et simulations (161 moteur, superviseurs, retrait, mesures, capacité, nettoyage, parallélisme et cycle des onglets, 15 diagnostic, 26 mise à jour et parcours de démarrage, 17 ports USB, 35 benchmark, 22 rapports, 16 surveillance bloc/noyau, 16 progression et graphiques) avant de générer le paquet dans `dist/`. Aucun disque USB n'est utilisé par ces tests. Le paquet est indépendant de l'architecture CPU, mais le média produit est destiné au démarrage UEFI x86-64.
 
 ## Implantation
 
