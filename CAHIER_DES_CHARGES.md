@@ -3,9 +3,9 @@
 **Éditeur :** Thorinux Systems  
 **Projet :** `ThorinFutDeChene/Mahal` (public, GPL-3.0-only)  
 **Révision :** 2 décembre 2026 — retour de recette n° 001 et exigences complémentaires  
-**Référence de développement :** `2.0.0-rc3-dev6` (lot préparé sur la base de la DEV5).
+**Référence de développement :** `2.0.0-rc3-dev7` (lot préparé sur la base de la DEV6).
 
-Ce document complète le cahier des charges existant et rassemble les chantiers de la conversation et du retour de recette n° 001. Les éléments marqués « à développer » ne sont pas inclus dans la DEV6. Les validations logicielles ne remplacent pas la recette matérielle.
+Ce document complète le cahier des charges existant et rassemble les chantiers de la conversation et du retour de recette n° 001. Les éléments marqués « à développer » ne sont pas inclus dans la DEV7. Les validations logicielles ne remplacent pas la recette matérielle.
 
 ## 1. Contraintes permanentes
 
@@ -17,6 +17,16 @@ Ce document complète le cahier des charges existant et rassemble les chantiers 
 - Préserver les données de l'utilisateur, les checkpoints et les anciens rapports lors des mises à jour, désinstallations et nettoyages. Les données utilisateur ne doivent jamais servir de source d'autorité pour une opération privilégiée.
 - Toute opération destructive exige identification fiable de la cible, protection des disques système et confirmation explicite.
 - Chaque lot DEV doit être testé et livré sans écraser une release existante ni promouvoir une version STABLE non validée.
+
+### Parcours de démarrage et mise à jour — priorité 1
+
+- À chaque démarrage, vérifier les mises à jour du canal sélectionné. Sans nouvelle version ou sans accès réseau/GitHub, utiliser la version installée. Une recherche initiale limitée à 12 secondes dans l’interface évite une attente indéfinie ; ignorer les réponses tardives.
+- Si une nouvelle version est trouvée, proposer deux choix explicites : « Utiliser la version installée » (pas de téléchargement ni installation) ou « Télécharger et installer ». En cas d’acceptation, contrôler le paquet, installer avec APT après autorisation Polkit, fermer proprement et redémarrer automatiquement Mahal.
+- Ne pas autoriser de nouvelles opérations pendant le contrôle initial, la décision ou l’installation. La surveillance et le contrôle d’une tâche existante ainsi que sa reprise restent prioritaires ; l’installation d’une mise à jour est interdite tant qu’une tâche USB est active. Une mise à jour refusée peut être relancée manuellement.
+- En cas d’annulation ou d’échec de la mise à jour, vérifier le statut dpkg. Utiliser l’ancienne version seulement si elle est toujours installée ; redémarrer si la version attendue est installée ; en cas d’état incomplet ou indéterminé, fermer avec un avertissement plutôt que lancer des opérations USB avec du code incohérent.
+- Recette : tester les quatre cas, la réponse réseau tardive, l’annulation de Polkit, un échec APT et une opération active. Vérifier la préservation des points de reprise et rapports.
+
+**État DEV7 :** parcours et tests automatisés intégrés ; recette GTK/Polkit/APT réelle nécessaire.
 
 ## 2. Référence de recette
 
@@ -143,12 +153,13 @@ Afficher dans l'interface et les rapports :
 | 2.0.0-rc3-dev3 | Cartographie des ports | Publiée |
 | 2.0.0-rc3-dev4 | Benchmark séquentiel | Publiée |
 | 2.0.0-rc3-dev5 | Archivage automatique | Publiée (code constaté sur `dev`) |
-| 2.0.0-rc3-dev6 | Retrait sécurisé, intégrité documentée, archivage complémentaire | Développé — recette matérielle requise |
-| 2.0.0-rc3-dev7 | Bilan final et chronométrage | À développer — priorité 1 |
-| 2.0.0-rc3-dev8 | Surveillance bloc et noyau intégrée | À développer — priorité 1 |
-| 2.0.0-rc3-dev9 | Progression détaillée et graphique simple | À développer — priorité 2 |
-| 2.0.0-rc3-dev10 | Petits fichiers, latences, test prolongé | À développer — priorité 2 |
-| 2.0.0-rc3-dev11 | Comparatif par clé/port/FS/méthode | À développer — priorité 2 |
+| 2.0.0-rc3-dev6 | Retrait sécurisé, intégrité documentée, archivage complémentaire | Publiée (code constaté sur `dev`) — recette matérielle requise |
+| 2.0.0-rc3-dev7 | Parcours de mise à jour au démarrage | Développé — recette réelle requise |
+| 2.0.0-rc3-dev8 | Bilan final et chronométrage | À développer — priorité 1 |
+| 2.0.0-rc3-dev9 | Surveillance bloc et noyau intégrée | À développer — priorité 1 |
+| 2.0.0-rc3-dev10 | Progression détaillée et graphique simple | À développer — priorité 2 |
+| 2.0.0-rc3-dev11 | Petits fichiers, latences, test prolongé | À développer — priorité 2 |
+| 2.0.0-rc3-dev12 | Comparatif par clé/port/FS/méthode | À développer — priorité 2 |
 | 2.0.0-rc3 | Recette consolidée des lots précédents | À valider |
 | 2.0.0-rc4 | F3 et historique avancé | À développer |
 | 2.0.0-rc5 | Refonte graphique, logo, écran d'accueil, exports | À développer |

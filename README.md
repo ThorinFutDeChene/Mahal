@@ -2,7 +2,7 @@
 
 Logiciel de Thorinux Systems pour Ubuntu, développé en Python 3 / GTK 3.
 
-**État : développement 2.0.0-rc3-dev6.** Cette version ajoute le retrait sécurisé UDisks2, documente la méthode de vérification et complète l’archivage automatique, en conservant les modules précédents. La branche `main` est réservée aux versions stables après validation.
+**État : développement 2.0.0-rc3-dev7.** Cette version précise le parcours de mise à jour au démarrage, en conservant le retrait sécurisé UDisks2, l’archivage et les autres modules précédents. La branche `main` est réservée aux versions stables après validation.
 
 ## Périmètre actuel
 
@@ -39,8 +39,10 @@ Le journal peut être inaccessible selon les droits de l'utilisateur ; l'absence
 
 ## Mises à jour au démarrage (RC3-dev2)
 
-La première installation de RC3-dev2 est manuelle si la version précédente ne possède pas encore le mécanisme de mise à jour. À chaque lancement ultérieur, une recherche non bloquante est effectuée sur les releases publiques du dépôt `ThorinFutDeChene/Mahal`, sans identifiants GitHub. Une indisponibilité réseau ou API ne bloque pas Mahal. La reprise des tâches a priorité.
+La première installation de RC3-dev2 est manuelle si la version précédente ne possède pas encore le mécanisme de mise à jour. À chaque lancement ultérieur, une recherche non bloquante est effectuée sur les releases publiques du dépôt `ThorinFutDeChene/Mahal`, sans identifiants GitHub. La reprise et le suivi des tâches en cours restent prioritaires. Lors d’un démarrage sans tâche active, les nouvelles opérations attendent la fin du contrôle initial et la décision de l’utilisateur, sans bloquer GTK.
 
+- **Démarrage (RC3-dev7)** : si aucune version plus récente n’est disponible, ou si GitHub/le réseau est inaccessible, la version installée est utilisable. La recherche initiale a une échéance GTK de 12 secondes ; une réponse tardive est ignorée. Si une mise à jour est trouvée, choisir « Utiliser la version installée » (aucun téléchargement du paquet), ou « Télécharger et installer » (confirmation Polkit, contrôles et APT, puis redémarrage automatique). Aucune nouvelle opération USB n’est ouverte pendant ce choix et l’installation. Une tâche déjà active reste suivie ; l’installation est reportée tant que le verrou ou le service est actif. Une vérification manuelle reste possible après un refus.
+- Si l’installation échoue, le statut dpkg est contrôlé : la version précédente reste utilisable si elle est encore installée ; si la version attendue est installée, Mahal redémarre ; un paquet incomplet ou inattendu entraîne la fermeture avec un avertissement, sans démarrer d’opération disque. Les états et rapports sont conservés.
 - **STABLE** : uniquement les releases stables. **DEV** : stables et préversions. Une installation DEV sélectionne DEV par défaut ; le choix persiste. Pas de rétrogradation automatique, y compris si l'utilisateur passe en STABLE alors qu'aucune stable plus récente n'est disponible.
 - La dernière version admissible est comparée selon les règles de version Debian. Brouillons et releases incomplètes sont écartés. Le contrôle automatique peut aussi être relancé manuellement.
 - Une mise à jour disponible est proposée à l'utilisateur si aucune tâche USB n'est active. L'installation exige confirmation puis autorisation Polkit. Les téléchargements privilégiés ne prennent aucun chemin ni URL fournis par l'interface : dépôt fixe, tag validé, redirections HTTPS limitées, contrôle de l'identité de la release, taille, SHA-256, métadonnées Debian.
@@ -101,7 +103,7 @@ Télécharger le paquet et `SHA256SUMS.txt` depuis la publication GitHub, vérif
 
 ```sh
 sha256sum --check SHA256SUMS.txt
-sudo apt install ./mahal_2.0.0-rc3-dev6_all.deb
+sudo apt install ./mahal_2.0.0-rc3-dev7_all.deb
 mahal --version
 mahal --self-test
 ```
@@ -114,7 +116,7 @@ Lancer ensuite **Mahal** depuis le menu des applications ou avec `mahal` (sans s
 bash build.sh
 ```
 
-La construction exécute les 142 tests unitaires sur fichiers temporaires et simulations (57 moteur, superviseurs et retrait, 15 diagnostic, 17 mise à jour, 17 ports USB, 18 benchmark, 18 rapports) avant de générer le paquet dans `dist/`. Aucun disque USB n'est utilisé par ces tests. Le paquet est indépendant de l'architecture CPU, mais le média produit est destiné au démarrage UEFI x86-64.
+La construction exécute les 151 tests unitaires sur fichiers temporaires et simulations (57 moteur, superviseurs et retrait, 15 diagnostic, 26 mise à jour et parcours de démarrage, 17 ports USB, 18 benchmark, 18 rapports) avant de générer le paquet dans `dist/`. Aucun disque USB n'est utilisé par ces tests. Le paquet est indépendant de l'architecture CPU, mais le média produit est destiné au démarrage UEFI x86-64.
 
 ## Implantation
 

@@ -20,6 +20,71 @@ HOSTS = {'api.github.com', 'github.com', 'release-assets.githubusercontent.com',
 TIMEOUT = 8
 
 
+# UI deadline is independent of DNS/socket timeouts. A late reply cannot
+# reopen a decision dialog after the user has been allowed to work offline.
+CHECK_DEADLINE_MS = 12000
+
+
+class UpdateFlow:
+    """Single GTK-thread state machine; network workers only return results."""
+    def __init__(self):
+        self.phase = 'startup'
+        self.ticket = 0
+        self.checking = False
+
+    @property
+    def blocked(self):
+        return self.phase in ('startup', 'checking', 'decision', 'installing', 'restart', 'repair')
+
+    def defer(self):
+        if self.phase in ('startup', 'checking', 'decision'):
+            self.phase = 'ready'
+
+    def begin(self, automatic=False):
+        if self.checking or self.phase in ('decision', 'installing', 'restart', 'repair'):
+            return None
+        self.ticket += 1
+        self.checking = True
+        if automatic and self.phase == 'startup':
+            self.phase = 'checking'
+        return self.ticket
+
+    def current(self, ticket):
+        return self.checking and ticket == self.ticket
+
+    def resolve(self, ticket, result, error, can_offer):
+        if not self.current(ticket):
+            return None
+        self.checking = False
+        self.phase = 'decision' if result and not error and can_offer else 'ready'
+        return self.phase
+
+    def offer(self):
+        if self.checking or self.phase not in ('ready', 'decision'):
+            return False
+        self.phase = 'decision'
+        return True
+
+    def decide(self, accepted):
+        if self.phase != 'decision':
+            return False
+        self.phase = 'installing' if accepted else 'ready'
+        return accepted
+
+    def finish(self, running_version, expected_version, actual_version):
+        if self.phase != 'installing':
+            raise RuntimeError('Aucune installation en cours.')
+        # Do not keep executing old code if dpkg changed files during an
+        # unsuccessful installation. An unknown/partial package is not usable.
+        if actual_version == expected_version and actual_version != running_version:
+            self.phase = 'restart'
+        elif actual_version == running_version:
+            self.phase = 'ready'
+        else:
+            self.phase = 'repair'
+        return self.phase
+
+
 def version_info(tag):
     m = TAG.fullmatch(tag) if isinstance(tag, str) and len(tag) < 80 else None
     if not m:
@@ -262,6 +327,71 @@ def self_test():
             dict(name='mahal_' + tag[1:] + '_all.deb', state='uploaded', size=5, id=2),
             dict(name='SHA256SUMS.txt', state='uploaded', size=99, id=3)], **kw)
     class Tests(unittest.TestCase):
+        def test_startup_no_update(self):
+            flow = UpdateFlow()
+            self.assertTrue(flow.blocked)
+            ticket = flow.begin(True)
+            self.assertTrue(flow.blocked)
+            self.assertEqual(flow.resolve(ticket, None, None, True), 'ready')
+            self.assertFalse(flow.blocked)
+        def test_startup_offline(self):
+            flow = UpdateFlow()
+            ticket = flow.begin(True)
+            self.assertEqual(flow.resolve(ticket, None, 'offline', True), 'ready')
+            self.assertFalse(flow.blocked)
+        def test_startup_timeout_discards_late_result(self):
+            flow = UpdateFlow()
+            ticket = flow.begin(True)
+            self.assertEqual(flow.resolve(ticket, None, 'timeout', True), 'ready')
+            self.assertIsNone(flow.resolve(ticket, {'tag': 'new'}, None, True))
+            new = flow.begin()
+            self.assertIsNone(flow.resolve(ticket, {'tag': 'new'}, None, True))
+            self.assertTrue(flow.current(new))
+        def test_startup_decline(self):
+            flow = UpdateFlow()
+            self.assertEqual(flow.resolve(flow.begin(True), {'tag': 'new'}, None, True), 'decision')
+            self.assertTrue(flow.blocked)
+            self.assertFalse(flow.decide(False))
+            self.assertFalse(flow.blocked)
+        def test_startup_accept_and_restart(self):
+            flow = UpdateFlow()
+            flow.resolve(flow.begin(True), {'tag': 'new'}, None, True)
+            self.assertTrue(flow.decide(True))
+            self.assertTrue(flow.blocked)
+            self.assertIsNone(flow.begin())
+            self.assertEqual(flow.finish('1', '2', '2'), 'restart')
+            self.assertTrue(flow.blocked)
+        def test_startup_failed_install_old_version(self):
+            flow = UpdateFlow()
+            flow.resolve(flow.begin(True), {'tag': 'new'}, None, True)
+            flow.decide(True)
+            self.assertEqual(flow.finish('1', '2', '1'), 'ready')
+            self.assertFalse(flow.blocked)
+        def test_startup_partial_or_unexpected_install(self):
+            for version in (None, '3'):
+                flow = UpdateFlow()
+                flow.resolve(flow.begin(True), {'tag': 'new'}, None, True)
+                flow.decide(True)
+                self.assertEqual(flow.finish('1', '2', version), 'repair')
+                self.assertTrue(flow.blocked)
+        def test_startup_active_service_defers(self):
+            flow = UpdateFlow()
+            flow.defer()
+            ticket = flow.begin(True)
+            self.assertFalse(flow.blocked)
+            self.assertEqual(flow.resolve(ticket, {'tag': 'new'}, None, False), 'ready')
+            self.assertTrue(flow.offer())
+            self.assertTrue(flow.blocked)
+        def test_manual_check_nonblocking_and_single_ticket(self):
+            flow = UpdateFlow()
+            flow.defer()
+            ticket = flow.begin()
+            self.assertFalse(flow.blocked)
+            self.assertIsNone(flow.begin())
+            flow.resolve(ticket, {'tag': 'new'}, None, True)
+            self.assertTrue(flow.blocked)
+            self.assertFalse(flow.decide(False))
+            self.assertTrue(flow.offer())
         def test_versions(self):
             self.assertEqual(version_info('v2.0.0-rc3-dev2'), ('2.0.0~rc3~dev2', True))
             self.assertEqual(version_info('v2.0.0'), ('2.0.0', False))

@@ -1,3 +1,10 @@
+## 2.0.0-rc3-dev7
+
+- Parcours explicite au démarrage : aucune version ou réseau indisponible = utilisation de la version installée ; proposition avec choix « Utiliser la version installée » ou « Télécharger et installer ».
+- Recherche asynchrone avec échéance UI de 12 s, rejet des réponses tardives ; nouvelles opérations bloquées pendant le contrôle initial, le choix et l’installation. Suivi d’une tâche existante et reprise préservés.
+- Contrôle dpkg après installation, redémarrage de la version attendue, retour à la version précédente si toujours installée ; fermeture en cas d’état incohérent du paquet.
+- 9 tests supplémentaires, 151 au total. Recette réelle GTK/Polkit/APT à effectuer.
+
 ## 2.0.0-rc3-dev6
 
 - Retrait sécurisé UDisks2 après réussite des créations, reprises et vérifications ; état distinct du résultat de copie, du contrôle SHA-256 et du boot.

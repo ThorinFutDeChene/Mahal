@@ -179,7 +179,7 @@ def volume_label(src, files, iso):
     return label or fallback
 
 
-VERSION = '2.0.0-rc3-dev6'
+VERSION = '2.0.0-rc3-dev7'
 # Keep the original root-owned job store and global lock for RC1/RC2 compatibility.
 # Changing it would hide earlier checkpoints and permit concurrent legacy workers.
 BASE = Path('/var/lib/thorinux-cle-usb-v2')
@@ -1707,10 +1707,11 @@ def gui_main(abnormal, log_event):
         controls.pack_start(b, True, True, 0)
     launching = False
     restart_required = False
-    checking_update = False
     update_candidate = None
     update_idle = False
     updater = load_updates()
+    update_flow = updater.UpdateFlow()
+    running_deb_version = updater.version_info('v' + VERSION)[0]
     update_row = Gtk.Box(spacing=8)
     box.pack_start(update_row, False, False, 0)
     update_row.pack_start(Gtk.Label(label='Canal :'), False, False, 0)
@@ -1851,6 +1852,8 @@ def gui_main(abnormal, log_event):
         threading.Thread(target=thread, daemon=True).start()
 
     def start(mode):
+        if update_flow.blocked:
+            return
         try:
             missing = [x for x in DEPS if not shutil.which(x)]
             if missing:
@@ -2033,59 +2036,97 @@ def gui_main(abnormal, log_event):
             removal_info.set_text('Action en cours — retrait non autorisé par Mahal.')
         elif manual_removal is not None:
             removal_info.set_text(removal_label({'removal': manual_removal}, 'success', busy))
+        ready = not update_flow.blocked
         for b in buttons.values():
-            b.set_sensitive(not busy and not launching)
+            b.set_sensitive(ready and not busy and not launching)
         pause.set_sensitive(can_pause and not launching)
         finalizing = bool(has_job and (s.get('removal') or {}).get('status') in ('running', 'confirmed'))
         cancel.set_sensitive(busy and has_job and not launching and not finalizing)
-        clean.set_sensitive(has_job and not busy and not launching)
-        eject_button.set_sensitive(not busy and not launching)
-        recover_button.set_sensitive(can_recover and not launching)
-        journal_button.set_sensitive(has_job and not launching)
-        diagnostics_button.set_sensitive(not launching)
-        ports_button.set_sensitive(not busy and not launching)
-        benchmark_button.set_sensitive(not busy and not launching)
+        clean.set_sensitive(ready and has_job and not busy and not launching)
+        eject_button.set_sensitive(ready and not busy and not launching)
+        recover_button.set_sensitive(ready and can_recover and not launching)
+        journal_button.set_sensitive(has_job and not launching and (ready or busy))
+        diagnostics_button.set_sensitive(ready and not launching)
+        ports_button.set_sensitive(ready and not busy and not launching)
+        benchmark_button.set_sensitive(ready and not busy and not launching)
         text = removal_info.get_text()
         color = '#18783a' if text.startswith(SAFE_REMOVE) else '#a14b00'
         removal_info.set_markup('<span foreground="' + color + '" weight="bold">' + GLib.markup_escape_text(text) + '</span>')
         update_idle = not busy and not launching
-        channel.set_sensitive(not checking_update and not launching)
-        check_button.set_sensitive(not checking_update and not launching)
-        install_button.set_sensitive(bool(update_candidate) and update_idle and not checking_update)
+        channel.set_sensitive(ready and not update_flow.checking and not launching)
+        check_button.set_sensitive(ready and not update_flow.checking and not launching)
+        install_button.set_sensitive(ready and bool(update_candidate) and update_idle and not update_flow.checking)
         return True
 
-    def update_done(error):
-        nonlocal launching, restart_required
+    def update_done(error, actual_version, expected_version):
+        nonlocal launching, restart_required, update_candidate
+        outcome = update_flow.finish(running_deb_version, expected_version, actual_version)
         launching = False
-        if error:
-            update_info.set_text('Installation échouée ; vérifier APT et réessayer.')
-            with contextlib.suppress(OSError):
-                log_event('Mise à jour échouée : ' + error[-2000:])
-            dialog('Mise à jour non installée', error[-5000:], Gtk.MessageType.ERROR)
-            refresh()
-        else:
+        if outcome == 'restart':
             restart_required = True
             with contextlib.suppress(OSError):
-                log_event('Mise à jour installée ; redémarrage.')
+                log_event('Version attendue installée ; redémarrage.' + (' Avertissement : ' + error[-1000:] if error else ''))
+            if error:
+                dialog('Version installée — redémarrage nécessaire',
+                       'APT ou le lanceur a signalé un avertissement, mais dpkg confirme la version attendue.\n' + error[-2000:],
+                       Gtk.MessageType.WARNING)
+            window.destroy()
+        elif outcome == 'ready':
+            error = error or 'La version attendue n’a pas été installée.'
+            update_info.set_text('Mise à jour non installée — version actuelle utilisable.')
+            with contextlib.suppress(OSError):
+                log_event('Mise à jour non installée : ' + error[-2000:])
+            dialog('Mise à jour non installée', error[-5000:] + '\n\nLa version actuelle reste utilisable.', Gtk.MessageType.WARNING)
+            refresh()
+        else:
+            # Never operate on a USB disk with a potentially half-installed package.
+            update_candidate = None
+            update_info.set_text('Installation incomplète ou version inattendue — relance nécessaire.')
+            with contextlib.suppress(OSError):
+                log_event('État du paquet après installation indéterminé : ' + str(actual_version))
+            dialog('Installation à vérifier',
+                   (error or 'La version installée est inattendue ou indisponible.')[-3000:] +
+                   '\n\nMahal va se fermer. Vérifie l’état du paquet dans APT avant de relancer Mahal.', Gtk.MessageType.ERROR)
             window.destroy()
         return False
 
     def install_update(*_):
         nonlocal launching
         refresh()
-        if not update_idle or checking_update or not update_candidate:
+        if not update_idle or update_flow.checking or not update_candidate:
+            update_flow.defer()
+            refresh()
+            return
+        if not update_flow.offer():
             return
         c = dict(update_candidate)
-        if not dialog('Installer Mahal ' + c['tag'][1:] + ' ?',
-                      'Canal : ' + c['channel'].upper() + '\n'
-                      'Le paquet sera téléchargé depuis GitHub, contrôlé et installé par APT. '
-                      'Une autorisation administrateur sera demandée. Mahal redémarrera ensuite.\n'
-                      'Les journaux et points de reprise sont conservés. La publication ne possède pas encore de signature indépendante.',
-                      Gtk.MessageType.QUESTION, True):
+        refresh()
+        d = Gtk.MessageDialog(transient_for=window, modal=True, message_type=Gtk.MessageType.QUESTION,
+                              buttons=Gtk.ButtonsType.NONE, text='Mise à jour de Mahal disponible')
+        d.format_secondary_text('Version installée : ' + VERSION + '\nVersion proposée : ' + c['tag'][1:] +
+                                ' — ' + c['channel'].upper() + '\n\n'
+                                'Télécharger et installer le paquet vérifié avec APT ? '
+                                'Une autorisation administrateur sera demandée. Mahal redémarrera automatiquement. '
+                                'Les journaux et reprises sont conservés. La publication ne possède pas encore de signature indépendante.')
+        d.add_button('Utiliser la version installée', Gtk.ResponseType.CANCEL)
+        d.add_button('Télécharger et installer', Gtk.ResponseType.OK)
+        d.set_default_response(Gtk.ResponseType.CANCEL)
+        response = d.run()
+        d.destroy()
+        if response != Gtk.ResponseType.OK:
+            update_flow.decide(False)
+            update_info.set_text('Mise à jour refusée — version ' + VERSION + ' utilisable.')
+            with contextlib.suppress(OSError):
+                log_event('Mise à jour reportée par l’utilisateur : ' + c['tag'])
+            refresh()
             return
         refresh()
         if not update_idle:
+            update_flow.decide(False)
             update_info.set_text('Mise à jour disponible ; terminer la tâche USB avant installation.')
+            refresh()
+            return
+        if not update_flow.decide(True):
             return
         launching = True
         refresh()
@@ -2099,46 +2140,63 @@ def gui_main(abnormal, log_event):
                 error = ((result.stdout + result.stderr).strip() or f'Code {result.returncode}') if result.returncode else None
             except Exception as exc:
                 error = str(exc)
-            GLib.idle_add(update_done, error)
+            try:
+                actual = updater.installed_version()
+            except Exception as exc:
+                actual = None
+                error = (error + '\n' if error else '') + str(exc)
+            GLib.idle_add(update_done, error, actual, c['version'])
         threading.Thread(target=thread, daemon=True).start()
 
-    def check_done(result, error, automatic):
-        nonlocal checking_update, update_candidate
-        checking_update = False
-        update_candidate = result
+    def check_done(ticket, result, error, automatic):
+        nonlocal update_candidate
+        if not update_flow.current(ticket):
+            return False
+        refresh()
+        can_offer = update_idle and not any(w.get_visible() and w.get_modal() for w in Gtk.Window.list_toplevels())
+        outcome = update_flow.resolve(ticket, result, error, can_offer)
+        update_candidate = result if not error else None
         if error:
-            update_info.set_text('Mise à jour : vérification indisponible (réseau, GitHub ou installation).')
+            update_info.set_text('Vérification indisponible — version ' + VERSION + ' utilisable (hors ligne ou GitHub inaccessible).')
             with contextlib.suppress(OSError):
                 log_event('Vérification des mises à jour : ' + error[:1000])
             if not automatic:
-                dialog('Vérification indisponible', error, Gtk.MessageType.WARNING)
+                dialog('Vérification indisponible', error + '\nLa version actuelle reste utilisable.', Gtk.MessageType.WARNING)
         elif result:
             update_info.set_text('Mise à jour disponible : ' + result['tag'][1:] + ' — ' + result['channel'].upper())
         else:
-            update_info.set_text('Aucune version plus récente disponible sur ce canal.')
+            update_info.set_text('Aucune version plus récente — version ' + VERSION + ' utilisable.')
         refresh()
-        if result and update_idle and not any(w.get_visible() and w.get_modal() for w in Gtk.Window.list_toplevels()):
+        if outcome == 'decision':
             install_update()
         return False
 
     def check_updates(automatic=False):
-        nonlocal checking_update, update_candidate
-        if checking_update or (launching and not automatic):
+        nonlocal update_candidate
+        if update_flow.checking or (launching and not automatic):
             return False
         if not installed_location():
-            update_info.set_text('Mise à jour disponible uniquement pour l’installation Debian.')
+            update_flow.defer()
+            update_info.set_text('Mise à jour réservée au paquet Debian — version actuelle utilisable.')
+            refresh()
             return False
-        checking_update = True
+        ticket = update_flow.begin(automatic)
+        if ticket is None:
+            return False
         update_candidate = None
         selected = channel.get_active_id()
         update_info.set_text('Recherche des mises à jour sur GitHub…')
         refresh()
+        # GTK keeps running. The deadline releases the startup gate even if
+        # DNS, a socket or pagination takes longer. Late replies are ignored.
+        GLib.timeout_add(updater.CHECK_DEADLINE_MS, check_done, ticket, None,
+                         'Délai de vérification dépassé.', automatic)
         def thread():
             try:
                 result, error = updater.check(selected), None
             except Exception as exc:
                 result, error = None, str(exc)
-            GLib.idle_add(check_done, result, error, automatic)
+            GLib.idle_add(check_done, ticket, result, error, automatic)
         threading.Thread(target=thread, daemon=True).start()
         return False
 
@@ -2156,6 +2214,8 @@ def gui_main(abnormal, log_event):
     install_button.connect('clicked', install_update)
 
     def open_diagnostics(*_):
+        if update_flow.blocked:
+            return
         try:
             load_diagnostics().show_dialog(window, reports)
         except Exception as exc:
@@ -2165,7 +2225,7 @@ def gui_main(abnormal, log_event):
 
     def open_ports(*_):
         refresh()
-        if not update_idle:
+        if update_flow.blocked or not update_idle:
             return
         try:
             request = load_ports().show_dialog(window, reports)
@@ -2179,7 +2239,7 @@ def gui_main(abnormal, log_event):
     def open_benchmark(*_):
         nonlocal launching, manual_removal
         refresh()
-        if not update_idle:
+        if update_flow.blocked or not update_idle:
             return
         manual_removal = None
         request = False
@@ -2218,7 +2278,7 @@ def gui_main(abnormal, log_event):
     def open_eject(*_, preferred=None):
         nonlocal launching, manual_ejecting, manual_removal
         refresh()
-        if not update_idle:
+        if update_flow.blocked or not update_idle:
             return
         try:
             candidates = []
@@ -2329,7 +2389,7 @@ def gui_main(abnormal, log_event):
     recover_button.connect('clicked', lambda *_: offer_recovery())
     journal_button.connect('clicked', lambda *_: show_journal(latest_job(uid)) if latest_job(uid) else None)
     def close_window(*_):
-        if launching:
+        if launching or update_flow.phase in ('installing', 'restart', 'repair'):
             dialog('Action en cours', 'Attends la réponse de systemd ou de la demande d’autorisation avant de fermer.')
             return True
         window.destroy()
@@ -2344,9 +2404,14 @@ def gui_main(abnormal, log_event):
     GLib.timeout_add_seconds(10, sync_reports)
     sync_reports()
     def startup():
+        # Preserve access to an existing task or a recovery request. No new
+        # operation starts before the initial check/decision on an idle launch.
         offer_recovery(True)
-        # Recovery takes precedence; a check never blocks the GTK main loop.
-        GLib.idle_add(check_updates, True)
+        refresh()
+        if not update_idle:
+            update_flow.defer()
+            refresh()
+        check_updates(True)
         return False
     GLib.idle_add(startup)
     Gtk.main()
