@@ -2,7 +2,7 @@
 
 Logiciel de Thorinux Systems pour Ubuntu, développé en Python 3 / GTK 3.
 
-**État : développement 2.0.0-rc3-dev12.** Suivi individuel, estimation lissée par phase et graphique des E/S bloc. Les deux tâches simultanées, priorités et contrôles de la DEV11 restent intégrés. La branche `main` reste réservée aux versions stables après validation.
+**État : développement 2.0.0-rc3-dev13.** Fermeture automatique des onglets terminés, refus de capacité en rouge et gras, tentative de retrait sécurisé après refus de capacité. Suivi individuel et graphique des E/S bloc conservés. Les deux tâches simultanées, priorités et contrôles de la DEV11 restent intégrés. La branche `main` reste réservée aux versions stables après validation.
 
 ## Périmètre actuel
 
@@ -123,7 +123,7 @@ Le cahier des charges V2 est documenté dans `CAHIER_DES_CHARGES.md`. Mahal cré
 - Le bilan TXT/JSON contient le résultat du nettoyage, des démontages, de l'observation du loop et de l'arrêt de la surveillance. L'intégrité, le retrait sécurisé et le nettoyage sont des résultats distincts. Aucune libération totale de la RAM n'est promise : les indications `posix_fadvise` restent indicatives et le noyau gère son cache. Aucun `drop_caches` global ni `swapoff`.
 ## Créations simultanées et ordonnanceur (RC3-dev11)
 
-- Deux créations/reprises/vérifications simultanées au maximum dans une même session utilisateur. Les boutons Créer, Reprendre et Vérifier ouvrent une nouvelle tâche ; un onglet individuel présente ses barres, son état et son retrait. Les commandes de suivi s'appliquent uniquement à l'onglet sélectionné (identifiant explicite pour les actions privilégiées). L'interface retrouve les tâches actives et les tâches récentes après fermeture.
+- Deux créations/reprises/vérifications simultanées au maximum dans une même session utilisateur. Les boutons Créer, Reprendre et Vérifier ouvrent une nouvelle tâche ; un onglet individuel présente ses barres, son état et son retrait. Les commandes de suivi s'appliquent uniquement à l'onglet sélectionné (identifiant explicite pour les actions privilégiées). L'interface retrouve les tâches actives et les tâches nécessitant une reprise ou un nettoyage ; voir la politique d'onglets DEV13.
 - Registre de réservations atomique protégé dans `/var/lib/thorinux-cle-usb-v2/active-tasks.json`, contrôle de l'instance noyau et de l'identité, refus des disques et périphériques physiques en conflit, refus si service historique actif ou état inconnu. Pour le parallélisme, les ISO et le dossier Documents doivent être sur un stockage bloc local non USB vérifiable. Aucun détachement forcé des loops partagés. Une même ISO locale peut être utilisée par deux tâches.
 - Les mises à jour, benchmarks et éjections manuelles restent exclusifs jusqu'à l'arrêt des tâches. Chaque création réussie tente toutefois son propre retrait sécurisé, indépendamment de l'autre. Ne pas rétrograder le paquet pendant une tâche.
 - L'ordonnanceur repose sur la RAM disponible et PSI, avec seuils de pause/reprise et acquittement de la synchronisation avant transfert de priorité. En pression limitée, la tâche marquée Prioritaire ou la plus ancienne admissible continue après pause sûre de l'autre. En pression critique, toutes sont protégées ; après 120 s de pression critique persistante, arrêt propre et reprise possible selon le checkpoint. Retour au parallélisme après stabilisation 6 s. Les pauses manuelles ne sont pas levées par l'ordonnanceur.
@@ -138,13 +138,21 @@ Le cahier des charges V2 est documenté dans `CAHIER_DES_CHARGES.md`. Mahal cré
 - Le bouton **Graphique des débits USB** ouvre une fenêtre non modale liée à l'identifiant de la tâche. Lecture (bleu continu), écriture (orange discontinu) en Mo/s décimaux au niveau bloc, selon le temps monotone du collecteur. Fenêtre glissante des 5 dernières minutes observées, rafraîchie environ chaque seconde. Lecture bornée au dernier Mio de JSONL, pas de courbe entre les relevés indisponibles ni au travers d'un intervalle > 4 s. Les anciennes tâches sans mesures ne reçoivent aucune valeur artificielle. Les journaux complets restent archivés automatiquement ; le graphique n'écrit rien sur la clé.
 - Aucun changement des algorithmes de copie, du formatage, de l'éjection ou des seuils de l'ordonnanceur. L'interface requiert les liaisons Cairo de GTK (`python3-gi-cairo`). La recette GTK et les mesures sur matériel réel restent obligatoires.
 
+## Cycle de vie des onglets et refus de capacité (RC3-dev13)
+
+- Un refus de capacité avant partitionnement / formatage conserve le contenu préexistant (pas de formatage ni de copie par Mahal). Les contrôles après formatage et avant copie/reprise distinguent l'espace libre réellement disponible ; le rapport n'affirme pas que la clé est intacte si le formatage a déjà eu lieu. Le bandeau rouge et gras indique le manque de capacité, le disponible et le requis en Gio.
+- Après un refus explicite de capacité, le service de la clé concernée nettoie ses montages, puis tente lui-même le retrait sécurisé UDisks2, même si une autre tâche est active. Les volumes de la session sont démontés normalement ; identité de la clé, topologie, SWAP, dépendances, absence de remontage, réponse PowerOff et disparition du périphérique restent vérifiés. Une annulation ou un démontage incomplet empêche la tentative. Les autres erreurs (SHA-256, E/S, ENOSPC non qualifié) ne déclenchent pas cette éjection automatique. L'échec de création demeure un échec même si l'éjection réussit.
+- En cours de session, les onglets terminaux se ferment après au moins six secondes d'absence logique observée du support. Une tâche active, un service indéterminé ou un montage résiduel n'est jamais masqué par ce mécanisme. UDisks peut faire disparaître logiquement le disque avant son retrait physique : le bandeau des deux derniers onglets fermés conserve le résultat et l'autorisation de retrait, si elle reste valable. Une disparition seule ne vaut pas éjection confirmée. Un inventaire incomplet ou ambigu conserve l'onglet. Les graphiques associés se ferment avec l'onglet.
+- Au démarrage, seuls les onglets actifs et les tâches nécessitant réellement une reprise ou un nettoyage sont restaurés. Une tâche récupérable dont la clé est absente au démarrage reste accessible. Les résultats historiques (y compris les refus de capacité) restent consultables dans Documents/Mahal sans encombrer les onglets. Aucune suppression de rapport, journal, historique ou checkpoint. Les tâches antérieures ne sont pas rééjectées automatiquement.
+- Les mises à jour et l'éjection manuelle restent exclusives. En cas d'échec de l'éjection automatique, attendre la fin des autres tâches avant une tentative manuelle. Aucune modification du moteur de copie, du dimensionnement ou de l'ordonnanceur. Recette réelle requise sur une clé de capacité insuffisante et une seconde clé en traitement.
+
 ## Installation sur Ubuntu MATE
 
 Télécharger le paquet et `SHA256SUMS.txt` depuis la publication GitHub, vérifier les empreintes des fichiers téléchargés puis :
 
 ```sh
 sha256sum --check SHA256SUMS.txt
-sudo apt install ./mahal_2.0.0-rc3-dev12_all.deb
+sudo apt install ./mahal_2.0.0-rc3-dev13_all.deb
 mahal --version
 mahal --self-test
 ```
@@ -157,7 +165,7 @@ Lancer ensuite **Mahal** depuis le menu des applications ou avec `mahal` (sans s
 bash build.sh
 ```
 
-La construction exécute les 241 tests unitaires sur fichiers temporaires et simulations (111 moteur, superviseurs, retrait, mesures, capacité, nettoyage et parallélisme, 15 diagnostic, 26 mise à jour et parcours de démarrage, 17 ports USB, 18 benchmark, 22 rapports, 16 surveillance bloc/noyau, 16 progression et graphiques) avant de générer le paquet dans `dist/`. Aucun disque USB n'est utilisé par ces tests. Le paquet est indépendant de l'architecture CPU, mais le média produit est destiné au démarrage UEFI x86-64.
+La construction exécute les 253 tests unitaires sur fichiers temporaires et simulations (123 moteur, superviseurs, retrait, mesures, capacité, nettoyage, parallélisme et cycle des onglets, 15 diagnostic, 26 mise à jour et parcours de démarrage, 17 ports USB, 18 benchmark, 22 rapports, 16 surveillance bloc/noyau, 16 progression et graphiques) avant de générer le paquet dans `dist/`. Aucun disque USB n'est utilisé par ces tests. Le paquet est indépendant de l'architecture CPU, mais le média produit est destiné au démarrage UEFI x86-64.
 
 ## Implantation
 

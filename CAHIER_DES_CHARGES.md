@@ -218,9 +218,10 @@ Afficher dans l'interface et les rapports :
 | 2.0.0-rc3-dev9 | Surveillance bloc et noyau intégrée, contrôle de capacité explicite | Publiée — recette réelle requise |
 | 2.0.0-rc3-dev10 | Nettoyage ciblé des ressources de fin de tâche | Publiée — recette réelle requise |
 | 2.0.0-rc3-dev11 | Créations simultanées, un onglet et un service par clé, ordonnanceur mémoire à priorités | Publiée — recette réelle requise |
-| 2.0.0-rc3-dev12 | Progression détaillée et graphique simple | Implémentation DEV, recette matérielle requise — priorité 2 |
-| 2.0.0-rc3-dev13 | Petits fichiers, latences, test prolongé | À développer — priorité 2 |
-| 2.0.0-rc3-dev14 | Comparatif par clé/port/FS/méthode | À développer — priorité 2 |
+| 2.0.0-rc3-dev12 | Progression détaillée et graphique simple | Publiée — recette matérielle requise |
+| 2.0.0-rc3-dev13 | Cycle des onglets, refus de capacité visible et éjection ciblée | Implémentation DEV — priorité 1 |
+| 2.0.0-rc3-dev14 | Petits fichiers, latences, test prolongé | À développer — priorité 2 |
+| 2.0.0-rc3-dev15 | Comparatif par clé/port/FS/méthode | À développer — priorité 2 |
 | 2.0.0-rc3 | Recette consolidée des lots précédents | À valider |
 | 2.0.0-rc4 | F3 et historique avancé | À développer |
 | 2.0.0-rc5 | Refonte graphique, aide contextuelle ⓘ, logo, écran d'accueil, exports | À développer — priorité 2 |
@@ -246,3 +247,12 @@ La répartition des lots est une proposition et ne constitue pas un engagement d
 - Cahier des charges et code DEV5 : https://github.com/ThorinFutDeChene/Mahal/tree/v2.0.0-rc3-dev5
 - Retour de recette n° 001, fichier fourni par l'utilisateur (2 décembre 2026).
 - UDisks2, manuel de référence, opération `power-off` et avertissement relatif aux périphériques multi-unités : https://storaged.org/doc/udisks2-api/latest/udisksctl.1.html
+
+
+## 14. Correction prioritaire issue de la recette — DEV13
+
+- Une fois la tâche terminée, fermer automatiquement son onglet lorsque le support n'est plus détecté de manière fiable, après un délai de lecture de six secondes. Une mise hors service par UDisks2 rend le périphérique logiquement absent ; la déconnexion physique ultérieure n'est pas nécessairement observable. Conserver un bandeau de résultat et, uniquement si confirmée et toujours valide, l'autorisation de retrait. Ne jamais fermer une tâche active ou dont l'état est indéterminé.
+- Au prochain démarrage ne pas rouvrir les tâches terminées. Exceptions : tâches interrompues/échouées/annulées avec point de reprise exploitable, montages résiduels ou nettoyage nécessaire. Aucun effacement de rapport, journal ou checkpoint. Les anciens refus de capacité ne sont pas rééjectés rétroactivement.
+- Refus de capacité avant formatage : alerte rouge et gras, capacité disponible, requise (marge comprise) et manque. Aucun partitionnement ni formatage. Les manques d'espace constatés plus tard sont également signalés, sans prétendre préserver le contenu antérieur si le formatage est déjà fait.
+- Dès le refus explicite de capacité, le service de la tâche tente le démontage normal puis l'éjection sécurisée de la seule clé concernée, sans attendre la fin d'une autre création. Respecter les protections d'identité, de topologie, de SWAP, de dépendances bloc et de remontage ; annulation ou nettoyage incomplet interdit l'éjection automatique. Pas de succès de retrait sans réponse UDisks2 positive et disparition vérifiée, pas d'éjection automatique sur erreur générique. Conserver séparément le statut d'échec et le résultat du retrait dans le journal et le rapport. Si retrait non confirmé, ne pas autoriser le débranchement.
+- Recette : déclencher un refus avec une clé sauvegardée trop petite pendant une autre création ; contrôler que la seconde tâche continue, que la première clé n'est pas formatée, que le message rouge et le résultat de l'éjection restent lisibles, que l'onglet se ferme et qu'il ne réapparaît pas au prochain lancement. Tester une éjection refusée, un rebranchement, un inventaire indisponible et une reprise après interruption.

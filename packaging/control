@@ -1,5 +1,5 @@
 Package: mahal
-Version: 2.0.0~rc3~dev12
+Version: 2.0.0~rc3~dev13
 Section: utils
 Priority: optional
 Architecture: all
@@ -28,4 +28,6 @@ Description: Windows and SCCM USB creator with read-only USB diagnostics
  Two USB jobs may run concurrently, with independent tabs and cooperative
  memory-priority scheduling.
  Per-job progress, pause-aware estimates and a live block I/O history chart.
+ Completed job tabs close on confirmed device absence; explicit capacity
+ refusals attempt safe ejection and display the shortage prominently.
  This is a development preview, not a general-purpose ISO writer.

@@ -188,7 +188,8 @@ def capacity_preflight(disk, dirs, files, iso_bytes, report):
                 + ('capacité suffisante selon estimation.' if c['sufficient'] else 'REFUS : capacité insuffisante, aucune écriture USB.'),
                 force=True)
     if not c['sufficient']:
-        fail('Capacité USB insuffisante avant partitionnement / formatage (marge FAT/GPT comprise).')
+        raise CapacityInsufficient('Capacité USB insuffisante avant partitionnement / formatage (marge FAT/GPT comprise).',
+                                   'preflight', c['disk_bytes'], c['required_bytes'])
     return c
 
 
@@ -210,7 +211,7 @@ def volume_label(src, files, iso):
     return label or fallback
 
 
-VERSION = '2.0.0-rc3-dev12'
+VERSION = '2.0.0-rc3-dev13'
 # Keep the original root-owned job store and global lock for RC1/RC2 compatibility.
 # Changing it would hide earlier checkpoints and permit concurrent legacy workers.
 BASE = Path('/var/lib/thorinux-cle-usb-v2')
@@ -234,6 +235,14 @@ stop_requested = False
 
 class Cancelled(RuntimeError):
     pass
+
+
+class CapacityInsufficient(RuntimeError):
+    """An explicit capacity refusal, not an arbitrary I/O failure."""
+    def __init__(self, message, stage, available, required):
+        super().__init__(message)
+        self.detail = dict(stage=stage, available_bytes=available, required_bytes=required,
+                           message=message)
 
 
 def meminfo():
@@ -698,6 +707,9 @@ def task_summary(state):
                   'Surveillance arrêtée : ' + ('Oui' if cleanup['monitor_stopped'] else 'Non confirmé'),
                   'Erreurs de montage / nettoyage : ' + ('; '.join(cleanup['mount_errors'] + temps['errors']) or 'Aucune signalée'),
                   cleanup['cache_policy']]
+    refusal = capacity_problem_text(state)
+    if refusal:
+        lines += ['', 'REFUS DE CAPACITÉ', refusal]
     capacity = meta.get('capacity_preflight')
     if capacity:
         lines += ['', 'CONTRÔLE DE CAPACITÉ AVANT ÉCRITURE',
@@ -1117,8 +1129,10 @@ def stage_copy(src, dst, dirs, files, guard, report, batch, resume):
         t = dst / rel
         old = allocated(t.stat().st_size) if t.is_file() else 0
         extra += max(0, allocated(size) - old)
-    if extra > shutil.disk_usage(dst).free:
-        fail('Espace libre insuffisant pour les fichiers restant à copier.')
+    free = shutil.disk_usage(dst).free
+    if extra > free:
+        raise CapacityInsufficient('Espace libre insuffisant pour les fichiers restant à copier.',
+                                   'copy_prepare', free, extra)
     base, weight = (50, 50) if resume else (0, 100)
     written = copied = 0
     metrics.switch('copy')
@@ -1615,7 +1629,8 @@ def perform(job, config, report, guard):
         free = shutil.disk_usage(dst).free
         metrics.metadata['capacity_free_after_format_bytes'] = free
         if free < total:
-            fail('Capacité FAT32 insuffisante après formatage.')
+            raise CapacityInsufficient('Capacité FAT32 insuffisante après formatage.',
+                                       'after_format', free, total)
     report.emit(1, 100, f'Partition GPT / FAT32 prête ({label}).', force=True)
     if mode != 'verify':
         stage_copy(src, dst, dirs, files, guard, report, FlushBatch(dst, mount_check, metrics), mode == 'resume')
@@ -1907,6 +1922,7 @@ def service_worker(job):
     signal.signal(signal.SIGTERM, terminate)
     status, message = 'error', 'Traitement interrompu.'
     exporter = report_watcher(job, config)
+    capacity_failure = None
     try:
         report.start_monitor(config)
         perform(job, config, report, guard)
@@ -1915,6 +1931,10 @@ def service_worker(job):
         # SIGTERM from outside the application is not a deliberate user cancellation.
         status = 'cancelled' if (job / 'cancel').exists() else 'interrupted'
         message = str(exc) if status == 'cancelled' else 'Service arrêté par un signal ; reprise possible si le point de contrôle existe.'
+    except CapacityInsufficient as exc:
+        capacity_failure = exc.detail
+        report.state['capacity_failure'] = capacity_failure
+        status, message = 'error', str(exc)
     except Exception as exc:
         status, message = 'error', str(exc)
     finally:
@@ -1926,14 +1946,25 @@ def service_worker(job):
             status = 'error'
             message += ' Démontage incomplet : ' + '; '.join(errors)
         removal = {'status': 'not_confirmed', 'message': 'Opération non terminée avec succès ; utilisez le bouton d’éjection après contrôle.'}
-        if status == 'success' and not stop_requested and not (job / 'cancel').exists():
+        # Capacity refusals are safe to finalize after a normal cleanup, even
+        # while another coordinated job runs on its own reserved device.
+        # Never route generic failures or ambiguous ENOSPC/EIO into this path.
+        if (status == 'success' or capacity_failure is not None) and not errors and not stop_requested and not (job / 'cancel').exists():
             if report.metrics:
                 report.metrics.switch('eject')
             def announce(text):
-                report.emit(3, 99, text, force=True, removal={'status': 'running'})
+                phase, percent = (report.state.get('phase', 1), report.state.get('percent', 0)) if capacity_failure else (3, 99)
+                report.emit(phase, percent, text, force=True, removal={'status': 'running'})
             try:
-                announce('Retrait sécurisé en cours — ne retirez pas la clé USB.')
-                removal = eject_disk(config['disk'], pwd.getpwuid(config['uid']).pw_name, progress=announce)
+                if capacity_failure:
+                    announce(message + ' Retrait sécurisé automatique du support refusé — ne retirez pas la clé USB.')
+                    # At preflight the original session volume can still be mounted.
+                    # UDisks must unmount it normally, revalidate identity and power it off.
+                    removal = eject_disk(config['disk'], pwd.getpwuid(config['uid']).pw_name,
+                                         allow_unmount=True, progress=announce)
+                else:
+                    announce('Retrait sécurisé en cours — ne retirez pas la clé USB.')
+                    removal = eject_disk(config['disk'], pwd.getpwuid(config['uid']).pw_name, progress=announce)
             except Exception as exc:
                 removal = {'status': 'not_confirmed', 'message': str(exc)}
         report.state['removal'] = removal
@@ -2027,6 +2058,91 @@ def user_jobs(uid, recent=20):
     if latest:
         result[latest.name] = latest
     return list(result.values())
+
+
+TAB_CLOSE_DELAY = 6.0
+
+
+def capacity_problem_text(state):
+    failure = state.get('capacity_failure')
+    if not failure:
+        cap = (state.get('metrics') or {}).get('metadata', {}).get('capacity_preflight') or {}
+        if cap.get('sufficient') is False:
+            failure = dict(stage='preflight', available_bytes=cap.get('disk_bytes'),
+                           required_bytes=cap.get('required_bytes'))
+        else:
+            return ''
+    stage = failure.get('stage')
+    if stage == 'preflight':
+        headline = 'CAPACITÉ USB INSUFFISANTE — opération refusée avant partitionnement / formatage.'
+        available_label = 'Capacité de la clé'
+        required_label = 'Requis (marge FAT/GPT comprise)'
+    elif stage == 'after_format':
+        headline = 'CAPACITÉ FAT32 INSUFFISANTE — formatage déjà effectué, copie refusée.'
+        available_label = 'Espace libre'
+        required_label = 'Requis'
+    else:
+        headline = 'ESPACE LIBRE INSUFFISANT — copie / reprise refusée.'
+        available_label = 'Espace libre'
+        required_label = 'Requis pour les fichiers restants'
+    available, required = failure.get('available_bytes'), failure.get('required_bytes')
+    if type(available) is int and type(required) is int and 0 <= available < required:
+        headline += f'\n{available_label} : {gib(available)} | {required_label} : {gib(required)} | Manque : {gib(required-available)}.'
+    return headline
+
+
+def tab_needs_attention(state, status, checkpoint, residual_mount=False):
+    # Keep recoverable interrupted jobs and any task that must be cleaned up.
+    # A mere historical failure is not a permanent tab.
+    return (residual_mount or state.get('cleanup_unmount_ok') is False or
+            (status != 'success' and not capacity_problem_text(state) and bool(recovery_mode(checkpoint))))
+
+
+def tab_visible(busy, status, *, initial, hidden, attention):
+    if busy or status not in TERMINAL:
+        return True
+    if hidden:
+        return False
+    return not initial or attention
+
+
+def tab_disk_present(expected, available):
+    """Tri-state observation for UI only. Never authorizes an ejection.
+
+    PowerOff makes the disk disappear logically before physical unplugging;
+    reused paths, indistinguishable serials or incomplete observations are
+    deliberately conservative. A failed inventory is not absence.
+    """
+    if not isinstance(available, list) or not isinstance(expected, dict) or not all(expected.get(k) for k in ('path','sysfs','size')):
+        return None
+    try:
+        if Path(expected['path']).exists() or Path(expected['sysfs']).exists():
+            return True
+        serial = (expected.get('serial') or '').strip()
+        for disk in available:
+            if disk.get('type') != 'disk':
+                continue
+            if disk.get('path') == expected['path']:
+                return True
+            if disk.get('tran') != 'usb':
+                continue
+            other_serial = (disk.get('serial') or '').strip()
+            if serial and serial == other_serial:
+                return True
+            if (not serial or not other_serial) and disk.get('model') == expected.get('model') and disk.get('size') == expected['size']:
+                return True
+        return False
+    except (OSError, RuntimeError, TypeError, ValueError, KeyError, AttributeError):
+        return None
+
+
+def tab_close_after_absence(busy, status, presence, since, now, *, protected=False):
+    # A grace interval permits reading the result, and rejects one transient
+    # inventory gap. Never close a service with an unknown/active unit state.
+    if busy or status not in TERMINAL or protected or presence is not False:
+        return None, False
+    since = now if since is None else since
+    return since, now - since >= TAB_CLOSE_DELAY
 
 
 def legacy_busy(known):
@@ -2701,6 +2817,8 @@ def gui_main(abnormal, log_event):
     notebook.set_scrollable(True)
     box.pack_start(notebook, True, True, 0)
     pages = {}
+    hidden_tabs = set()
+    closed_notices = {}
     progress_view = load_progress()
     def add_page(ident, label):
         page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=7)
@@ -2713,6 +2831,11 @@ def gui_main(abnormal, log_event):
             b.set_text('0 %')
             bars.append(b)
             page.pack_start(b, False, False, 0)
+        capacity_label = Gtk.Label(xalign=0)
+        capacity_label.set_line_wrap(True)
+        capacity_label.set_selectable(True)
+        capacity_label.set_no_show_all(True)
+        page.pack_start(capacity_label, False, False, 0)
         info = Gtk.Label(label='Choisis Créer, Reprendre ou Vérifier pour ouvrir un nouvel onglet.', xalign=0)
         info.set_line_wrap(True)
         info.set_selectable(True)
@@ -2743,10 +2866,45 @@ def gui_main(abnormal, log_event):
         removal.set_selectable(True)
         page.pack_start(removal, False, False, 0)
         notebook.append_page(page, tab)
-        pages[ident] = dict(page=page, tab=tab, bars=bars, info=info, removal=removal, estimator=progress_view.Estimate())
+        pages[ident] = dict(page=page, tab=tab, bars=bars, info=info, removal=removal, capacity_label=capacity_label, estimator=progress_view.Estimate(), absence_since=None, restored=False)
         page.show_all()
         return pages[ident]
     add_page(None, '+ Nouvelle tâche')
+    # This banner survives automatic tab closure; no popup interrupts another job.
+    notice = Gtk.Label(xalign=0)
+    notice.set_line_wrap(True)
+    notice.set_selectable(True)
+    notice.set_no_show_all(True)
+    box.pack_start(notice, False, False, 0)
+    def bold(text, color):
+        return '<span foreground="'+color+'" weight="bold">'+GLib.markup_escape_text(text)+'</span>'
+
+    def close_task_tab(ident, state, status, removal):
+        data = pages.pop(ident)
+        hidden_tabs.add(ident)
+        if data.get('graph_window') is not None:
+            data['graph_window'].destroy()
+        notebook.remove_page(notebook.page_num(data['page']))
+        closed_notices[ident] = (state, status, removal)
+        # Bound only the banner; all reports and logs remain archived.
+        while len(closed_notices) > 2:
+            closed_notices.pop(next(iter(closed_notices)))
+
+    def refresh_notices():
+        lines = []
+        for state, status, removal in closed_notices.values():
+            target = str(state.get('model') or 'USB') + ' — ' + str(state.get('disk') or '')
+            warning = capacity_problem_text(state)
+            title = target + ' : ' + {'success':'tâche terminée','error':'échec','interrupted':'interruption','cancelled':'annulation'}.get(status,status)
+            lines.append(GLib.markup_escape_text(title) + (('\n' + bold(warning, '#b00020')) if warning else ''))
+            if (removal or {}).get('status') == 'confirmed':
+                rtext = removal_label({'removal':removal}, status, False)
+            else:
+                rtext = 'Support non détecté ; retrait sécurisé non confirmé. Consultez le rapport archivé.'
+            lines.append(bold(rtext, '#18783a' if rtext.startswith(SAFE_REMOVE) else '#a14b00'))
+        notice.set_markup('\n'.join(lines))
+        notice.set_visible(bool(lines))
+
     def selected_id():
         page = notebook.get_nth_page(notebook.get_current_page())
         return next((ident for ident, data in pages.items() if data['page'] == page), None)
@@ -2986,7 +3144,7 @@ def gui_main(abnormal, log_event):
             m = meminfo()
             if not m.get('SwapTotal'):
                 detail += '\n\nATTENTION : aucun SWAP actif. Recommandé pour une opération volumineuse.'
-            detail += '\n\nAprès réussite, Mahal tentera le retrait sécurisé du support. Attendez la confirmation explicite.'
+            detail += '\n\nAprès réussite ou refus explicite de capacité, Mahal tentera le retrait sécurisé du support. Attendez la confirmation explicite.'
             if dialog(title, detail, Gtk.MessageType.WARNING, True):
                 invoke(['--launch', mode, str(iso), json.dumps(identity(disk)),
                         node['maj:min'], node.get('uuid') or ''])
@@ -3062,7 +3220,7 @@ def gui_main(abnormal, log_event):
             job = selected_job()
             if not job:
                 if abnormal and automatic:
-                    dialog('Fermeture anormale détectée', 'Aucune tâche RC2 enregistrée.')
+                    dialog('Fermeture anormale détectée', 'Aucune tâche active ou récupérable à afficher. Les journaux et rapports précédents restent disponibles.')
                 return False
             state = read_json(job / 'state.json')
             unit = unit_state(state['unit'])
@@ -3137,6 +3295,10 @@ def gui_main(abnormal, log_event):
             pref = preferred_task()
             jobs = {p.name:p for p in user_jobs(uid)}
             jobs.update({ident:user_dir(uid)/ident for ident in pages if ident and (user_dir(uid)/ident/'state.json').is_file()})
+            available = None
+            inventory_read = False
+            mount_table = None
+            selected_before = selected_id()
             for job in jobs.values():
                 s = read_json(job / 'state.json')
                 u = states_by_unit.get(s['unit'])
@@ -3148,14 +3310,50 @@ def gui_main(abnormal, log_event):
                     global_busy = True
                     task_count = MAX_PARALLEL
                 status = recovery_status(s,u)
-                if not (busy or job == latest or job.name in pages or status in ('interrupted','error','cancelled')):
+                cp = load_checkpoint(job) or {}
+                residual = False
+                attention = False
+                if not busy:
+                    if mount_table is None:
+                        mount_table = Path('/proc/self/mountinfo').read_text(encoding='utf-8', errors='surrogateescape')
+                    residual = any(mount_entries(job/name, mount_table) for name in ('iso','usb'))
+                    attention = tab_needs_attention(s, status, cp, residual)
+                if busy:
+                    hidden_tabs.discard(job.name)
+                if not tab_visible(busy, status, initial=not initialized_tabs, hidden=job.name in hidden_tabs, attention=attention):
+                    hidden_tabs.add(job.name)
                     continue
-                data = pages.get(job.name) or add_page(job.name, s.get('model') or 'USB')
+                if job.name not in pages:
+                    data = add_page(job.name, s.get('model') or 'USB')
+                    data['restored'] = not initialized_tabs and not busy and attention
+                else:
+                    data = pages[job.name]
+                removal = manual_results.get(job.name) or s.get('removal') or {}
+                if not busy and status in TERMINAL:
+                    if not inventory_read:
+                        inventory_read = True
+                        try:
+                            available = disks()
+                        except (OSError, RuntimeError, ValueError, KeyError, TypeError):
+                            available = None
+                    present = tab_disk_present(cp.get('disk') or removal.get('disk'), available)
+                    if present is True:
+                        data['restored'] = False
+                    # An interrupted task restored for recovery with no key
+                    # connected remains available. A mount needing cleanup
+                    # must not disappear, even if the device has gone away.
+                    protected = residual or s.get('cleanup_unmount_ok') is False or (data['restored'] and attention)
+                    data['absence_since'], due = tab_close_after_absence(busy, status, present, data['absence_since'], time.monotonic(), protected=protected)
+                    if due and not (manual_ejecting and manual_ejecting_for == job.name):
+                        close_task_tab(job.name, s, status, removal)
+                        continue
+                else:
+                    data['absence_since'] = None
+                    data['restored'] = False
                 status_by_id[job.name] = (job,s,u,status,busy)
                 name = (s.get('model') or 'USB')[:24]
                 cap = (s.get('metrics') or {}).get('metadata',{}).get('support',{}).get('capacity_bytes')
                 if cap is None:
-                    cp = load_checkpoint(job) or {}
                     cap = (cp.get('disk') or {}).get('size')
                 tag = {'paused':'Pause','running':'En cours','queued':'Attente','success':'Terminé','interrupted':'Interrompu','error':'Erreur','cancelled':'Annulé'}.get(status,status)
                 data['tab'].set_text(f'{name} {gib(cap) if cap else ""} · {job.name[:6]} · {tag}' + (' ★' if pref==job.name and busy else ''))
@@ -3183,6 +3381,9 @@ def gui_main(abnormal, log_event):
                 for b,value in zip(data['bars'],s['bars']):
                     b.set_fraction(value/100); b.set_text(f'{value} %')
                 data['info'].set_text(f'{s["iso"]} — {s["disk"]}\nÉtat : {status} / service {u}\n{text}\nJournal : {job / "operations.log"}')
+                warning = capacity_problem_text(s)
+                data['capacity_label'].set_markup(bold(warning, '#b00020') if warning else '')
+                data['capacity_label'].set_visible(bool(warning))
                 removal = manual_results.get(job.name)
                 rtext = removal_label({'removal':removal},'success',busy) if removal else removal_label(s,status,busy)
                 if manual_ejecting and manual_ejecting_for == job.name:
@@ -3193,8 +3394,11 @@ def gui_main(abnormal, log_event):
                 initialized_tabs = True
                 current = next((ident for ident,row in status_by_id.items() if row[4]), None)
                 if current is None:
-                    current = next((ident for ident,row in status_by_id.items() if row[3]=='interrupted'), latest.name if latest else None)
+                    current = next((ident for ident,row in status_by_id.items() if row[3]=='interrupted'), next(iter(status_by_id), None))
                 select_id(current)
+            elif selected_before is not None and selected_before not in pages:
+                select_id(next((ident for ident,row in status_by_id.items() if row[4]), None))
+            refresh_notices()
             mem.set_text(f'RAM disponible : {gib(m.get("MemAvailable", 0))} / {gib(m.get("MemTotal", 0))}  |  '
                          f'SWAP libre : {gib(m.get("SwapFree", 0))} / {gib(m.get("SwapTotal", 0))}\n'
                          f'PSI (full avg10) : {psi_text} — tâches actives : {task_count}/{MAX_PARALLEL}')
@@ -4754,6 +4958,143 @@ def self_test():
                 self.assertFalse(removal_is_current(removal))
             with patch.object(module,'boot_id',return_value='newboot'), patch.object(module,'disks',return_value=[]):
                 self.assertFalse(removal_is_current(removal))
+
+        def capacity_worker_fixture(self, stage='preflight', *, error=None, cleanup_errors=(), cancelled=False):
+            job=self.root/'job'; job.mkdir()
+            if cancelled:
+                (job/'cancel').touch()
+            expected={'path':'/dev/test','diskseq':'123'}
+            cfg={'uid':1000,'disk':expected,'coordinated':True}
+            fake=Mock(); fake.state={'phase':1,'percent':21}
+            failure=CapacityInsufficient('Capacité USB insuffisante',stage,8*2**30,10*2**30)
+            result={'status':'confirmed','message':SAFE_REMOVE,'disk':expected}
+            def run_eject(*args, **kwargs):
+                kwargs['progress']('Éjection ciblée du disque réservé.')
+                if error:
+                    raise RuntimeError(error)
+                return result
+            with patch.object(module,'read_json',return_value=cfg), \
+                    patch.object(os,'geteuid',return_value=0), patch.object(signal,'signal'), \
+                    patch.object(module,'stop_requested',False), \
+                    patch.object(module,'Reporter',return_value=fake), patch.object(module,'report_watcher'), \
+                    patch.object(module,'finish_report_watcher'), patch.object(module,'perform',side_effect=failure), \
+                    patch.object(module,'unmount_owned',return_value=list(cleanup_errors)), \
+                    patch.object(module,'cleanup_result',return_value={'message':'Nettoyage terminé.'}), \
+                    patch.object(module,'ensure_idle',side_effect=AssertionError('Ne pas attendre la seconde clé')), \
+                    patch.object(module,'eject_disk',side_effect=run_eject) as eject, \
+                    patch.object(module.pwd,'getpwuid',return_value=Mock(pw_name='test')):
+                code=service_worker(job)
+            return code, fake, eject, expected
+
+        def test_capacity_failure_ejects_reserved_disk_during_parallel_work(self):
+            code,report,eject,expected=self.capacity_worker_fixture()
+            self.assertEqual(code,1)
+            eject.assert_called_once()
+            self.assertEqual(eject.call_args.args,(expected,'test'))
+            self.assertTrue(eject.call_args.kwargs['allow_unmount'])
+            self.assertEqual(report.state['removal']['status'],'confirmed')
+            self.assertEqual(report.state['capacity_failure']['stage'],'preflight')
+            self.assertEqual(report.finish.call_args.args[0],'error')
+            self.assertIn('Éjection confirmée',report.finish.call_args.args[1])
+            self.assertTrue(all(call.args[:2]==(1,21) for call in report.emit.call_args_list))
+
+        def test_capacity_failure_ejection_failure_stays_error(self):
+            code,report,eject,_=self.capacity_worker_fixture(error='Volume encore utilisé')
+            self.assertEqual(code,1)
+            eject.assert_called_once()
+            self.assertEqual(report.state['removal']['status'],'not_confirmed')
+            self.assertIn('Volume encore utilisé',report.state['removal']['message'])
+            self.assertEqual(report.finish.call_args.args[0],'error')
+            self.assertIn(UNSAFE_REMOVE,report.finish.call_args.args[1])
+
+        def test_capacity_failure_refuses_ejection_after_cleanup_error(self):
+            code,report,eject,_=self.capacity_worker_fixture(cleanup_errors=['Démontage impossible'])
+            self.assertEqual(code,1)
+            eject.assert_not_called()
+            self.assertFalse(report.state['cleanup_unmount_ok'])
+            self.assertEqual(report.state['removal']['status'],'not_confirmed')
+
+        def test_capacity_failure_does_not_eject_after_cancellation(self):
+            code,report,eject,_=self.capacity_worker_fixture(cancelled=True)
+            self.assertEqual(code,1)
+            eject.assert_not_called()
+            self.assertEqual(report.state['removal']['status'],'not_confirmed')
+
+        def test_capacity_failure_postformat_is_not_reported_as_untouched(self):
+            code,report,eject,_=self.capacity_worker_fixture(stage='after_format')
+            self.assertEqual(code,1)
+            eject.assert_called_once()
+            text=capacity_problem_text(report.state)
+            self.assertIn('formatage déjà effectué',text)
+            self.assertNotIn('avant partitionnement',text)
+            self.assertIn('Manque : 2.00 Gio',text)
+
+        def test_capacity_legacy_metadata_and_exact_amounts(self):
+            state={'metrics':{'metadata':{'capacity_preflight':{'sufficient':False,'disk_bytes':8*2**30,'required_bytes':10*2**30}}}}
+            text=capacity_problem_text(state)
+            self.assertIn('CAPACITÉ USB INSUFFISANTE',text)
+            self.assertIn('8.00 Gio',text)
+            self.assertIn('10.00 Gio',text)
+            self.assertIn('2.00 Gio',text)
+            self.assertIn('avant partitionnement / formatage',text)
+            state['metrics']['metadata']['capacity_preflight']['sufficient']=True
+            self.assertEqual(capacity_problem_text(state),'')
+            self.assertEqual(capacity_problem_text({}),'')
+
+        def test_capacity_copy_prepare_shortage_is_explicit(self):
+            with patch.object(shutil,'disk_usage',return_value=Mock(free=0)):
+                with self.assertRaises(CapacityInsufficient) as failure:
+                    stage_copy(self.src,self.dst,self.dirs,self.files,self.guard,self.report,self.batch,False)
+            self.assertEqual(failure.exception.detail['stage'],'copy_prepare')
+            self.assertGreater(failure.exception.detail['required_bytes'],0)
+            self.assertEqual(failure.exception.detail['available_bytes'],0)
+            self.assertEqual(self.report.metrics.counts['written_bytes'],0)
+
+        def test_tab_completed_hidden_on_startup_but_active_and_recovery_visible(self):
+            for status in ('success','error','cancelled','interrupted'):
+                self.assertFalse(tab_visible(False,status,initial=True,hidden=False,attention=False))
+            self.assertTrue(tab_visible(True,'running',initial=True,hidden=False,attention=False))
+            self.assertTrue(tab_visible(True,'error',initial=True,hidden=True,attention=False))
+            self.assertTrue(tab_visible(False,'interrupted',initial=True,hidden=False,attention=True))
+            self.assertTrue(tab_visible(False,'success',initial=False,hidden=False,attention=False))
+            self.assertFalse(tab_visible(False,'success',initial=False,hidden=True,attention=False))
+
+        def test_tab_recovery_and_residual_mounts_preserved(self):
+            cp={'target':{'uuid':'FAT','partuuid':'GPT'},'iso_sha256':'a'*64}
+            self.assertTrue(tab_needs_attention({},'interrupted',cp))
+            self.assertTrue(tab_needs_attention({},'error',cp))
+            self.assertFalse(tab_needs_attention({},'success',cp))
+            self.assertFalse(tab_needs_attention({},'error',{}))
+            self.assertFalse(tab_needs_attention({'capacity_failure':{'stage':'preflight'}},'error',cp))
+            self.assertTrue(tab_needs_attention({},'success',cp,True))
+            self.assertTrue(tab_needs_attention({'cleanup_unmount_ok':False},'error',{}))
+
+        def test_tab_presence_requires_successful_inventory_and_identification(self):
+            expected={'path':str(self.root/'gone-device'),'sysfs':str(self.root/'gone-sysfs'),
+                      'size':8*2**30,'model':'USB test','serial':'xyz'}
+            self.assertIsNone(tab_disk_present(expected,None))
+            self.assertIsNone(tab_disk_present({},[]))
+            self.assertFalse(tab_disk_present(expected,[]))
+            disk={'type':'disk','tran':'usb','path':'/dev/test-new','serial':'xyz','size':expected['size'],'model':'USB test'}
+            self.assertTrue(tab_disk_present(expected,[disk]))
+            self.assertTrue(tab_disk_present(expected,[dict(disk,serial=None)]))
+            self.assertFalse(tab_disk_present(expected,[dict(disk,serial='other')]))
+            Path(expected['sysfs']).mkdir()
+            self.assertTrue(tab_disk_present(expected,[]))
+
+        def test_tab_auto_close_grace_and_no_reopen_after_dismissal(self):
+            since,due=tab_close_after_absence(False,'success',False,None,10)
+            self.assertEqual((since,due),(10,False))
+            self.assertEqual(tab_close_after_absence(False,'success',False,since,15),(10,False))
+            self.assertEqual(tab_close_after_absence(False,'success',False,since,16),(10,True))
+            self.assertEqual(tab_close_after_absence(False,'error',False,since,16),(10,True))
+            self.assertFalse(tab_visible(False,'success',initial=False,hidden=True,attention=False))
+            self.assertTrue(tab_visible(True,'running',initial=False,hidden=True,attention=False))
+
+        def test_tab_never_closes_active_unknown_or_recoverable_protected(self):
+            for busy,status,present,protected in ((True,'success',False,False),(False,'running',False,False),
+                    (False,'success',None,False),(False,'success',True,False),(False,'interrupted',False,True)):
+                self.assertEqual(tab_close_after_absence(busy,status,present,10,20,protected=protected),(None,False))
 
         def test_eject_service_preserves_creation_result_on_ejection_failure(self):
             job=self.root/'job'; job.mkdir()

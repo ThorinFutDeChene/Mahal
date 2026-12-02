@@ -1,3 +1,9 @@
+## 2.0.0-rc3-dev13
+
+- Fermeture des onglets terminaux après absence logique confirmée pendant six secondes, sans restauration des anciennes tâches terminées au démarrage ; préservation des reprises et nettoyages nécessaires.
+- Refus de capacité explicite en rouge et gras, disponible/requis/manque, rapport conservé. Tentative automatique d'éjection ciblée après un refus de capacité, même pendant une autre création ; aucun démontage forcé, statut d'erreur conservé, pas d'éjection automatique des erreurs génériques.
+- Bandeau persistant des deux derniers onglets fermés pendant la session. Une disparition logique ne suffit jamais à autoriser le retrait. 12 tests supplémentaires (253 au total), recette matérielle et GTK nécessaire.
+
 ## 2.0.0-rc3-dev12
 
 - Suivi individuel par onglet : phase, temps observé, pauses, compteurs de copie/reprise/vérification et débits logiques. Estimation lissée uniquement de la phase mesurable ; invalidation lors des pauses, synchronisations et lacunes.
