@@ -1,0 +1,9 @@
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: Mahal
+Source: https://github.com/ThorinFutDeChene/Mahal
+
+Files: *
+Copyright: 2026 Thorinux Systems
+License: GPL-3.0-only
+ Mahal is provided under the GNU General Public License, version 3.
+ The complete license is shipped in /usr/share/doc/mahal/LICENSE.

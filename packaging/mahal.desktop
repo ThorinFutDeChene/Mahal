@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Mahal
+GenericName=USB Boot Creator
+GenericName[fr]=Créateur de supports USB amorçables
+Comment=Create, resume and verify Windows/SCCM USB boot media
+Comment[fr]=Créer, reprendre et vérifier les clés USB amorçables Windows/SCCM
+Exec=mahal
+Icon=mahal
+Terminal=false
+Categories=System;Utility;
+Keywords=USB;Boot;Windows;SCCM;UEFI;FAT32;

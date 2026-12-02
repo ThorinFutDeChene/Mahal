@@ -1,0 +1,1878 @@
+#!/usr/bin/env python3
+"""Mahal - Créateur USB Windows/SCCM (Ubuntu MATE, GTK3, systemd).
+Le traitement est un service système indépendant. Pas de modification du SWAP.
+"""
+import contextlib
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import pwd
+import re
+import shutil
+import stat
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import uuid
+
+FAT_MAX = 2**32 - 1
+CHUNK = 4 * 1024 * 1024
+COLUMNS = 'NAME,PATH,KNAME,TYPE,TRAN,MODEL,SERIAL,SIZE,FSTYPE,LABEL,UUID,MOUNTPOINTS,MAJ:MIN,RO,PTTYPE,PARTTYPE,PARTUUID'
+DEPS = ('pkexec', 'lsblk', 'mount', 'umount', 'parted', 'partprobe',
+        'udevadm', 'mkfs.fat', 'wimlib-imagex', 'blockdev', 'sync',
+        'systemd-run', 'systemctl', 'mountpoint')
+
+
+def fail(message):
+    raise RuntimeError(message)
+
+
+def cmd(*args):
+    result = subprocess.run([str(a) for a in args], stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, text=True, errors='replace',
+                            env={**os.environ, 'LC_ALL': 'C'}, check=False)
+    if result.returncode:
+        fail(f"{args[0]} : {result.stdout.strip() or 'échec de la commande'}")
+    return result.stdout
+
+
+def disks():
+    return json.loads(cmd('lsblk', '--json', '--bytes', '--output', COLUMNS))['blockdevices']
+
+
+def walk(node):
+    yield node
+    for child in node.get('children', []):
+        yield from walk(child)
+
+
+def mounts(node):
+    return [p for p in (node.get('mountpoints') or []) if p]
+
+
+def identity(disk):
+    sysfs = Path('/sys/class/block') / disk['kname']
+    seq = sysfs / 'diskseq'
+    return dict(path=disk['path'], major_minor=disk['maj:min'], size=disk['size'],
+                serial=disk.get('serial'), model=disk.get('model'),
+                sysfs=str(sysfs.resolve(strict=True)),
+                diskseq=seq.read_text().strip() if seq.exists() else None)
+
+
+def user_mount(path, user):
+    return any(path.startswith(base + '/') for base in
+               (f'/media/{user}', f'/run/media/{user}'))
+
+
+def check_disk(disk, user, owned_mounts=()):
+    if disk['type'] != 'disk' or disk.get('tran') != 'usb' or disk.get('ro'):
+        fail('Le périphérique doit être un disque USB accessible en écriture.')
+    for node in walk(disk):
+        if node['type'] not in ('disk', 'part'):
+            fail('Périphérique complexe ou actif (LVM, RAID, chiffrement, etc.).')
+        holders = Path('/sys/class/block') / node['kname'] / 'holders'
+        if holders.exists() and any(holders.iterdir()):
+            fail('Le disque est utilisé par un autre périphérique bloc.')
+        if any(not user_mount(p, user) and p not in owned_mounts for p in mounts(node)):
+            fail('Le disque contient un montage système, du swap ou un montage non autorisé.')
+
+
+def selected_disk(folder, user):
+    folder = str(Path(folder).resolve(strict=True))
+    for disk in disks():
+        for node in walk(disk):
+            if folder in mounts(node):
+                check_disk(disk, user)
+                return disk, node, folder
+    fail('Sélectionne la racine de la clé USB montée, pas un sous-dossier.')
+
+
+def current_disk(expected, user):
+    for disk in disks():
+        if disk['path'] == expected['path']:
+            if identity(disk) != expected:
+                fail('La clé USB a changé depuis sa sélection. Opération interrompue.')
+            check_disk(disk, user)
+            return disk
+    fail('La clé USB sélectionnée a été déconnectée.')
+
+
+def source_not_on_target(iso, disk):
+    st = iso.stat()
+    if not stat.S_ISREG(st.st_mode):
+        fail('Le fichier ISO doit être un fichier ordinaire.')
+    dev = f'{os.major(st.st_dev)}:{os.minor(st.st_dev)}'
+    if any(dev == node['maj:min'] for node in walk(disk)):
+        fail("L'ISO se trouve sur la clé à effacer. Copie-le sur le PC.")
+
+
+def unmount_user_volumes(disk):
+    for node in walk(disk):
+        for path in mounts(node):
+            cmd('umount', '--', path)
+
+
+def progress(stage, percent, message):
+    print(json.dumps(dict(stage=stage, percent=int(percent), message=message),
+                     ensure_ascii=False), flush=True)
+
+
+def inventory(root, guard=None, tick=None):
+    """Précontrôle de la structure, des noms FAT et des tailles de fichiers."""
+    directories, files, names = [], [], set()
+    for parent, dirs, filenames in os.walk(root, onerror=lambda e: fail(str(e))):
+        if guard:
+            guard.check()
+        seen = set()
+        for name in dirs + filenames:
+            path = Path(parent) / name
+            rel = path.relative_to(root)
+            if (name.casefold() in seen or name.endswith((' ', '.')) or
+                    any(c in '<>:"/\\|?*' or ord(c) < 32 for c in name)):
+                fail(f'Nom incompatible FAT32 : {rel}')
+            seen.add(name.casefold())
+            if path.is_symlink():
+                fail(f'Lien symbolique non compatible FAT32 : {rel}')
+            names.add(rel.as_posix().casefold())
+        for name in dirs:
+            directories.append((Path(parent) / name).relative_to(root))
+        for name in filenames:
+            path = Path(parent) / name
+            st = path.stat()
+            if not stat.S_ISREG(st.st_mode):
+                fail(f'Fichier spécial non pris en charge : {path.name}')
+            if st.st_size > FAT_MAX:
+                fail(f'Fichier trop grand pour FAT32 : {path.relative_to(root)}\n'
+                     'Aucun fichier SCCM ne sera découpé ou modifié automatiquement.')
+            files.append((path.relative_to(root), st.st_size))
+            if guard:
+                guard.check()
+            if tick:
+                tick(len(files), len(directories))
+    for required in ('efi/boot/bootx64.efi', 'sources/boot.wim'):
+        if required not in names or not any(rel.as_posix().casefold() == required and size > 0
+                                            for rel, size in files):
+            fail(f"L'ISO ne contient pas le fichier Windows UEFI requis : {required}")
+    return directories, files
+
+
+def volume_label(src, files, iso):
+    # ConfigMgr utilise les 11 premiers caractères de l'étiquette du média.
+    label = None
+    for rel, _ in files:
+        if rel.as_posix().casefold() == 'medialabel.txt':
+            try:
+                text = (src / rel).read_text(encoding='utf-8-sig', errors='replace')
+                match = re.search(r'^\s*label\s*=\s*(.+?)\s*$', text, re.I | re.M)
+                if match:
+                    label = match.group(1)
+            except OSError:
+                pass
+            break
+    fallback = 'M2110' if 'M2110' in iso.name.upper() else 'BOOTUSB'
+    label = re.sub(r'[^A-Z0-9 _-]', '_', (label or fallback).upper())[:11].strip()
+    return label or fallback
+
+
+VERSION = '2.0.0-rc2'
+# Keep the original root-owned job store and global lock for RC1/RC2 compatibility.
+# Changing it would hide earlier checkpoints and permit concurrent legacy workers.
+BASE = Path('/var/lib/thorinux-cle-usb-v2')
+ESP = 'c12a7328-f81f-11d2-ba4b-00a0c93ec93b'
+CACHE_WINDOW = 64 * 2**20
+SYNC_WINDOW = 256 * 2**20
+SYNC_SECONDS = 10
+MIN_MEMORY = 512 * 2**20
+MEMORY_TIMEOUT = 120
+PSI_LIMIT = 10.0
+PSI_RECOVER = 2.0
+MIN_RECOVER = 768 * 2**20
+TERMINAL = {'success', 'error', 'cancelled', 'interrupted'}
+stop_requested = False
+
+
+class Cancelled(RuntimeError):
+    pass
+
+
+def meminfo():
+    fields = {}
+    for line in Path('/proc/meminfo').read_text().splitlines():
+        name, _, value = line.partition(':')
+        if name in ('MemTotal', 'MemAvailable', 'SwapTotal', 'SwapFree'):
+            fields[name] = int(value.split()[0]) * 1024
+    return fields
+
+
+def memory_pressure():
+    """Global memory stall percentage over the last 10 seconds (PSI)."""
+    try:
+        for line in Path('/proc/pressure/memory').read_text().splitlines():
+            if line.startswith('full '):
+                return float(next(x.split('=', 1)[1] for x in line.split() if x.startswith('avg10=')))
+    except (OSError, ValueError, StopIteration):
+        pass
+    return None
+
+
+def memory_high():
+    # Soft cgroup-v2 throttle, never a hard OOM limit. Adapt to available physical RAM.
+    return min(2 * 2**30, max(512 * 2**20, meminfo().get('MemTotal', 4 * 2**30) // 2))
+
+
+def gib(n):
+    return f'{n / 2**30:.2f} Gio'
+
+
+def source_identity(path):
+    s = path.stat()
+    return [s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns]
+
+
+def read_json(path):
+    return json.loads(path.read_text(encoding='utf-8'))
+
+
+def atomic_json(path, value, mode=0o600, gid=None):
+    # Parent root-owned; no user-writable symlinks or temporary filenames.
+    fd, tmp = tempfile.mkstemp(prefix='.state-', dir=path.parent)
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
+            os.fchmod(f.fileno(), mode)
+            if gid is not None:
+                os.fchown(f.fileno(), 0, gid)
+            json.dump(value, f, ensure_ascii=False)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+        fsync_dir(path.parent)
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(tmp)
+
+
+def fsync_dir(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def boot_id():
+    return Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+
+
+def load_checkpoint(job):
+    try:
+        return read_json(job / 'recovery.json')
+    except FileNotFoundError:
+        return None
+
+
+def recovery_mode(cp):
+    if not cp or not cp.get('target') or not re.fullmatch(r'[0-9a-f]{64}', cp.get('iso_sha256') or ''):
+        return None
+    if not all(cp['target'].get(k) for k in ('uuid', 'partuuid')):
+        return None
+    return 'verify' if cp.get('mode') == 'verify' or cp.get('copy_complete') else 'resume'
+
+
+def recovery_status(state, unit):
+    if unit not in ('inactive', 'failed'):
+        return state['status']
+    if state['status'] not in TERMINAL:
+        return 'interrupted'
+    return state['status']
+
+
+def failure_detail(unit, cp=None):
+    if cp and cp.get('boot_id') and cp['boot_id'] != boot_id():
+        return 'Redémarrage du système depuis la dernière tentative.'
+    try:
+        r = subprocess.run(['systemctl', 'show', '-p', 'Result', '-p', 'ExecMainCode',
+                            '-p', 'ExecMainStatus', unit], capture_output=True, text=True, timeout=5)
+        props = dict(line.split('=', 1) for line in r.stdout.splitlines() if '=' in line)
+        result = props.get('Result')
+        if result == 'oom-kill':
+            return 'Arrêt lié à la pression mémoire (OOM signalé par systemd).'
+        if result and result != 'success':
+            return f'Systemd : {result} ; code {props.get("ExecMainCode", "?")} / statut {props.get("ExecMainStatus", "?")}.'
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return 'Service arrêté sans résultat final ; cause non établie.'
+
+
+def checkpoint_save(job, cp, gid):
+    cp['updated'] = time.time()
+    atomic_json(job / 'recovery.json', cp, 0o640, gid)
+
+
+def initial_checkpoint(config, previous=None):
+    return dict(version=VERSION, mode=config['mode'], iso=config['iso'],
+                iso_identity=config['iso_identity'], iso_sha256=config.get('expected_sha256'),
+                disk=config['disk'], boot_id=boot_id(), created=time.time(),
+                target=(previous or {}).get('target'),
+                copy_complete=bool((previous or {}).get('copy_complete')),
+                previous_job=config.get('previous_job'))
+
+
+def locate_recovery_disk(cp, available=None):
+    """Never infer identity solely from /dev/sdX or capacity/model."""
+    if not recovery_mode(cp):
+        fail('Aucun point de reprise validé. Aucun formatage automatique.')
+    old = cp['disk']
+    target = cp['target']
+    matches = []
+    current_boot = boot_id()
+    for disk in disks() if available is None else available:
+        if disk.get('type') != 'disk' or disk.get('tran') != 'usb' or disk.get('ro'):
+            continue
+        if disk.get('size') != old['size'] or disk.get('model') != old.get('model'):
+            continue
+        try:
+            new = identity(disk)
+            part = partition(disk)
+        except (RuntimeError, OSError):
+            continue
+        if ((part.get('uuid') or '').upper() != target['uuid'].upper() or
+                (part.get('partuuid') or '').lower() != target['partuuid'].lower() or
+                part.get('fstype') != 'vfat'):
+            continue
+        same_instance = (cp.get('boot_id') == current_boot and old.get('diskseq') is not None
+                         and new == old)
+        # Reconnection/reboot: require a nonempty matching hardware serial as well as both UUIDs.
+        serial = (old.get('serial') or '').strip()
+        same_hardware = bool(serial and serial == (new.get('serial') or '').strip())
+        if same_instance or same_hardware:
+            matches.append((disk, part))
+    if len(matches) != 1:
+        fail('Clé d’origine absente ou identification ambiguë. Reconnecte-la. '
+             'Sans numéro de série fiable après reconnexion/redémarrage, utilise la reprise manuelle '
+             'uniquement après avoir identifié physiquement la clé. Aucun formatage.')
+    return matches[0]
+
+
+def protected_dir(path, mode=0o755, gid=0):
+    path.mkdir(mode=mode, exist_ok=True)
+    s = path.lstat()
+    if not stat.S_ISDIR(s.st_mode) or s.st_uid != 0 or s.st_mode & 0o022:
+        fail(f'Répertoire de service non sûr : {path}')
+    os.chown(path, 0, gid)
+    os.chmod(path, mode)
+    return path
+
+
+def user_dir(uid):
+    return BASE / str(uid)
+
+
+def latest_job(uid):
+    try:
+        ident = (user_dir(uid) / 'latest').read_text().strip()
+    except FileNotFoundError:
+        return None
+    if not re.fullmatch(r'[0-9a-f]{32}', ident):
+        fail('Identifiant de tâche invalide.')
+    return user_dir(uid) / ident
+
+
+def unit_state(unit):
+    try:
+        r = subprocess.run(['systemctl', 'show', '-p', 'LoadState', '-p', 'ActiveState', unit],
+                           capture_output=True, text=True, timeout=5)
+        properties = dict(line.split('=', 1) for line in r.stdout.splitlines() if '=' in line)
+        if properties.get('LoadState') == 'not-found':
+            return 'inactive'
+        if r.returncode != 0:
+            return 'unknown'
+        return properties.get('ActiveState') or 'unknown'
+    except (OSError, subprocess.TimeoutExpired):
+        return 'unknown'
+
+
+class Reporter:
+    def __init__(self, job, config):
+        self.job = job
+        self.gid = config['gid']
+        self.state = {'status': 'queued', 'phase': 1, 'percent': 0,
+                      'message': 'En attente du service système',
+                      'unit': config['unit'], 'mode': config['mode'],
+                      'iso': Path(config['iso']).name,
+                      'disk': config['disk']['path'], 'updated': time.time(),
+                      'bars': [0, 0, 0], 'version': VERSION, 'started': time.time(),
+                      'previous_job': config.get('previous_job')}
+        self.last = 0.0
+        self.last_log = None
+
+    def emit(self, phase, percent, message, status='running', force=False, **metrics):
+        now = time.monotonic()
+        if not force and now - self.last < 1:
+            return
+        self.last = now
+        self.state['bars'][phase - 1] = max(0, min(100, int(percent)))
+        self.state.update(status=status, phase=phase, percent=int(percent),
+                          message=message, updated=time.time(), **metrics)
+        atomic_json(self.job / 'state.json', self.state, 0o640, self.gid)
+        # Persistent log: phase changes, pauses and final result. Progress stays in state.json.
+        event = (phase, status, message if force else None)
+        if force or (self.last_log is None or self.last_log[:2] != event[:2]):
+            line = f'{time.strftime("%Y-%m-%d %H:%M:%S")} [{status}] {message}'
+            fd = os.open(self.job / 'operations.log', os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o640)
+            with os.fdopen(fd, 'a', encoding='utf-8') as f:
+                os.fchown(f.fileno(), 0, self.gid)
+                f.write(line + '\n')
+                f.flush()
+                os.fsync(f.fileno())
+            print(line, flush=True)
+            self.last_log = event
+
+    def finish(self, status, message):
+        phase = self.state['phase']
+        self.emit(phase, 100 if status == 'success' else self.state['percent'], message,
+                  status=status, force=True)
+
+
+class Guard:
+    def __init__(self, job, reporter):
+        self.job = job
+        self.reporter = reporter
+        self.last_check = 0.0
+        self.pressure_count = 0
+        self.mount_check = None
+
+    def cancel(self):
+        if stop_requested or (self.job / 'cancel').exists():
+            raise Cancelled('Annulation demandée ; les fichiers déjà écrits sont conservés.')
+
+    def check(self, flush=None, force=False):
+        self.cancel()
+        now = time.monotonic()
+        if not force and now - self.last_check < 1:
+            return
+        self.last_check = now
+        if self.mount_check:
+            self.mount_check()
+        available = meminfo().get('MemAvailable', MIN_RECOVER)
+        psi = memory_pressure()
+        self.pressure_count = self.pressure_count + 1 if psi is not None and psi >= PSI_LIMIT else 0
+        manual = self.reporter.state['phase'] in (2, 3) and (self.job / 'pause').exists()
+        if available >= MIN_MEMORY and self.pressure_count < 3 and not manual:
+            return
+        if flush:
+            flush()
+        state = self.reporter.state
+        old_message = state['message']
+        phase, percent = state['phase'], state['percent']
+        started = time.monotonic()
+        last_manual = None
+        while True:
+            self.cancel()
+            if self.mount_check:
+                self.mount_check()
+            manual = phase in (2, 3) and (self.job / 'pause').exists()
+            available = meminfo().get('MemAvailable', MIN_RECOVER)
+            psi = memory_pressure()
+            healthy = available >= MIN_RECOVER and (psi is None or psi <= PSI_RECOVER)
+            if not manual and healthy:
+                self.pressure_count = 0
+                self.reporter.emit(phase, percent, 'Reprise : ' + old_message, force=True)
+                return
+            if manual:
+                started = time.monotonic()
+            elif time.monotonic() - started >= MEMORY_TIMEOUT:
+                fail('Pression mémoire persistante. Arrêt propre ; utilise Reprendre après libération de RAM.')
+            if manual != last_manual:
+                detail = 'Pause demandée.' if manual else 'Pause de protection mémoire : ' + gib(available) + ' disponibles.'
+                self.reporter.emit(phase, percent, detail, status='paused', force=True)
+                last_manual = manual
+            time.sleep(2)
+
+
+def advise(f, offset=0, length=0, sequential=False):
+    # Hints are best-effort; do not change global kernel cache settings.
+    if not hasattr(os, 'posix_fadvise'):
+        return
+    try:
+        os.posix_fadvise(f.fileno(), offset, length,
+                         os.POSIX_FADV_SEQUENTIAL if sequential else os.POSIX_FADV_DONTNEED)
+    except OSError:
+        pass
+
+
+class FlushBatch:
+    def __init__(self, dst, check_mount=None):
+        self.dst = dst
+        self.check_mount = check_mount or (lambda: None)
+        self.bytes = 0
+        self.pending = False
+        self.last = time.monotonic()
+
+    def flush(self):
+        self.check_mount()
+        cmd('sync', '-f', self.dst)
+        self.bytes = 0
+        self.pending = False
+        self.last = time.monotonic()
+
+    def add(self, n):
+        self.pending = True
+        self.bytes += n
+        if self.bytes >= SYNC_WINDOW or time.monotonic() - self.last >= SYNC_SECONDS:
+            self.flush()
+
+
+def digest_file(path, size, guard, tick=None):
+    h = hashlib.sha256()
+    done = dropped = 0
+    with path.open('rb', buffering=0) as f:
+        advise(f, sequential=True)
+        while data := f.read(CHUNK):
+            h.update(data)
+            done += len(data)
+            if done - dropped >= CACHE_WINDOW:
+                advise(f, dropped, done - dropped)
+                dropped = done
+            guard.check()
+            if tick:
+                tick(len(data))
+        advise(f)
+    if done != size:
+        fail(f'Taille incohérente : {path.name} ({done} au lieu de {size})')
+    return h.digest()
+
+
+def copy_file(source, target, size, guard, batch, tick):
+    done = flushed = 0
+    # Replace only a missing or previously demonstrated incorrect file.
+    # Interrupted files may remain partial; resume always verifies their full hash.
+    with source.open('rb', buffering=0) as rf, target.open('wb', buffering=0) as wf:
+        advise(rf, sequential=True)
+
+        def flush_current():
+            nonlocal flushed
+            batch.check_mount()
+            os.fdatasync(wf.fileno())
+            if done > flushed:
+                advise(wf, flushed, done - flushed)
+                advise(rf, flushed, done - flushed)
+            flushed = done
+
+        while data := rf.read(CHUNK):
+            view = memoryview(data)
+            while view:
+                n = wf.write(view)
+                if not n:
+                    fail(f'Écriture incomplète : {target.name}')
+                view = view[n:]
+            done += len(data)
+            if done - flushed >= CACHE_WINDOW:
+                flush_current()
+            batch.add(len(data))
+            guard.check(lambda: (flush_current(), batch.flush()))
+            tick(len(data))
+        if done >= CACHE_WINDOW:
+            flush_current()
+        advise(rf)
+    batch.add(0)
+    if done != size:
+        fail(f'Taille source modifiée : {source.name}')
+
+
+def expected_tree(dirs, files):
+    return ({p.as_posix().casefold() for p in dirs},
+            {p.as_posix().casefold() for p, _ in files})
+
+
+def check_tree(dst, dirs, files, require_all, guard=None):
+    want_dirs, want_files = expected_tree(dirs, files)
+    got_dirs, got_files = set(), set()
+    for parent, names, filenames in os.walk(dst, onerror=lambda e: fail(str(e))):
+        for name, result, want, is_dir in [(n, got_dirs, want_dirs, True) for n in names] + [
+                (n, got_files, want_files, False) for n in filenames]:
+            if guard:
+                guard.check()
+            p = Path(parent) / name
+            rel = p.relative_to(dst).as_posix().casefold()
+            if p.is_symlink() or not (p.is_dir() if is_dir else p.is_file()):
+                fail(f'Entrée inattendue : {p.relative_to(dst)}')
+            if rel not in want or rel in result:
+                fail(f'Entrée supplémentaire ou conflit de nom : {p.relative_to(dst)}. Rien ne sera supprimé automatiquement.')
+            result.add(rel)
+    if require_all and (got_dirs != want_dirs or got_files != want_files):
+        missing = sorted((want_dirs - got_dirs) | (want_files - got_files))
+        fail(f'Entrées manquantes : {", ".join(missing[:5])} ({len(missing)})')
+
+
+def stage_copy(src, dst, dirs, files, guard, report, batch, resume):
+    total = sum(size for _, size in files)
+    planned = []
+    retained = 0
+    kept_bytes = 0
+    # Keep unmatched files, including truncated files, in a copy plan.
+    if resume:
+        report.emit(2, 0, 'Contrôle de la structure de la clé existante.', force=True)
+        check_tree(dst, dirs, files, False, guard)
+        candidates = []
+        for rel, size in files:
+            guard.check()
+            t = dst / rel
+            if t.is_file() and t.stat().st_size == size:
+                candidates.append((rel, size))
+            else:
+                planned.append((rel, size))
+        check_total = 2 * sum(size for _, size in candidates)
+        checked = 0
+        checked_files = 0
+        started = time.monotonic()
+        report.emit(2, 0, f'Contrôle SHA-256 de {len(candidates)} fichiers existants ; {gib(check_total)} à lire.', force=True)
+
+        def checking(n):
+            nonlocal checked
+            checked += n
+            elapsed = max(time.monotonic() - started, .001)
+            report.emit(2, min(49, 50 * checked / max(check_total, 1)),
+                        f'Contrôle des fichiers existants : {gib(checked)} / {gib(check_total)} lus ; '
+                        f'{checked_files}/{len(candidates)} fichiers ; {checked/elapsed/2**20:.1f} Mio/s',
+                        checked=checked, check_total=check_total)
+
+        for rel, size in candidates:
+            guard.check()
+            if digest_file(src / rel, size, guard, checking) == digest_file(dst / rel, size, guard, checking):
+                retained += 1
+                kept_bytes += size
+            else:
+                planned.append((rel, size))
+            checked_files += 1
+            checking(0)
+        report.emit(2, 50, f'Contrôle terminé : {retained} fichiers conservés, {len(planned)} à copier.', force=True)
+    else:
+        planned = list(files)
+    for rel in dirs:
+        guard.check()
+        (dst / rel).mkdir(exist_ok=True)
+    write_total = sum(size for _, size in planned)
+    # Check actual remaining allocation, including cluster rounding and reusable data.
+    # A missing file consumes clusters; a corrupt file is truncated before rewriting.
+    cluster = os.statvfs(dst).f_frsize
+    def allocated(n):
+        return ((n + cluster - 1) // cluster) * cluster
+    extra = 0
+    for rel, size in planned:
+        guard.check()
+        t = dst / rel
+        old = allocated(t.stat().st_size) if t.is_file() else 0
+        extra += max(0, allocated(size) - old)
+    if extra > shutil.disk_usage(dst).free:
+        fail('Espace libre insuffisant pour les fichiers restant à copier.')
+    base, weight = (50, 50) if resume else (0, 100)
+    written = copied = 0
+    start = time.monotonic()
+    last_time, last_written, instant = start, 0, 0.0
+    report.emit(2, base, f'Copie de {len(planned)} fichiers ; {gib(write_total)} à écrire.', force=True)
+
+    def show(n=0):
+        nonlocal written, last_time, last_written, instant
+        written += n
+        now = time.monotonic()
+        elapsed = max(now - start, .001)
+        if now - last_time >= 1:
+            instant = (written - last_written) / (now - last_time) / 2**20
+            last_time, last_written = now, written
+        speed = written / elapsed
+        eta = (write_total - written) / speed if speed > 0 else None
+        eta_text = f'{eta/60:.1f} min' if eta is not None else 'calcul...'
+        report.emit(2, min(99, base + weight * written / max(write_total, 1)),
+                    f'Copie : {gib(written)} / {gib(write_total)} ; {copied}/{len(planned)} fichiers ; '
+                    f'{instant:.1f} Mio/s instantané, {speed/2**20:.1f} Mio/s moyen ; reste estimé {eta_text} ; '
+                    f'{retained} conservés ({gib(kept_bytes)}).',
+                    total=total, done=kept_bytes+written, written=written, copied=copied, retained=retained)
+
+    for rel, size in planned:
+        guard.check(batch.flush)
+        copy_file(src / rel, dst / rel, size, guard, batch, show)
+        copied += 1
+        show()
+    report.emit(2, 99, 'Synchronisation finale des écritures…', force=True)
+    batch.flush()
+    report.emit(2, 100, f'Copie terminée : {copied} copiés, {retained} conservés ; {gib(written)} écrits.',
+                force=True, total=total, done=total, written=written, copied=copied, retained=retained)
+
+
+def stage_verify(src, dst, dirs, files, guard, report):
+    total = sum(size for _, size in files)
+    checked = 0
+    count = 0
+    started = time.monotonic()
+    report.emit(3, 0, 'Vérification indépendante SHA-256 : source et clé.', force=True)
+    check_tree(dst, dirs, files, True, guard)
+
+    def tick(n):
+        nonlocal checked
+        checked += n
+        report.emit(3, min(99, 100 * checked / max(2 * total, 1)),
+                    f'Lecture de contrôle {gib(checked)} / {gib(2*total)} ; {count}/{len(files)} fichiers ; '
+                    f'{checked/max(time.monotonic()-started,.001)/2**20:.1f} Mio/s moyen',
+                    verified=count)
+
+    for rel, size in files:
+        guard.check()
+        a, b = src / rel, dst / rel
+        if b.stat().st_size != size:
+            fail(f'Taille incorrecte : {rel}')
+        if digest_file(a, size, guard, tick) != digest_file(b, size, guard, tick):
+            fail(f'Empreinte SHA-256 différente : {rel}')
+        count += 1
+    report.emit(3, 99, f'{count} fichiers identiques ; démontage final.', force=True, verified=count)
+
+
+def partition(disk, expected_path=None):
+    if disk.get('pttype') != 'gpt':
+        fail('La clé doit avoir une table GPT.')
+    parts = [n for n in disk.get('children', []) if n['type'] == 'part']
+    if len(parts) != 1:
+        fail('La V2 exige une seule partition EFI sur la clé.')
+    p = parts[0]
+    if (p.get('parttype') or '').lower() != ESP:
+        fail('La partition sélectionnée ne possède pas le type GPT EFI.')
+    if expected_path and p['path'] != expected_path:
+        fail('La partition USB a changé.')
+    return p
+
+
+def run_wim_verify(boot, job, guard):
+    # Stream output to a persistent file, not to an unbounded Python buffer.
+    with (job / 'wim-verification.log').open('wb') as log:
+        os.fchown(log.fileno(), 0, guard.reporter.gid)
+        os.fchmod(log.fileno(), 0o640)
+        p = subprocess.Popen(['wimlib-imagex', 'verify', str(boot)], stdout=log,
+                             stderr=subprocess.STDOUT)
+        try:
+            while p.poll() is None:
+                stopped = False
+                def pause_wim():
+                    nonlocal stopped
+                    if p.poll() is None:
+                        p.send_signal(signal.SIGSTOP)
+                        stopped = True
+                try:
+                    guard.check(pause_wim)
+                finally:
+                    if stopped and p.poll() is None:
+                        p.send_signal(signal.SIGCONT)
+                guard.reporter.emit(1, 25, 'Contrôle WinPE en cours : voir wim-verification.log.')
+                time.sleep(.5)
+        except BaseException:
+            p.terminate()
+            try:
+                p.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                p.kill()
+                p.wait()
+            raise
+    if p.returncode:
+        fail(f'WinPE invalide ou contrôle interrompu (code {p.returncode}). Voir wim-verification.log.')
+
+
+def unmount_owned(job):
+    failures = []
+    for name in ('usb', 'iso'):
+        path = job / name
+        if os.path.ismount(path):
+            try:
+                cmd('umount', '--', path)
+            except Exception as e:
+                failures.append(str(e))
+        if path.exists() and not os.path.ismount(path):
+            with contextlib.suppress(OSError):
+                path.rmdir()
+    return failures
+
+
+def ensure_selected(config):
+    expected = config['disk']
+    user = pwd.getpwuid(config['uid']).pw_name
+    disk = current_disk(expected, user)
+    iso = Path(config['iso'])
+    source_not_on_target(iso, disk)
+    if source_identity(iso) != config['iso_identity']:
+        fail('Le fichier ISO a changé depuis sa sélection.')
+    selected = [n for n in walk(disk) if n['maj:min'] == config['selected_major']
+                and (n.get('uuid') or '') == config['selected_uuid']
+                and (mounts(n) or config.get('allow_unmounted'))
+                and (not config.get('selected_partuuid') or
+                     (n.get('partuuid') or '').lower() == config['selected_partuuid'].lower())]
+    if len(selected) != 1:
+        fail('Le volume sélectionné a changé ou a été démonté.')
+    return disk, selected[0], user
+
+
+def perform(job, config, report, guard):
+    mode = config['mode']
+    disk, selected, user = ensure_selected(config)
+    expected = config['disk']
+    dev = disk['path']
+    iso = Path(config['iso'])
+    src, dst = job / 'iso', job / 'usb'
+    src.mkdir(mode=0o700)
+    dst.mkdir(mode=0o700)
+    cp = load_checkpoint(job) or initial_checkpoint(config)
+    guard.check(force=True)
+    iso_size = config['iso_identity'][2]
+    hashed = 0
+    started = time.monotonic()
+    report.emit(1, 0, 'Empreinte SHA-256 de l’image ISO (avant toute écriture USB).', force=True)
+
+    def hashing(n):
+        nonlocal hashed
+        hashed += n
+        report.emit(1, min(9, 9 * hashed / max(iso_size, 1)),
+                    f'Empreinte ISO : {gib(hashed)} / {gib(iso_size)} ; '
+                    f'{hashed/max(time.monotonic()-started,.001)/2**20:.1f} Mio/s.')
+
+    fingerprint = digest_file(iso, iso_size, guard, hashing).hex()
+    if source_identity(iso) != config['iso_identity']:
+        fail('L’image ISO a changé pendant le calcul de son empreinte.')
+    if config.get('expected_sha256') and fingerprint != config['expected_sha256']:
+        fail('L’empreinte SHA-256 de l’ISO diffère de celle de la tâche interrompue. Aucune écriture USB.')
+    cp['iso_sha256'] = fingerprint
+    checkpoint_save(job, cp, config['gid'])
+    report.emit(1, 9, 'Empreinte ISO enregistrée ; montage en lecture seule.', force=True)
+    cmd('mount', '-o', 'loop,ro,nosuid,nodev,noexec', iso, src)
+    report.emit(1, 10, 'Inventaire et contrôle FAT32 / UEFI.', force=True)
+    dirs, files = inventory(src, guard, lambda n, d: report.emit(
+        1, 10, f'Inventaire : {n} fichiers, {d} dossiers recensés.'))
+    total = sum(size for _, size in files)
+    memory = meminfo()
+    report.emit(1, 20, f'{len(files)} fichiers ; {gib(total)} de données ; SWAP total {gib(memory.get("SwapTotal", 0))}.',
+                force=True, total=total, files=len(files))
+    if total + (len(files)+len(dirs))*65536 + 64*2**20 > disk['size']:
+        fail('Capacité USB insuffisante (marge FAT32 comprise).')
+    label = volume_label(src, files, iso)
+    boot = next(src / rel for rel, _ in files if rel.as_posix().casefold() == 'sources/boot.wim')
+    report.emit(1, 25, 'Contrôle WinPE (boot.wim).', force=True)
+    run_wim_verify(boot, job, guard)
+    guard.check(force=True)
+    disk, selected, user = ensure_selected(config)
+    if mode != 'create':
+        p = partition(disk, selected['path'])
+        if p.get('fstype') != 'vfat':
+            fail('Reprise / vérification : la partition existante doit être FAT32.')
+        if (p.get('label') or '').upper() != label.upper():
+            fail(f'Étiquette USB différente : attendu {label}, trouvé {p.get("label")}. Aucun changement.')
+    report.emit(1, 40, 'Démontage des volumes USB.', force=True)
+    unmount_user_volumes(disk)
+    disk = current_disk(expected, user)
+    if any(mounts(n) for n in walk(disk)):
+        fail('Un volume USB est encore monté.')
+    guard.cancel()
+    if mode == 'create':
+        report.emit(1, 50, 'Création GPT / EFI (effacement confirmé).', force=True)
+        source_not_on_target(iso, disk)
+        disk = current_disk(expected, user)
+        if any(mounts(n) for n in walk(disk)):
+            fail('Un volume USB a été remonté avant partitionnement.')
+        cmd('parted', '--script', '--align', 'optimal', dev, 'mklabel', 'gpt',
+            'mkpart', 'ESP', 'fat32', '1MiB', '100%', 'set', '1', 'esp', 'on')
+        cmd('partprobe', dev)
+        cmd('udevadm', 'settle')
+        for _ in range(40):
+            disk = current_disk(expected, user)
+            try:
+                p = partition(disk)
+                if Path(p['path']).exists():
+                    break
+            except RuntimeError:
+                pass
+            time.sleep(.25)
+        else:
+            fail('Nouvelle partition EFI non détectée.')
+        unmount_user_volumes(disk)
+        disk = current_disk(expected, user)
+        if any(mounts(n) for n in walk(disk)):
+            fail('Remontage automatique de la partition.')
+        part = partition(disk)['path']
+        guard.cancel()
+        report.emit(1, 75, 'Formatage FAT32.', force=True)
+        disk = current_disk(expected, user)
+        if any(mounts(n) for n in walk(disk)):
+            fail('Un volume USB a été remonté avant formatage.')
+        partition(disk, part)
+        cmd('mkfs.fat', '-F', '32', '-n', label, part)
+        cmd('udevadm', 'settle')
+        disk = current_disk(expected, user)
+        unmount_user_volumes(disk)
+        disk = current_disk(expected, user)
+        if any(mounts(n) for n in walk(disk)):
+            fail('Remontage automatique de la partition.')
+        p = partition(disk, part)
+    else:
+        p = partition(disk, selected['path'])
+        part = p['path']
+    if p.get('fstype') != 'vfat':
+        fail('Système de fichiers FAT non détecté.')
+    # FAT32 is required, not just FAT16: boot sector BPB RootEntCnt=0 and FATSz16=0.
+    with open(part, 'rb', buffering=0) as f:
+        bpb = f.read(512)
+    if len(bpb) != 512 or bpb[17:19] != b'\x00\x00' or bpb[22:24] != b'\x00\x00' or bpb[510:512] != b'\x55\xaa':
+        fail('Le secteur de démarrage ne correspond pas à FAT32.')
+    part_uuid = p.get('uuid')
+    part_device = os.stat(part).st_rdev
+    seq = Path('/sys/class/block') / disk['kname'] / 'diskseq'
+    def device_check():
+        if expected.get('diskseq') is not None:
+            if not seq.exists() or seq.read_text().strip() != expected['diskseq']:
+                fail('La clé USB a changé ou a été déconnectée.')
+    if not part_uuid or not p.get('partuuid'):
+        fail('UUID FAT ou PARTUUID GPT introuvable.')
+    if (p.get('label') or '').upper() != label.upper():
+        fail('Étiquette inattendue après préparation de la clé.')
+    cp['target'] = {'uuid': part_uuid, 'partuuid': p['partuuid'],
+                    'label': label, 'path': part}
+    checkpoint_save(job, cp, config['gid'])
+
+    def mount_check():
+        device_check()
+        if not os.path.ismount(dst) or dst.stat().st_dev != part_device:
+            fail('La destination USB n’est plus montée sur le périphérique attendu.')
+        if not Path(part).exists() or os.stat(part).st_rdev != part_device:
+            fail('La destination USB a été déconnectée.')
+
+    guard.cancel()
+    cmd('mount', '-o', ('ro' if mode == 'verify' else 'rw') + ',nosuid,nodev,noexec,umask=077', part, dst)
+    mount_check()
+    guard.mount_check = mount_check
+    if mode == 'create' and shutil.disk_usage(dst).free < total:
+        fail('Capacité FAT32 insuffisante après formatage.')
+    report.emit(1, 100, f'Partition GPT / FAT32 prête ({label}).', force=True)
+    if mode != 'verify':
+        stage_copy(src, dst, dirs, files, guard, report, FlushBatch(dst, mount_check), mode == 'resume')
+        cp['copy_complete'] = True
+        checkpoint_save(job, cp, config['gid'])
+        guard.cancel()
+        guard.mount_check = None
+        cmd('umount', '--', dst)
+        disk = current_disk(expected, user)
+        p = partition(disk, part)
+        if p.get('uuid') != part_uuid or p.get('partuuid') != cp['target']['partuuid'] or any(mounts(n) for n in walk(disk)):
+            fail('La partition a changé ou a été remontée automatiquement.')
+        cmd('blockdev', '--flushbufs', part)
+        cmd('mount', '-o', 'ro,nosuid,nodev,noexec,umask=077', part, dst)
+        mount_check()
+        guard.mount_check = mount_check
+    else:
+        report.emit(2, 100, 'Mode vérification : aucune copie.', force=True)
+    stage_verify(src, dst, dirs, files, guard, report)
+    if source_identity(iso) != config['iso_identity']:
+        fail('L’ISO a changé pendant le traitement.')
+    guard.cancel()
+    mount_check()
+    guard.mount_check = None
+    cmd('umount', '--', dst)
+    cmd('umount', '--', src)
+    report.emit(3, 100, 'Vérification terminée ; volumes démontés.', force=True)
+
+
+def service_worker(job):
+    if os.geteuid() != 0:
+        fail('Service système root requis.')
+    config = read_json(job / 'config.json')
+    report = Reporter(job, config)
+    guard = Guard(job, report)
+    global stop_requested
+
+    def terminate(*_):
+        global stop_requested
+        stop_requested = True
+
+    signal.signal(signal.SIGTERM, terminate)
+    status, message = 'error', 'Traitement interrompu.'
+    try:
+        perform(job, config, report, guard)
+        status, message = 'success', 'Fichiers identiques à l’ISO ; clé démontée. Démarrage UEFI à tester sur la cible.'
+    except Cancelled as exc:
+        # SIGTERM from outside the application is not a deliberate user cancellation.
+        status = 'cancelled' if (job / 'cancel').exists() else 'interrupted'
+        message = str(exc) if status == 'cancelled' else 'Service arrêté par un signal ; reprise possible si le point de contrôle existe.'
+    except Exception as exc:
+        status, message = 'error', str(exc)
+    finally:
+        errors = unmount_owned(job)
+        if errors:
+            status = 'error'
+            message += ' Démontage incomplet : ' + '; '.join(errors)
+        report.finish(status, message)
+    return 0 if status == 'success' else 1
+
+
+def auth_uid():
+    if os.geteuid() != 0 or not os.environ.get('PKEXEC_UID'):
+        fail('Cette action doit être autorisée par pkexec.')
+    uid = int(os.environ['PKEXEC_UID'])
+    if uid == 0:
+        fail('L’interface ne doit pas être exécutée en root.')
+    return uid
+
+
+def prepare_launch(uid):
+    os.environ['PATH'] = '/usr/sbin:/usr/bin:/sbin:/bin'
+    controllers = Path('/sys/fs/cgroup/cgroup.controllers')
+    if not controllers.exists() or 'memory' not in controllers.read_text().split():
+        fail('La V2 nécessite systemd et le contrôleur mémoire cgroups v2.')
+    gid = pwd.getpwuid(uid).pw_gid
+    protected_dir(BASE)
+    protected_dir(user_dir(uid), 0o750, gid)
+    return gid
+
+
+def ensure_idle():
+    active_file = BASE / 'active.json'
+    if active_file.exists():
+        previous = read_json(active_file)
+        state = unit_state(previous['unit'])
+        if state not in ('inactive', 'failed'):
+            fail(f'Une tâche V2 est active ou son état est indéterminé ({state}).')
+
+
+def launch_locked(config, previous_checkpoint=None):
+    uid, gid = config['uid'], config['gid']
+    ident = uuid.uuid4().hex
+    unit = 'thorinux-cle-usb-v2-' + ident + '.service'
+    config['unit'] = unit
+    ensure_selected(config)
+    job = user_dir(uid) / ident
+    protected_dir(job, 0o750, gid)
+    atomic_json(job / 'config.json', config)
+    cp = initial_checkpoint(config, previous_checkpoint)
+    checkpoint_save(job, cp, gid)
+    # Root-owned immutable snapshot for this job; no dependency on later GUI edits.
+    snapshot = job / 'worker.py'
+    shutil.copyfile(Path(__file__).resolve(), snapshot)
+    os.chmod(snapshot, 0o700)
+    report = Reporter(job, config)
+    message = 'Demande de reprise de ' + config['previous_job'] if config.get('previous_job') else 'Demande de démarrage du service.'
+    report.emit(1, 0, message, status='queued', force=True)
+    pointer = user_dir(uid) / '.latest-new'
+    pointer.write_text(ident + '\n')
+    os.chown(pointer, 0, gid)
+    os.chmod(pointer, 0o640)
+    with pointer.open('rb') as f:
+        os.fsync(f.fileno())
+    os.replace(pointer, user_dir(uid) / 'latest')
+    fsync_dir(user_dir(uid))
+    atomic_json(BASE / 'active.json', {'unit': unit})
+    try:
+        cmd('systemd-run', '--unit=' + unit, '--property=Type=exec',
+            '--property=Nice=10', '--property=MemoryAccounting=yes',
+            '--property=MemoryHigh=' + str(memory_high()),
+            '--property=TimeoutStopSec=180', '--property=UMask=0027',
+            '/usr/bin/python3', '-I', '-B', snapshot, '--service', job)
+    except Exception as exc:
+        report.finish('error', str(exc))
+        raise
+
+
+def launch(mode, iso_name, expected_json, selected_major, selected_uuid):
+    uid = auth_uid()
+    if mode not in ('create', 'resume', 'verify'):
+        fail('Mode invalide.')
+    gid = prepare_launch(uid)
+    with (BASE / 'launch.lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        ensure_idle()
+        previous_job = latest_job(uid)
+        if previous_job and any(os.path.ismount(previous_job / name) for name in ('iso', 'usb')):
+            fail('La tâche précédente laisse des montages actifs. Utilise Nettoyer la dernière tâche.')
+        iso = Path(iso_name).resolve(strict=True)
+        if iso.suffix.lower() != '.iso':
+            fail('Sélectionne une image ISO.')
+        config = {'uid': uid, 'gid': gid, 'mode': mode, 'iso': str(iso),
+                  'iso_identity': source_identity(iso), 'disk': json.loads(expected_json),
+                  'selected_major': selected_major, 'selected_uuid': selected_uuid}
+        launch_locked(config)
+
+
+def recover_latest(ident):
+    uid = auth_uid()
+    gid = prepare_launch(uid)
+    with (BASE / 'launch.lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        ensure_idle()
+        job = latest_job(uid)
+        if not job or job.name != ident:
+            fail('La dernière tâche a changé depuis la proposition de reprise.')
+        old = read_json(job / 'config.json')
+        state = read_json(job / 'state.json')
+        if old['uid'] != uid or unit_state(old['unit']) not in ('inactive', 'failed'):
+            fail('La tâche n’est pas récupérable ou son service est encore actif.')
+        if state['status'] == 'success':
+            fail('Cette tâche est déjà terminée avec succès.')
+        cp = load_checkpoint(job)
+        mode = recovery_mode(cp)
+        if not mode:
+            fail('Aucun point de reprise sûr (préparation interrompue ou ancienne RC1). Aucun formatage automatique.')
+        iso = Path(cp['iso']).resolve(strict=True)
+        if iso.suffix.lower() != '.iso' or iso.stat().st_size != cp['iso_identity'][2]:
+            fail('L’ISO d’origine est absente ou a changé de taille.')
+        disk, part = locate_recovery_disk(cp)
+        user = pwd.getpwuid(uid).pw_name
+        check_disk(disk, user, (str(job / 'usb'),))
+        source_not_on_target(iso, disk)
+        # Only clean this root-owned job's mounts, and only with the service stopped.
+        errors = unmount_owned(job)
+        if errors:
+            fail('Nettoyage impossible : ' + '; '.join(errors))
+        disk, part = locate_recovery_disk(cp)
+        check_disk(disk, user)
+        report = Reporter(job, old)
+        report.state = state
+        status = recovery_status(state, unit_state(old['unit']))
+        detail = failure_detail(old['unit'], cp) if status == 'interrupted' else state['message']
+        report.finish(status, state['message'] + ' | Reprise demandée. ' + detail)
+        config = dict(uid=uid, gid=gid, mode=mode, iso=str(iso),
+                      iso_identity=source_identity(iso), disk=identity(disk),
+                      selected_major=part['maj:min'], selected_uuid=part['uuid'],
+                      selected_partuuid=part['partuuid'], allow_unmounted=True,
+                      expected_sha256=cp['iso_sha256'], previous_job=job.name)
+        launch_locked(config, cp)
+
+
+def control(action):
+    uid = auth_uid()
+    if not BASE.exists():
+        fail('Aucune tâche précédente.')
+    with (BASE / 'launch.lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        return control_locked(action, uid)
+
+
+def control_locked(action, uid):
+    job = latest_job(uid)
+    if not job:
+        fail('Aucune tâche précédente.')
+    config = read_json(job / 'config.json')
+    if config['uid'] != uid:
+        fail('Tâche appartenant à un autre utilisateur.')
+    state = unit_state(config['unit'])
+    if action == 'cancel':
+        if state not in ('active', 'activating', 'reloading'):
+            fail('Aucune tâche active à annuler.')
+        (job / 'cancel').touch(mode=0o600)
+    elif action == 'pause':
+        if state not in ('active', 'activating', 'reloading'):
+            fail('Aucune tâche active à suspendre.')
+        current = read_json(job / 'state.json')
+        if current['phase'] not in (2, 3):
+            fail('La préparation et le formatage ne peuvent pas être mis en pause.')
+        flag = job / 'pause'
+        if flag.exists():
+            flag.unlink()
+        else:
+            flag.touch(mode=0o600)
+    elif action == 'cleanup':
+        if state not in ('inactive', 'failed'):
+            fail(f'Nettoyage refusé : état du service {state}.')
+        errors = unmount_owned(job)
+        if errors:
+            fail('; '.join(errors))
+        old = read_json(job / 'state.json')
+        report = Reporter(job, config)
+        report.state = old
+        status = recovery_status(old, state)
+        reason = failure_detail(config['unit'], load_checkpoint(job)) if status == 'interrupted' else ''
+        report.finish(status, old['message'] + ' | Montages de cette tâche nettoyés. ' + reason)
+
+
+def gui():
+    if os.geteuid() == 0:
+        fail('Lance l’interface sans sudo.')
+    state_home = Path(os.environ.get('XDG_STATE_HOME') or (Path.home() / '.local/state'))
+    legacy = state_home / 'thorinux-cle-usb-v2'
+    # Preserve the old GUI journal and lock on systems already using RC2.
+    local = legacy if legacy.is_dir() else state_home / 'mahal'
+    local.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with (local / 'gui.lock').open('a') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            fail('Une interface RC2 est déjà ouverte.')
+        marker = local / 'gui-session.json'
+        previous = None
+        try:
+            previous = read_json(marker)
+        except (FileNotFoundError, ValueError, OSError):
+            pass
+        abnormal = bool(previous and previous.get('status') == 'open')
+        session = dict(status='open', pid=os.getpid(), started=time.time(), boot_id=boot_id())
+        atomic_json(marker, session)
+        def log_event(message):
+            with (local / 'gui-events.log').open('a', encoding='utf-8') as f:
+                f.write(time.strftime('%Y-%m-%d %H:%M:%S') + ' ' + message + '\n')
+                f.flush()
+                os.fsync(f.fileno())
+        if abnormal:
+            log_event('Fermeture anormale précédente détectée : ' + str(previous.get('started')))
+        log_event('Ouverture interface ' + VERSION)
+        gui_main(abnormal, log_event)
+        session.update(status='closed', closed=time.time())
+        atomic_json(marker, session)
+        log_event('Fermeture normale de l’interface (service indépendant).')
+
+
+def gui_main(abnormal, log_event):
+    import gi
+    gi.require_version('Gtk', '3.0')
+    from gi.repository import Gtk, GLib
+    if os.geteuid() == 0:
+        fail('Lance l’interface sans sudo.')
+    uid = os.getuid()
+    user = pwd.getpwuid(uid).pw_name
+    window = Gtk.Window(title=f'Mahal — USB Forge & Diagnostics {VERSION}')
+    window.set_icon_name('mahal')
+    window.set_default_size(820, 520)
+    window.set_border_width(18)
+    box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+    window.add(box)
+    heading = Gtk.Label(label='Mahal — Clé Windows / SCCM — GPT / FAT32 / UEFI', xalign=0)
+    heading.get_style_context().add_class('title')
+    box.pack_start(heading, False, False, 0)
+    mem = Gtk.Label(xalign=0)
+    box.pack_start(mem, False, False, 0)
+    action_box = Gtk.Box(spacing=8)
+    box.pack_start(action_box, False, False, 0)
+    buttons = {}
+    for mode, title in [('create', 'Créer (effacer)'), ('resume', 'Reprendre'), ('verify', 'Vérifier')]:
+        b = Gtk.Button(label=title)
+        action_box.pack_start(b, True, True, 0)
+        buttons[mode] = b
+    recovery_box = Gtk.Box(spacing=8)
+    box.pack_start(recovery_box, False, False, 0)
+    recover_button = Gtk.Button(label='Reprendre la dernière tâche')
+    journal_button = Gtk.Button(label='Consulter le journal')
+    recovery_box.pack_start(recover_button, True, True, 0)
+    recovery_box.pack_start(journal_button, True, True, 0)
+    bars = []
+    for title in ('1. Préparation', '2. Copie / reprise', '3. Vérification SHA-256'):
+        box.pack_start(Gtk.Label(label=title, xalign=0), False, False, 0)
+        b = Gtk.ProgressBar(show_text=True)
+        b.set_text('0 %')
+        bars.append(b)
+        box.pack_start(b, False, False, 0)
+    info = Gtk.Label(label='Sélectionne une opération.', xalign=0)
+    info.set_line_wrap(True)
+    info.set_selectable(True)
+    box.pack_start(info, True, True, 0)
+    controls = Gtk.Box(spacing=8)
+    box.pack_end(controls, False, False, 0)
+    pause = Gtk.Button(label='Pause / reprendre')
+    cancel = Gtk.Button(label='Annuler proprement')
+    clean = Gtk.Button(label='Nettoyer la dernière tâche')
+    close = Gtk.Button(label='Fermer (service indépendant)')
+    for b in (pause, cancel, clean, close):
+        controls.pack_start(b, True, True, 0)
+    launching = False
+
+    def dialog(message, secondary='', kind=Gtk.MessageType.INFO, confirm=False):
+        d = Gtk.MessageDialog(transient_for=window, modal=True, message_type=kind,
+                              buttons=Gtk.ButtonsType.OK_CANCEL if confirm else Gtk.ButtonsType.OK,
+                              text=message)
+        d.format_secondary_text(secondary)
+        if confirm:
+            d.set_default_response(Gtk.ResponseType.CANCEL)
+        result = d.run()
+        d.destroy()
+        return result == Gtk.ResponseType.OK
+
+    def chooser(title, action, initial, iso_filter=False):
+        d = Gtk.FileChooserDialog(title=title, transient_for=window, action=action)
+        d.add_buttons('Annuler', Gtk.ResponseType.CANCEL, 'Sélectionner', Gtk.ResponseType.OK)
+        d.set_local_only(True)
+        if initial.is_dir():
+            d.set_current_folder(str(initial))
+        if iso_filter:
+            f = Gtk.FileFilter()
+            f.set_name('Images ISO (*.iso)')
+            for ext in ('iso', 'isO', 'iSo', 'iSO', 'Iso', 'IsO', 'ISo', 'ISO'):
+                f.add_pattern('*.' + ext)
+            d.add_filter(f)
+        result = d.run()
+        value = d.get_filename() if result == Gtk.ResponseType.OK else None
+        d.destroy()
+        return value
+
+    def finished(error):
+        nonlocal launching
+        launching = False
+        if error:
+            dialog('Action refusée ou interrompue', error, Gtk.MessageType.ERROR)
+        refresh()
+        return False
+
+    def invoke(args):
+        nonlocal launching
+        if launching:
+            return
+        launching = True
+        refresh()
+
+        def thread():
+            try:
+                result = subprocess.run(['/usr/bin/pkexec', '/usr/bin/python3', '-I', '-B',
+                                         str(Path(__file__).resolve()), *args],
+                                        capture_output=True, text=True, errors='replace')
+                error = (result.stdout + result.stderr).strip() or f'Code {result.returncode}' if result.returncode else None
+            except Exception as exc:
+                error = str(exc)
+            GLib.idle_add(finished, error)
+        threading.Thread(target=thread, daemon=True).start()
+
+    def start(mode):
+        try:
+            missing = [x for x in DEPS if not shutil.which(x)]
+            if missing:
+                fail('Utilitaires manquants : ' + ', '.join(missing))
+            initial = Path('/media') / user
+            other = Path('/run/media') / user
+            if other.is_dir():
+                initial = other
+            folder = chooser('Sélectionne la racine de la clé USB montée', Gtk.FileChooserAction.SELECT_FOLDER, initial)
+            if not folder:
+                return
+            disk, node, _ = selected_disk(folder, user)
+            desktop = Path.home() / 'Bureau'
+            filename = chooser('Sélectionne l’image ISO de référence', Gtk.FileChooserAction.OPEN,
+                               desktop if desktop.is_dir() else Path.home(), True)
+            if not filename:
+                return
+            iso = Path(filename).resolve(strict=True)
+            source_not_on_target(iso, disk)
+            detail = f'{disk["path"]} — {disk.get("model") or "USB"} — {gib(disk["size"])}\nISO : {iso.name}\n'
+            if mode == 'create':
+                detail += '\nToutes les données de ce disque USB seront effacées après contrôle de l’ISO.'
+                title = 'Confirmer l’effacement intégral ?'
+            elif mode == 'resume':
+                detail += '\nUtilise exclusivement la même ISO. Les fichiers absents ou incorrects seront copiés ; aucun formatage.'
+                title = 'Reprendre cette clé ?'
+            else:
+                detail += '\nMontage en lecture seule ; aucun fichier ne sera modifié.'
+                title = 'Vérifier cette clé ?'
+            m = meminfo()
+            if not m.get('SwapTotal'):
+                detail += '\n\nATTENTION : aucun SWAP actif. Recommandé pour une opération volumineuse.'
+            if dialog(title, detail, Gtk.MessageType.WARNING, True):
+                invoke(['--launch', mode, str(iso), json.dumps(identity(disk)),
+                        node['maj:min'], node.get('uuid') or ''])
+        except Exception as exc:
+            dialog('Sélection invalide', str(exc), Gtk.MessageType.ERROR)
+
+    def show_journal(job):
+        d = Gtk.Dialog(title='Journal de la tâche', transient_for=window, modal=True)
+        d.add_button('Fermer', Gtk.ResponseType.CLOSE)
+        d.set_default_size(780, 420)
+        scroll = Gtk.ScrolledWindow()
+        view = Gtk.TextView(editable=False, cursor_visible=False, monospace=True)
+        scroll.add(view)
+        d.get_content_area().pack_start(scroll, True, True, 0)
+        from collections import deque
+        history = []
+        seen = set()
+        current = job
+        while current and current.name not in seen and len(seen) < 10:
+            seen.add(current.name)
+            try:
+                with (current / 'operations.log').open(encoding='utf-8', errors='replace') as f:
+                    history.append(str(current) + '\n' + ''.join(deque(f, maxlen=250)))
+                cp = load_checkpoint(current) or {}
+                previous = cp.get('previous_job') or ''
+                current = current.parent / previous if re.fullmatch(r'[0-9a-f]{32}', previous) else None
+            except (OSError, ValueError) as exc:
+                history.append(str(exc))
+                break
+        view.get_buffer().set_text('Dernières tentatives (la plus récente en premier)\n\n' + '\n\n'.join(history))
+        d.show_all()
+        d.run()
+        d.destroy()
+
+    def offer_recovery(automatic=False):
+        try:
+            job = latest_job(uid)
+            if not job:
+                if abnormal and automatic:
+                    dialog('Fermeture anormale détectée', 'Aucune tâche RC2 enregistrée.')
+                return False
+            state = read_json(job / 'state.json')
+            unit = unit_state(state['unit'])
+            if unit not in ('inactive', 'failed'):
+                if automatic:
+                    log_event('Reconnexion au service ' + state['unit'] + ' : ' + unit)
+                return False
+            status = recovery_status(state, unit)
+            if status == 'success' or (status == 'cancelled' and automatic):
+                return False
+            cp = load_checkpoint(job)
+            mode = recovery_mode(cp)
+            detail = failure_detail(state['unit'], cp) if status == 'interrupted' else state['message']
+            if automatic:
+                log_event(f'Tâche {job.name} : {status} ; {detail}')
+            if not mode:
+                if automatic:
+                    dialog('Tâche précédente interrompue ou en échec',
+                           detail + '\nAucun point de reprise sûr enregistré (RC1 ou préparation interrompue). '
+                           'Consulte le journal ; aucun formatage automatique.', Gtk.MessageType.WARNING)
+                return False
+            target = cp['target']
+            title = 'Relancer la vérification' if mode == 'verify' else 'Reprendre sans formatage'
+            body = (f'ISO : {cp["iso"]}\nClé : {cp["disk"].get("model") or "USB"} — '
+                    f'{gib(cp["disk"]["size"])} — {target["label"]}\n'
+                    f'UUID FAT : {target["uuid"]}\nDernière étape : {state["phase"]} / {state["percent"]} %\n'
+                    f'Dernière activité : {time.strftime("%d/%m/%Y %H:%M:%S", time.localtime(state["updated"]))}\n'
+                    f'{state["message"]}\n{detail}\n\n'
+                    'Le service contrôlera l’identité de la clé et l’empreinte de l’ISO. '
+                    'Seuls les montages résiduels de cette tâche seront nettoyés. Aucun formatage.')
+            while True:
+                d = Gtk.MessageDialog(transient_for=window, modal=True, message_type=Gtk.MessageType.WARNING,
+                                      buttons=Gtk.ButtonsType.NONE, text='Une tâche précédente doit être récupérée')
+                d.format_secondary_text(body)
+                d.add_button('Ignorer', Gtk.ResponseType.CANCEL)
+                d.add_button('Consulter le journal', 1)
+                d.add_button(title, Gtk.ResponseType.OK)
+                d.set_default_response(Gtk.ResponseType.CANCEL)
+                response = d.run()
+                d.destroy()
+                if response == 1:
+                    show_journal(job)
+                    continue
+                if response == Gtk.ResponseType.OK:
+                    invoke(['--recover', job.name])
+                break
+        except Exception as exc:
+            dialog('Récupération indisponible', str(exc), Gtk.MessageType.ERROR)
+        return False
+
+    def refresh():
+        busy = False
+        has_job = False
+        can_pause = False
+        can_recover = False
+        try:
+            m = meminfo()
+            psi = memory_pressure()
+            psi_text = f'{psi:.2f} %' if psi is not None else 'non disponible'
+            mem.set_text(f'RAM disponible : {gib(m.get("MemAvailable", 0))} / {gib(m.get("MemTotal", 0))}  |  '
+                         f'SWAP libre : {gib(m.get("SwapFree", 0))} / {gib(m.get("SwapTotal", 0))}\n'
+                         f'Pression mémoire PSI (full avg10) : {psi_text}')
+            job = latest_job(uid)
+            if job:
+                has_job = True
+                s = read_json(job / 'state.json')
+                u = unit_state(s['unit'])
+                busy = u in ('active', 'activating', 'reloading', 'deactivating', 'unknown')
+                can_pause = busy and s['phase'] in (2, 3) and s['status'] not in TERMINAL
+                status = recovery_status(s, u)
+                text = s['message']
+                can_recover = not busy and status != 'success' and bool(recovery_mode(load_checkpoint(job)))
+                if status == 'interrupted':
+                    text += '\nService arrêté sans résultat final. ' + ('Reprise proposée.' if can_recover else 'Aucun point de reprise sûr.')
+                if abnormal and busy:
+                    text += '\nFermeture anormale de l’interface détectée ; reconnexion au service.'
+                for b, value in zip(bars, s['bars']):
+                    b.set_fraction(value / 100)
+                    b.set_text(f'{value} %')
+                info.set_text(f'{s["iso"]} — {s["disk"]}\nÉtat : {status} / service {u}\n{text}\nJournal : {job / "operations.log"}')
+        except Exception as exc:
+            info.set_text(f'État indisponible : {exc}')
+            busy = True
+        for b in buttons.values():
+            b.set_sensitive(not busy and not launching)
+        pause.set_sensitive(can_pause and not launching)
+        cancel.set_sensitive(busy and has_job and not launching)
+        clean.set_sensitive(has_job and not busy and not launching)
+        recover_button.set_sensitive(can_recover and not launching)
+        journal_button.set_sensitive(has_job)
+        return True
+
+    for mode, b in buttons.items():
+        b.connect('clicked', lambda _b, m=mode: start(m))
+    pause.connect('clicked', lambda *_: invoke(['--pause']))
+    cancel.connect('clicked', lambda *_: invoke(['--cancel']) if dialog(
+        'Annuler la tâche ?', 'Les écritures seront synchronisées et les montages démontés si possible.',
+        Gtk.MessageType.WARNING, True) else None)
+    clean.connect('clicked', lambda *_: invoke(['--cleanup']))
+    recover_button.connect('clicked', lambda *_: offer_recovery())
+    journal_button.connect('clicked', lambda *_: show_journal(latest_job(uid)) if latest_job(uid) else None)
+    def close_window(*_):
+        if launching:
+            dialog('Action en cours', 'Attends la réponse de systemd ou de la demande d’autorisation avant de fermer.')
+            return True
+        window.destroy()
+        return True
+
+    close.connect('clicked', close_window)
+    window.connect('delete-event', close_window)
+    window.connect('destroy', lambda *_: Gtk.main_quit())
+    window.show_all()
+    refresh()
+    GLib.timeout_add_seconds(2, refresh)
+    GLib.idle_add(offer_recovery, True)
+    Gtk.main()
+
+
+def self_test():
+    """Unit tests using temporary folders only. No disks, mounts, sudo or systemd."""
+    import unittest
+    from unittest.mock import patch, Mock
+
+    module = sys.modules[__name__]
+
+    class Report:
+        def __init__(self):
+            self.state = {'phase': 2, 'percent': 0, 'message': ''}
+            self.events = []
+
+        def emit(self, phase, percent, message, **kw):
+            self.state.update(phase=phase, percent=percent, message=message, **kw)
+            self.events.append(dict(self.state))
+
+    class Batch:
+        def __init__(self):
+            self.flushes = 0
+        def check_mount(self):
+            pass
+        def add(self, n):
+            pass
+        def flush(self):
+            self.flushes += 1
+
+    class Tests(unittest.TestCase):
+        def setUp(self):
+            self.temp = tempfile.TemporaryDirectory(prefix='thorinux-v2-test-')
+            self.addCleanup(self.temp.cleanup)
+            self.root = Path(self.temp.name)
+            self.src = self.root / 'src'
+            self.dst = self.root / 'dst'
+            self.src.mkdir()
+            self.dst.mkdir()
+            self.put(self.src, 'efi/boot/bootx64.efi', b'EFI')
+            self.put(self.src, 'sources/boot.wim', b'WIM')
+            self.put(self.src, 'SMS/valid.dat', b'valid')
+            self.put(self.src, 'SMS/corrupt.dat', b'ABCDE')
+            self.put(self.src, 'SMS/partial.dat', b'partial complete')
+            self.put(self.src, 'SMS/missing.dat', b'missing')
+            self.put(self.src, 'SMS/empty.dat', b'')
+            (self.src / 'emptydir').mkdir()
+            self.dirs, self.files = inventory(self.src)
+            self.guard = Mock()
+            self.report = Report()
+            self.batch = Batch()
+
+        @staticmethod
+        def put(root, rel, data):
+            path = root / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+            return path
+
+        def copy(self, resume=False, guard=None):
+            stage_copy(self.src, self.dst, self.dirs, self.files, guard or self.guard,
+                       self.report, self.batch, resume)
+
+        def verify(self):
+            stage_verify(self.src, self.dst, self.dirs, self.files, self.guard, self.report)
+
+        def test_creation_et_verification(self):
+            self.copy()
+            self.verify()
+            self.assertTrue((self.dst / 'emptydir').is_dir())
+            self.assertEqual(self.report.state['verified'], len(self.files))
+            self.assertGreater(self.batch.flushes, 0)
+
+        def test_reprise_valide_corrompu_partiel_manquant(self):
+            valid = self.put(self.dst, 'SMS/valid.dat', b'valid')
+            mtime = valid.stat().st_mtime_ns
+            self.put(self.dst, 'SMS/corrupt.dat', b'XXXXX')
+            self.put(self.dst, 'SMS/partial.dat', b'partial')
+            self.copy(True)
+            self.assertEqual(self.report.state['retained'], 1)
+            self.assertEqual(valid.stat().st_mtime_ns, mtime)
+            self.assertEqual(self.report.state['copied'], len(self.files) - 1)
+            self.verify()
+
+        def test_corruption_meme_taille_detectee(self):
+            self.copy()
+            self.put(self.dst, 'SMS/corrupt.dat', b'XXXXX')
+            with self.assertRaisesRegex(RuntimeError, 'SHA-256'):
+                self.verify()
+
+        def test_fichier_manquant_detecte(self):
+            self.copy()
+            (self.dst / 'SMS/valid.dat').unlink()
+            with self.assertRaisesRegex(RuntimeError, 'manquantes'):
+                self.verify()
+
+        def test_extra_preserve_et_reprise_refusee(self):
+            extra = self.put(self.dst, 'autre.txt', b'ne pas effacer')
+            with self.assertRaisesRegex(RuntimeError, 'supplémentaire'):
+                self.copy(True)
+            self.assertEqual(extra.read_bytes(), b'ne pas effacer')
+            self.assertFalse((self.dst / 'efi').exists())
+
+        def test_limite_fat32(self):
+            with (self.src / 'too-large.bin').open('wb') as f:
+                f.truncate(FAT_MAX + 1)
+            with self.assertRaisesRegex(RuntimeError, 'trop grand'):
+                inventory(self.src)
+
+        def test_collision_de_noms(self):
+            self.put(self.src, 'SMS/VALID.DAT', b'x')
+            with self.assertRaisesRegex(RuntimeError, 'incompatible FAT32'):
+                inventory(self.src)
+
+        def test_annulation_puis_reprise(self):
+            payload = self.src / 'SMS/large.dat'
+            payload.write_bytes(b'X' * (3 * CHUNK))
+            self.dirs, self.files = inventory(self.src)
+            def stop_after_chunk(*args, **kwargs):
+                raise Cancelled('interruption simulée')
+            guard = Mock()
+            guard.check.side_effect = stop_after_chunk
+            with self.assertRaises(Cancelled):
+                copy_file(payload, self.dst / 'large.partial', 3*CHUNK, guard, self.batch, lambda n: None)
+            partial = self.dst / 'large.partial'
+            self.assertEqual(partial.stat().st_size, CHUNK)
+            (self.dst / 'SMS').mkdir()
+            partial.rename(self.dst / 'SMS/large.dat')
+            self.copy(True)
+            self.verify()
+
+        def test_annulation_par_marqueur(self):
+            (self.root / 'cancel').touch()
+            with self.assertRaises(Cancelled):
+                Guard(self.root, self.report).check(force=True)
+
+        def test_pression_memoire_et_reprise(self):
+            guard = Guard(self.root, self.report)
+            flush = Mock()
+            with patch.object(module, 'meminfo', side_effect=[{'MemAvailable': 100*2**20},
+                    {'MemAvailable': 100*2**20}, {'MemAvailable': 2*2**30}]), \
+                    patch.object(module, 'memory_pressure', return_value=0.0), \
+                    patch.object(time, 'sleep', return_value=None):
+                guard.check(flush, force=True)
+            flush.assert_called_once()
+            self.assertTrue(any(x.get('status') == 'paused' for x in self.report.events))
+            self.assertIn('Reprise', self.report.state['message'])
+
+        def test_pause_manuelle(self):
+            flag = self.root / 'pause'
+            flag.touch()
+            guard = Guard(self.root, self.report)
+            flush = Mock()
+            with patch.object(module, 'meminfo', return_value={'MemAvailable': 2*2**30}), \
+                    patch.object(module, 'memory_pressure', return_value=0.0), \
+                    patch.object(time, 'sleep', side_effect=lambda n: flag.unlink()):
+                guard.check(flush, force=True)
+            flush.assert_called_once()
+            self.assertTrue(any('Pause demandée' in x['message'] for x in self.report.events))
+            self.assertIn('Reprise', self.report.state['message'])
+
+        def test_seuil_memoire_souple(self):
+            for ram, expected in [(13*2**30, 2*2**30), (4*2**30, 2*2**30), (2*2**30, 2**30)]:
+                with patch.object(module, 'meminfo', return_value={'MemTotal': ram}):
+                    self.assertEqual(memory_high(), expected)
+
+        def test_etat_service_disparu(self):
+            result = subprocess.CompletedProcess([], 1, 'LoadState=not-found\nActiveState=inactive\n', '')
+            with patch.object(subprocess, 'run', return_value=result):
+                self.assertEqual(unit_state('dummy.service'), 'inactive')
+
+        def test_refus_disque_non_usb(self):
+            with self.assertRaisesRegex(RuntimeError, 'disque USB'):
+                check_disk({'type': 'disk', 'tran': 'nvme'}, 'test')
+
+        def test_refus_montage_hors_session(self):
+            node = {'type': 'disk', 'tran': 'usb', 'ro': False, 'kname': 'mock-fake-usb',
+                    'mountpoints': ['/tmp/cle-usb-active']}
+            with self.assertRaisesRegex(RuntimeError, 'montage non autorisé'):
+                check_disk(node, 'test')
+
+        def test_gpt_efi_requis(self):
+            with self.assertRaisesRegex(RuntimeError, 'GPT'):
+                partition({'pttype': 'dos'})
+            with self.assertRaisesRegex(RuntimeError, 'type GPT EFI'):
+                partition({'pttype': 'gpt', 'children': [{'type': 'part', 'parttype': 'wrong'}]})
+
+
+        def recovery_fixture(self, serial='USB-SERIAL'):
+            old = dict(path='/dev/sda', major_minor='8:0', size=256000000000,
+                       serial=serial, model='Test USB', sysfs='/sys/devices/test/sda', diskseq='10')
+            part = {'type': 'part', 'path': '/dev/sdb1', 'maj:min': '8:17',
+                    'parttype': ESP, 'uuid': 'ABCD-1234', 'partuuid': '12345678-1234-1234-1234-123456789abc',
+                    'fstype': 'vfat', 'label': 'BOOTUSB'}
+            disk = {'type': 'disk', 'tran': 'usb', 'ro': False, 'pttype': 'gpt',
+                    'path': '/dev/sdb', 'model': old['model'], 'size': old['size'], 'children': [part]}
+            new = dict(old, path='/dev/sdb', major_minor='8:16', sysfs='/sys/devices/test/sdb', diskseq='23')
+            cp = {'boot_id': 'boot-old', 'disk': old, 'mode': 'create', 'iso_sha256': 'a'*64,
+                  'target': {'uuid': part['uuid'], 'partuuid': part['partuuid'], 'label': part['label']},
+                  'copy_complete': False}
+            return cp, disk, part, new
+
+        def test_reprise_apres_redemarrage_renommage_disque(self):
+            cp, disk, part, new = self.recovery_fixture()
+            with patch.object(module, 'boot_id', return_value='boot-new'), \
+                    patch.object(module, 'identity', return_value=new):
+                self.assertEqual(locate_recovery_disk(cp, [disk]), (disk, part))
+
+        def test_reprise_meme_instance_sans_serie(self):
+            cp, disk, part, _ = self.recovery_fixture(None)
+            with patch.object(module, 'boot_id', return_value='boot-old'), \
+                    patch.object(module, 'identity', return_value=cp['disk']):
+                self.assertEqual(locate_recovery_disk(cp, [disk]), (disk, part))
+
+        def test_refus_sans_serie_apres_redemarrage(self):
+            cp, disk, _, new = self.recovery_fixture(None)
+            with patch.object(module, 'boot_id', return_value='boot-new'), \
+                    patch.object(module, 'identity', return_value=new):
+                with self.assertRaisesRegex(RuntimeError, 'identification ambiguë'):
+                    locate_recovery_disk(cp, [disk])
+
+        def test_refus_serie_differente(self):
+            cp, disk, _, new = self.recovery_fixture()
+            new['serial'] = 'AUTRE'
+            with patch.object(module, 'boot_id', return_value='boot-new'), \
+                    patch.object(module, 'identity', return_value=new):
+                with self.assertRaisesRegex(RuntimeError, 'identification ambiguë'):
+                    locate_recovery_disk(cp, [disk])
+
+        def test_refus_uuid_ou_partuuid_different(self):
+            for field in ('uuid', 'partuuid'):
+                cp, disk, part, new = self.recovery_fixture()
+                part[field] = 'AUTRE'
+                with patch.object(module, 'boot_id', return_value='boot-new'), \
+                        patch.object(module, 'identity', return_value=new):
+                    with self.assertRaisesRegex(RuntimeError, 'identification ambiguë'):
+                        locate_recovery_disk(cp, [disk])
+
+        def test_refus_deux_cles_identiques(self):
+            cp, disk, _, new = self.recovery_fixture()
+            with patch.object(module, 'boot_id', return_value='boot-new'), \
+                    patch.object(module, 'identity', return_value=new):
+                with self.assertRaisesRegex(RuntimeError, 'identification ambiguë'):
+                    locate_recovery_disk(cp, [disk, dict(disk, path='/dev/sdc')])
+
+        def test_mode_reprise_sans_reformatage(self):
+            cp, _, _, _ = self.recovery_fixture()
+            self.assertEqual(recovery_mode(cp), 'resume')
+            cp['copy_complete'] = True
+            self.assertEqual(recovery_mode(cp), 'verify')
+            cp['mode'], cp['copy_complete'] = 'verify', False
+            self.assertEqual(recovery_mode(cp), 'verify')
+            cp['target'] = None
+            self.assertIsNone(recovery_mode(cp))
+            self.assertIsNone(recovery_mode(None))
+
+        def test_detection_fermeture_anormale(self):
+            for active in ('active', 'activating', 'unknown'):
+                self.assertEqual(recovery_status({'status': 'running'}, active), 'running')
+            for stopped in ('inactive', 'failed'):
+                self.assertEqual(recovery_status({'status': 'running'}, stopped), 'interrupted')
+                self.assertEqual(recovery_status({'status': 'success'}, stopped), 'success')
+                self.assertEqual(recovery_status({'status': 'cancelled'}, stopped), 'cancelled')
+
+        def test_diagnostic_oom_et_redemarrage(self):
+            result = subprocess.CompletedProcess([], 0, 'Result=oom-kill\nExecMainCode=2\nExecMainStatus=9\n', '')
+            with patch.object(subprocess, 'run', return_value=result):
+                self.assertIn('OOM', failure_detail('test.service'))
+            with patch.object(module, 'boot_id', return_value='new'):
+                self.assertIn('Redémarrage', failure_detail('test.service', {'boot_id': 'old'}))
+
+        def test_checkpoint_atomique_et_persistant(self):
+            cp, _, _, _ = self.recovery_fixture()
+            # Test the real atomic write without requiring root ownership.
+            atomic_json(self.root / 'recovery.json', cp)
+            self.assertEqual(load_checkpoint(self.root), cp)
+            cp['copy_complete'] = True
+            atomic_json(self.root / 'recovery.json', cp)
+            self.assertEqual(recovery_mode(load_checkpoint(self.root)), 'verify')
+            self.assertFalse(list(self.root.glob('.state-*')))
+
+        def test_iso_modifiee_refusee_avant_montage_ou_formatage(self):
+            iso = self.root / 'reference.iso'
+            iso.write_bytes(b'ISO modifiee de meme taille')
+            job = self.root / 'job'
+            job.mkdir()
+            cp, disk, part, _ = self.recovery_fixture()
+            config = {'mode': 'resume', 'disk': cp['disk'], 'iso': str(iso),
+                      'iso_identity': source_identity(iso), 'expected_sha256': 'a'*64,
+                      'gid': os.getgid()}
+            with patch.object(module, 'ensure_selected', return_value=(disk, part, 'test')), \
+                    patch.object(module, 'cmd') as command:
+                with self.assertRaisesRegex(RuntimeError, 'empreinte SHA-256'):
+                    perform(job, config, self.report, self.guard)
+                command.assert_not_called()
+
+        def test_recovery_lance_mode_non_destructif_et_historique(self):
+            cp, disk, part, new = self.recovery_fixture()
+            iso = self.root / 'reference.iso'
+            iso.write_bytes(b'ISO')
+            cp.update(iso=str(iso), iso_identity=source_identity(iso))
+            job = self.root / ('1'*32)
+            job.mkdir()
+            atomic_json(job / 'config.json', {'uid': 1000, 'gid': 1000, 'unit': 'old.service',
+                         'mode': 'create', 'iso': str(iso), 'disk': cp['disk']})
+            atomic_json(job / 'state.json', {'status': 'running', 'message': 'Copie interrompue', 'phase': 2, 'percent': 23})
+            atomic_json(job / 'recovery.json', cp)
+            with patch.object(module, 'BASE', self.root), \
+                    patch.object(module, 'auth_uid', return_value=1000), \
+                    patch.object(module, 'prepare_launch', return_value=1000), \
+                    patch.object(module, 'ensure_idle'), \
+                    patch.object(module, 'latest_job', return_value=job), \
+                    patch.object(module, 'unit_state', return_value='failed'), \
+                    patch.object(module, 'locate_recovery_disk', return_value=(disk, part)), \
+                    patch.object(module.pwd, 'getpwuid', return_value=Mock(pw_name='test')), \
+                    patch.object(module, 'check_disk'), \
+                    patch.object(module, 'source_not_on_target'), \
+                    patch.object(module, 'unmount_owned', return_value=[]) as clean, \
+                    patch.object(module, 'identity', return_value=new), \
+                    patch.object(module, 'failure_detail', return_value='arrêt anormal'), \
+                    patch.object(module, 'Reporter') as reporter, \
+                    patch.object(module, 'launch_locked') as launch_new:
+                recover_latest(job.name)
+                clean.assert_called_once_with(job)
+                config, previous = launch_new.call_args.args
+                self.assertEqual(config['mode'], 'resume')
+                self.assertEqual(config['previous_job'], job.name)
+                self.assertEqual(config['expected_sha256'], cp['iso_sha256'])
+                self.assertTrue(config['allow_unmounted'])
+                self.assertEqual(config['selected_partuuid'], part['partuuid'])
+                self.assertEqual(previous, cp)
+                self.assertEqual(reporter.return_value.finish.call_args.args[0], 'interrupted')
+
+    suite = unittest.defaultTestLoader.loadTestsFromTestCase(Tests)
+    return 0 if unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful() else 1
+
+
+if __name__ == '__main__':
+    try:
+        if len(sys.argv) == 1:
+            gui()
+        elif sys.argv[1:] == ['--version']:
+            print('Mahal ' + VERSION)
+        elif sys.argv[1:] == ['--self-test']:
+            sys.exit(self_test())
+        elif len(sys.argv) == 7 and sys.argv[1] == '--launch':
+            launch(*sys.argv[2:])
+        elif len(sys.argv) == 3 and sys.argv[1] == '--recover':
+            recover_latest(sys.argv[2])
+        elif len(sys.argv) == 3 and sys.argv[1] == '--service':
+            sys.exit(service_worker(Path(sys.argv[2])))
+        elif sys.argv[1:] in (['--cancel'], ['--cleanup'], ['--pause']):
+            control(sys.argv[1][2:])
+        else:
+            fail('Arguments invalides.')
+    except Exception as exc:
+        print(f'ERREUR : {exc}', file=sys.stderr)
+        sys.exit(1)

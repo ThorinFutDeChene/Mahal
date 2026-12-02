@@ -1,0 +1,5 @@
+#!/bin/sh
+# The GUI runs as the invoking user. Privileged operations use pkexec.
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+exec /usr/bin/python3 -I -B /opt/mahal/mahal.py "$@"
