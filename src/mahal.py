@@ -184,8 +184,18 @@ def source_not_on_target(iso, disk):
     if not stat.S_ISREG(st.st_mode):
         fail('Le fichier ISO doit être un fichier ordinaire.')
     dev = f'{os.major(st.st_dev)}:{os.minor(st.st_dev)}'
-    if any(dev == node['maj:min'] for node in walk(disk)):
-        fail("L'ISO se trouve sur la clé à effacer. Copie-le sur le PC.")
+    # A FUSE mount can have a different st_dev from its backing partition.
+    # Refuse the selected disk's mount tree as well as direct device matches.
+    resolved = iso.resolve(strict=True)
+    for node in walk(disk):
+        if dev == node['maj:min']:
+            fail("L'ISO se trouve sur la clé cible. Copie-le sur le PC.")
+        for path in mounts(node):
+            if not path.startswith('/'):
+                continue
+            root = Path(path).resolve(strict=True)
+            if resolved == root or root in resolved.parents:
+                fail("L'ISO se trouve sur la clé cible (arborescence du montage). Copie-le sur le PC.")
 
 
 def unmount_user_volumes(disk):
@@ -288,7 +298,7 @@ def volume_label(src, files, iso):
     return label or fallback
 
 
-VERSION = '2.0.0-rc3-dev20'
+VERSION = '2.0.0-rc3-dev21'
 # Keep the original root-owned job store and global lock for RC1/RC2 compatibility.
 # Changing it would hide earlier checkpoints and permit concurrent legacy workers.
 BASE = Path('/var/lib/thorinux-cle-usb-v2')
@@ -1682,6 +1692,7 @@ def ensure_selected(config):
                      (n.get('partuuid') or '').lower() == config['selected_partuuid'].lower())]
     if len(selected) != 1:
         fail('Le volume sélectionné a changé ou a été démonté.')
+    no_active_swap(disk)
     return disk, selected[0], user
 
 
@@ -1761,21 +1772,20 @@ def perform(job, config, report, guard):
             fail(f'Étiquette USB différente : attendu {label}, trouvé {p.get("label")}. Aucun changement.')
     metrics.switch('unmount_initial')
     report.emit(1, 40, 'Démontage des volumes USB.', force=True)
+    selected_before_unmount = volume_identity(selected)
+    no_active_swap(disk)
     unmount_user_volumes(disk)
-    disk = current_disk(expected, user)
-    if any(mounts(n) for n in walk(disk)):
-        fail('Un volume USB est encore monté.')
+    disk = destructive_boundary(expected, user, selected_before_unmount)
     guard.cancel()
     if mode == 'create':
         metrics.switch('partition')
         report.emit(1, 50, 'Création GPT / EFI (effacement confirmé).', force=True)
         source_not_on_target(iso, disk)
-        disk = current_disk(expected, user)
-        if any(mounts(n) for n in walk(disk)):
-            fail('Un volume USB a été remonté avant partitionnement.')
         guard.cancel(force_power=True)  # last safe battery stop before the GPT/FAT32 transaction
+        disk = destructive_boundary(expected, user, selected_before_unmount)
         cmd('parted', '--script', '--align', 'optimal', dev, 'mklabel', 'gpt',
             'mkpart', 'ESP', 'fat32', '1MiB', '100%', 'set', '1', 'esp', 'on')
+        current_disk(expected, user)
         cmd('partprobe', dev)
         cmd('udevadm', 'settle')
         for _ in range(40):
@@ -1789,27 +1799,25 @@ def perform(job, config, report, guard):
             time.sleep(.25)
         else:
             fail('Nouvelle partition EFI non détectée.')
+        no_active_swap(disk)
+        prepared_partition = volume_identity(partition(disk))
         unmount_user_volumes(disk)
-        disk = current_disk(expected, user)
-        if any(mounts(n) for n in walk(disk)):
-            fail('Remontage automatique de la partition.')
+        disk = destructive_boundary(expected, user, prepared_partition)
         part = partition(disk)['path']
         # Battery stop is deferred until the minimal GPT/FAT32 preparation and
         # checkpoint are complete. Manual cancellation and SIGTERM still apply.
         guard.cancel(check_power=False)
         metrics.switch('format')
         report.emit(1, 75, 'Formatage FAT32.', force=True)
-        disk = current_disk(expected, user)
-        if any(mounts(n) for n in walk(disk)):
-            fail('Un volume USB a été remonté avant formatage.')
+        disk = destructive_boundary(expected, user, prepared_partition)
         partition(disk, part)
         cmd('mkfs.fat', '-F', '32', '-n', label, part)
         cmd('udevadm', 'settle')
         disk = current_disk(expected, user)
+        no_active_swap(disk)
+        formatted_partition = volume_identity(partition(disk, part))
         unmount_user_volumes(disk)
-        disk = current_disk(expected, user)
-        if any(mounts(n) for n in walk(disk)):
-            fail('Remontage automatique de la partition.')
+        disk = destructive_boundary(expected, user, formatted_partition)
         p = partition(disk, part)
     else:
         p = partition(disk, selected['path'])
@@ -2021,15 +2029,57 @@ def udisks_connection():
         lambda path: action(path, UDISKS + '.Filesystem', 'Unmount')
 
 
-def no_active_swap(disk):
+def no_active_swap(disk, *, text=None, stat_fn=None):
     numbers = {n['maj:min'] for n in walk(disk)}
-    for line in Path('/proc/swaps').read_text().splitlines()[1:]:
+    text = Path('/proc/swaps').read_text(errors='surrogateescape') if text is None else text
+    stat_fn = os.stat if stat_fn is None else stat_fn
+    lines = text.splitlines()
+    if not lines or not lines[0].split() or lines[0].split()[0] != 'Filename':
+        fail('Inventaire SWAP indisponible ou illisible ; opération refusée.')
+    for line in lines[1:]:
+        fields = line.split()
+        if len(fields) != 5:
+            fail('Inventaire SWAP incomplet ; opération refusée.')
         # /proc/swaps escapes whitespace in file names.
-        filename = re.sub(r'\\([0-7]{3})', lambda m: chr(int(m.group(1), 8)), line.split()[0])
-        st = os.stat(filename)
+        filename = re.sub(r'\\([0-7]{3})', lambda m: chr(int(m.group(1), 8)), fields[0])
+        try:
+            st = stat_fn(filename)
+        except OSError as exc:
+            fail('Identité du SWAP actif non vérifiable ; opération refusée : ' + str(exc))
         dev = st.st_rdev if stat.S_ISBLK(st.st_mode) else st.st_dev
         if f'{os.major(dev)}:{os.minor(dev)}' in numbers:
             fail('SWAP actif sur le support USB.')
+
+
+def require_unmounted_target(disk, text=None):
+    """Independent check of visible kernel mountpoints, including bind mounts.
+
+    This is a conservative boundary check, not an exclusive kernel claim.
+    Other mount namespaces and external hotplug races remain outside the proof.
+    """
+    if any(mounts(n) for n in walk(disk)):
+        fail('Un volume USB est encore monté ou a été remonté.')
+    numbers = {n['maj:min'] for n in walk(disk)}
+    text = Path('/proc/self/mountinfo').read_text(errors='surrogateescape') if text is None else text
+    if not text.strip():
+        fail('Table des montages indisponible ; opération refusée.')
+    for line in text.splitlines():
+        fields = line.split(' ')
+        if len(fields) < 10 or '-' not in fields or not re.fullmatch(r'\d+:\d+', fields[2]):
+            fail('Table des montages illisible ; opération refusée.')
+        if fields[2] in numbers:
+            fail('Montage bloc résiduel ou bind mount détecté ; opération refusée.')
+
+
+def destructive_boundary(expected, user, selected=None):
+    """Reidentify immediately before a destructive command; never guess a path."""
+    disk = current_disk(expected, user)
+    no_active_swap(disk)
+    require_unmounted_target(disk)
+    if selected is not None:
+        if sum(volume_identity(n) == selected for n in walk(disk)) != 1:
+            fail('Le volume sélectionné a changé avant écriture ; opération refusée.')
+    return disk
 
 
 def eject_disk(expected, user, *, allow_unmount=False, progress=None):
@@ -2914,6 +2964,7 @@ def recover_latest(ident):
         disk, part = locate_recovery_disk(cp)
         user = pwd.getpwuid(uid).pw_name
         check_disk(disk, user, (str(job / 'usb'),))
+        no_active_swap(disk)
         source_not_on_target(iso, disk)
         # Only clean this root-owned job's mounts, and only with the service stopped.
         errors = unmount_owned(job)
@@ -2921,6 +2972,7 @@ def recover_latest(ident):
             fail('Nettoyage impossible : ' + '; '.join(errors))
         disk, part = locate_recovery_disk(cp)
         check_disk(disk, user)
+        no_active_swap(disk)
         report = Reporter(job, old)
         report.state = state
         report.state['resource_cleanup'] = cleanup_result(job, errors)
@@ -3134,7 +3186,8 @@ def privileged_update(tag, channel, release_id, asset_id, sums_id):
             fail('Une opération ou une mise à jour est déjà en cours.')
         ensure_idle()
         require_safe_power()
-        load_updates().install_release(tag, channel, int(release_id), int(asset_id), int(sums_id))
+        load_updates().install_release(tag, channel, int(release_id), int(asset_id), int(sums_id),
+                                       before_install=require_safe_power)
 
 
 def privileged_benchmark(payload, size):
@@ -5425,6 +5478,7 @@ def self_test():
                     patch.object(module, 'locate_recovery_disk', return_value=(disk, part)), \
                     patch.object(module.pwd, 'getpwuid', return_value=Mock(pw_name='test')), \
                     patch.object(module, 'check_disk'), \
+                    patch.object(module, 'no_active_swap') as swap, \
                     patch.object(module, 'source_not_on_target'), \
                     patch.object(module, 'unmount_owned', return_value=[]) as clean, \
                     patch.object(module, 'identity', return_value=new), \
@@ -5433,6 +5487,7 @@ def self_test():
                     patch.object(module, 'launch_locked') as launch_new:
                 recover_latest(job.name)
                 clean.assert_called_once_with(job)
+                self.assertEqual(swap.call_count, 2)
                 config, previous = launch_new.call_args.args
                 self.assertEqual(config['mode'], 'resume')
                 self.assertEqual(config['previous_job'], job.name)
@@ -5454,7 +5509,8 @@ def self_test():
                 updates.assert_not_called()
 
         def test_mise_a_jour_verrou_commun(self):
-            def installed(*args):
+            def installed(*args, **kwargs):
+                self.assertIs(kwargs['before_install'], require_safe_power)
                 with (self.root / 'launch.lock').open('a') as other:
                     with self.assertRaises(BlockingIOError):
                         fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -5467,7 +5523,7 @@ def self_test():
                 updates.return_value.install_release.side_effect = installed
                 privileged_update('v2.0.0', 'stable', '1', '2', '3')
                 idle.assert_called_once()
-                updates.return_value.install_release.assert_called_once_with('v2.0.0', 'stable', 1, 2, 3)
+                updates.return_value.install_release.assert_called_once_with('v2.0.0', 'stable', 1, 2, 3, before_install=require_safe_power)
             with (self.root / 'launch.lock').open('a') as other:
                 fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
@@ -6449,6 +6505,129 @@ def self_test():
             self.assertEqual(s['phase_active_seconds']['copy'],3)
             self.assertEqual(s['phase_active_seconds']['verify'],3)
             self.assertEqual(s['pause_seconds'],4)
+
+        def test_audit_swap_file_on_target_and_escaped_name(self):
+            disk, part, expected = self.volume_fixture()
+            st = Mock(st_mode=stat.S_IFREG, st_dev=os.makedev(8,17))
+            stat_fn = Mock(return_value=st)
+            with self.assertRaisesRegex(RuntimeError,'SWAP actif'):
+                no_active_swap(disk, text='Filename Type Size Used Priority\n/media/test/swap\\040file file 1024 0 -2\n',stat_fn=stat_fn)
+            stat_fn.assert_called_once_with('/media/test/swap file')
+
+        def test_audit_swap_block_device_and_unrelated_swap(self):
+            disk, part, expected = self.volume_fixture()
+            header='Filename Type Size Used Priority\n/dev/test partition 1024 0 -2\n'
+            with self.assertRaisesRegex(RuntimeError,'SWAP actif'):
+                no_active_swap(disk,text=header,stat_fn=lambda p:Mock(st_mode=stat.S_IFBLK,st_rdev=os.makedev(8,17)))
+            no_active_swap(disk,text=header,stat_fn=lambda p:Mock(st_mode=stat.S_IFBLK,st_rdev=os.makedev(253,0)))
+            no_active_swap(disk,text='Filename Type Size Used Priority\n')
+
+        def test_audit_swap_unknown_is_not_safe(self):
+            disk, part, expected = self.volume_fixture()
+            for text in ('','wrong header','Filename Type Size Used Priority\ntruncated'):
+                with self.assertRaisesRegex(RuntimeError,'SWAP'):
+                    no_active_swap(disk,text=text)
+            with self.assertRaisesRegex(RuntimeError,'SWAP actif non vérifiable'):
+                no_active_swap(disk,text='Filename Type Size Used Priority\n/dev/test partition 1 0 0\n',stat_fn=Mock(side_effect=FileNotFoundError('disparu')))
+
+        def test_audit_legacy_resume_runs_swap_guard(self):
+            disk, part, expected = self.volume_fixture()
+            config=dict(uid=1000,disk=expected,iso=str(self.src/'test.iso'),iso_identity=['source'],
+                        selected_major=part['maj:min'],selected_uuid=part['uuid'],
+                        selected_partuuid=part['partuuid'],allow_unmounted=True,mode='resume')
+            with patch.object(module,'current_disk',return_value=disk),patch.object(module,'source_not_on_target'), \
+                    patch.object(module,'source_identity',return_value=['source']),patch.object(pwd,'getpwuid',return_value=Mock(pw_name='test')), \
+                    patch.object(module,'no_active_swap',side_effect=RuntimeError('SWAP actif')) as swap:
+                with self.assertRaisesRegex(RuntimeError,'SWAP actif'):
+                    ensure_selected(config)
+                swap.assert_called_once_with(disk)
+
+        def test_audit_mountinfo_detects_unlisted_bind_mount(self):
+            disk, part, expected = self.volume_fixture()
+            safe='1 0 253:0 / / rw - ext4 /dev/dm-0 rw\n'
+            require_unmounted_target(disk,text=safe)
+            with self.assertRaisesRegex(RuntimeError,'bind mount'):
+                require_unmounted_target(disk,text=safe+'2 1 8:17 /sub /hidden rw - vfat /dev/test1 rw\n')
+            for bad in ('','corrupt'):
+                with self.assertRaisesRegex(RuntimeError,'montages'):
+                    require_unmounted_target(disk,text=bad)
+
+        def test_audit_boundary_rejects_late_swap_or_partition_change(self):
+            disk, part, expected = self.volume_fixture()
+            old = volume_identity(part)
+            with patch.object(module,'current_disk',return_value=disk),patch.object(module,'require_unmounted_target') as unmounted, \
+                    patch.object(module,'no_active_swap') as swap:
+                self.assertIs(destructive_boundary(expected,'test',old),disk)
+                unmounted.assert_called_once_with(disk)
+                swap.side_effect=RuntimeError('SWAP actif')
+                with self.assertRaisesRegex(RuntimeError,'SWAP actif'):
+                    destructive_boundary(expected,'test',old)
+                swap.side_effect=None
+                part['partuuid']='new-partuuid'
+                with self.assertRaisesRegex(RuntimeError,'changé avant écriture'):
+                    destructive_boundary(expected,'test',old)
+
+        def test_audit_boundary_rejects_changed_disk_or_remount(self):
+            disk, part, expected = self.volume_fixture()
+            with patch.object(module,'current_disk',side_effect=RuntimeError('clé changée')), \
+                    patch.object(module,'no_active_swap') as swap:
+                with self.assertRaisesRegex(RuntimeError,'clé changée'):
+                    destructive_boundary(expected,'test')
+                swap.assert_not_called()
+            with patch.object(module,'current_disk',return_value=disk),patch.object(module,'no_active_swap'), \
+                    patch.object(module,'require_unmounted_target',side_effect=RuntimeError('remonté')):
+                with self.assertRaisesRegex(RuntimeError,'remonté'):
+                    destructive_boundary(expected,'test')
+
+        def audit_preparation_boundary_fixture(self, refusal):
+            disk, part, expected = self.volume_fixture()
+            iso = self.root/'audit.iso'; iso.write_bytes(b'ISO')
+            job = self.root/'audit-job'; job.mkdir()
+            new_path = self.root/'prepared-partition'; new_path.touch()
+            fresh = dict(part, path=str(new_path), partuuid='new-uuid', uuid=None, fstype=None)
+            prepared = dict(disk, children=[fresh])
+            current = [disk]
+            commands, boundaries = [], []
+            def command(*args):
+                commands.append(args[0])
+                if args[0] == 'parted':
+                    current[0] = prepared
+                return ''
+            def unmounted(target):
+                boundaries.append(target)
+                if refusal == 'partition' and len(boundaries) == 2:
+                    fail('Montage bloc résiduel avant partitionnement.')
+                if refusal == 'format' and len(boundaries) == 4:
+                    # Snapshot captured immediately after creation of the GPT.
+                    fresh['partuuid'] = 'unexpected-uuid'
+            config=dict(mode='create',disk=expected,iso=str(iso),iso_identity=source_identity(iso),gid=os.getgid())
+            with patch.object(module,'ensure_selected',return_value=(disk,part,'test')), \
+                    patch.object(module,'current_disk',side_effect=lambda *a:current[0]), \
+                    patch.object(module,'no_active_swap'),patch.object(module,'require_unmounted_target',side_effect=unmounted), \
+                    patch.object(module,'inventory',return_value=(self.dirs,self.files)), \
+                    patch.object(module,'loop_inventory',return_value=[]),patch.object(module,'mount_entries',return_value=[]), \
+                    patch.object(module,'run_wim_verify'),patch.object(os,'fchown'),patch.object(module,'cmd',side_effect=command):
+                with self.assertRaisesRegex(RuntimeError,'Montage bloc résiduel|changé avant écriture'):
+                    perform(job,config,self.report,self.guard)
+            return commands
+
+        def test_audit_perform_refuses_before_parted(self):
+            self.assertEqual(self.audit_preparation_boundary_fixture('partition'),['mount'])
+
+        def test_audit_perform_refuses_before_mkfs(self):
+            self.assertEqual(self.audit_preparation_boundary_fixture('format'),['mount','parted','partprobe','udevadm'])
+
+        def test_audit_source_on_fuse_tree_even_with_different_device(self):
+            disk, part, expected = self.volume_fixture()
+            part['mountpoints']=[str(self.src)]
+            iso=self.src/'reference.iso'; iso.write_bytes(b'ISO')
+            with self.assertRaisesRegex(RuntimeError,'arborescence'):
+                source_not_on_target(iso,disk)
+            outside=self.dst/'reference.iso'; outside.write_bytes(b'ISO')
+            source_not_on_target(outside,disk)
+            alias=self.dst/'alias.iso'; alias.symlink_to(iso)
+            with self.assertRaisesRegex(RuntimeError,'arborescence'):
+                source_not_on_target(alias,disk)
 
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(Tests)
     return 0 if unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful() else 1

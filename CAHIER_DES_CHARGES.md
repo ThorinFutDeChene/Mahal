@@ -3,9 +3,9 @@
 **Éditeur :** Thorinux Systems  
 **Projet :** `ThorinFutDeChene/Mahal` (public, GPL-3.0-only)  
 **Révision :** 2 décembre 2026 — retour de recette n° 001 et exigences complémentaires  
-**Référence de développement :** `2.0.0-rc3-dev19` (lot préparé sur la base de la DEV18 publiée).
+**Référence de développement :** `2.0.0-rc3-dev21` (consolidation sur la base de la DEV20 publiée).
 
-Ce document complète le cahier des charges existant et rassemble les chantiers de la conversation et du retour de recette n° 001. Les éléments marqués « à développer » ne sont pas inclus dans le lot DEV19. Les validations logicielles ne remplacent pas la recette matérielle.
+Ce document complète le cahier des charges existant et rassemble les chantiers de la conversation et du retour de recette n° 001. Les éléments marqués « à développer » ne sont pas inclus dans le lot DEV21. Les validations logicielles ne remplacent pas la recette matérielle.
 
 ## 1. Contraintes permanentes
 
@@ -225,8 +225,9 @@ Afficher dans l'interface et les rapports :
 | 2.0.0-rc3-dev16 | Sélection directe des volumes USB | Publiée — recette matérielle requise |
 | 2.0.0-rc3-dev17 | Petits fichiers, latences, test prolongé | Publiée — recette matérielle requise |
 | 2.0.0-rc3-dev18 | Reprise individuelle sans dialogue de démarrage, regroupement des tentatives | Publiée — recette matérielle requise |
-| 2.0.0-rc3-dev19 | Protection batterie et arrêt préventif persistant | Implémentation DEV — priorité 1 |
-| 2.0.0-rc3-dev20 | Comparatif par clé/port/FS/méthode | À développer — priorité 2 |
+| 2.0.0-rc3-dev19 | Protection batterie et arrêt préventif persistant | Publiée — recette matérielle requise |
+| 2.0.0-rc3-dev20 | Comparatif par clé/port/FS/méthode | Publiée — recette matérielle requise |
+| 2.0.0-rc3-dev21 | Consolidation : SWAP, montages, identité, alimentation avant APT | Développée — recette matérielle requise |
 | 2.0.0-rc3 | Recette consolidée des lots précédents | À valider |
 | 2.0.0-rc4 | F3 et historique avancé | À développer |
 | 2.0.0-rc5 | Refonte graphique, aide contextuelle ⓘ, logo, écran d'accueil, exports | À développer — priorité 2 |
@@ -320,3 +321,11 @@ La répartition des lots est une proposition et ne constitue pas un engagement d
 - Séparer benchmarks séquentiels, prolongés, petits fichiers, créations, vérifications et reprises. Comparer les tests réussis, intègres, avec taille, protocole, mode de lecture, version et environnement compatibles ; même empreinte ISO pour les créations/vérifications. Pas de classement des reprises à charge variable, des échecs, mesures incomplètes ou lectures mixtes ; anciennes mesures de version inconnue consultables sans classement. Les anciennes archives dépourvues de machine sont explicitement signalées. Les mesures restent observationnelles et les variables non contrôlées (charge concurrente, état du support, montage, caches) peuvent expliquer des écarts.
 - Débits en Mio/s ; distinguer mesures applicatives des mesures bloc (couverture, maxima, événements noyau) et débit logique de vérification. Fichiers/s et latences des petits fichiers dans le détail. Donnée absente = indisponible et non 0. Le comparatif ne lance aucune écriture ni mesure USB. Commande utilisateur `--comparison-json` pour inventaire et erreurs.
 - Recette : consulter les anciens rapports, lancer deux benchmarks de même taille et méthode sur deux ports, comparer les résultats, tester les filtres et le tri numérique, séparer les versions, tailles et modes de lecture ; vérifier la conservation des archives et les erreurs de lecture. Les 353 tests automatisés ne remplacent pas la recette graphique GTK sur l'ordinateur de l'utilisateur.
+
+
+## 22. DEV21 — Audit ciblé et consolidation RC3
+
+- Appliquer le contrôle du SWAP à toutes les sélections et reprises, y compris les anciens checkpoints, et avant les opérations destructives. Refuser les états non vérifiables. Ne pas désactiver le SWAP.
+- Revalider identité de disque et de volume, absence de SWAP et montages visibles (`lsblk` et `mountinfo`) avant partitionnement/formatage. Refuser une ISO dans l’arborescence d’un montage de la cible, même si FUSE expose un autre numéro de périphérique. Ces contrôles ne suppriment pas toute course externe.
+- Recontrôler le seuil batterie après téléchargement du paquet et avant APT. Ne pas interrompre une installation APT engagée.
+- Conserver tous les modules des 20 DEV et les données de reprise. Documenter les constats, tests et limites dans `AUDIT_RC3.md`. Recette réelle avant clôture de la RC3 ; signature indépendante et audit de sécurité approfondi avant STABLE.

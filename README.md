@@ -2,7 +2,7 @@
 
 Logiciel de Thorinux Systems pour Ubuntu, développé en Python 3 / GTK 3.
 
-**État : développement 2.0.0-rc3-dev20.** Historique comparatif en lecture seule des benchmarks et des créations, par profil, clé, port et format. Protection batterie : arrêt préventif sous 10 % hors secteur, synchronisation ciblée, démontage normal, conservation des points de reprise. Reprise explicite depuis chaque onglet interrompu, sans proposition automatique au lancement ; une reprise réutilise le même onglet et archive la tentative précédente. Benchmark de 2 000 petits fichiers, latences applicatives et profil prolongé de 3 Gio. Sélection directe des volumes USB, sans recherche du dossier racine. Les annulations volontaires suivent le cycle des onglets terminés ; reprise explicite depuis Nouvelle tâche. Retrait sécurisé automatique après annulation volontaire et propre. Fermeture automatique des onglets terminés, refus de capacité en rouge et gras, tentative de retrait sécurisé après refus de capacité. Suivi individuel et graphique des E/S bloc conservés. Les deux tâches simultanées, priorités et contrôles de la DEV11 restent intégrés. La branche `main` reste réservée aux versions stables après validation.
+**État : développement 2.0.0-rc3-dev21.** Consolidation RC3 : contrôles SWAP étendus aux reprises, montages et identités revalidés avant partitionnement/formatage, refus des ISO situées sur un montage de la cible, nouveau contrôle batterie avant APT. Voir `AUDIT_RC3.md` pour les constats et la recette à réaliser. Historique comparatif en lecture seule des benchmarks et des créations, par profil, clé, port et format. Protection batterie : arrêt préventif sous 10 % hors secteur, synchronisation ciblée, démontage normal, conservation des points de reprise. Reprise explicite depuis chaque onglet interrompu, sans proposition automatique au lancement ; une reprise réutilise le même onglet et archive la tentative précédente. Benchmark de 2 000 petits fichiers, latences applicatives et profil prolongé de 3 Gio. Sélection directe des volumes USB, sans recherche du dossier racine. Les annulations volontaires suivent le cycle des onglets terminés ; reprise explicite depuis Nouvelle tâche. Retrait sécurisé automatique après annulation volontaire et propre. Fermeture automatique des onglets terminés, refus de capacité en rouge et gras, tentative de retrait sécurisé après refus de capacité. Suivi individuel et graphique des E/S bloc conservés. Les deux tâches simultanées, priorités et contrôles de la DEV11 restent intégrés. La branche `main` reste réservée aux versions stables après validation.
 
 ## Périmètre actuel
 
@@ -206,7 +206,7 @@ Télécharger le paquet et `SHA256SUMS.txt` depuis la publication GitHub, vérif
 
 ```sh
 sha256sum --check SHA256SUMS.txt
-sudo apt install ./mahal_2.0.0-rc3-dev20_all.deb
+sudo apt install ./mahal_2.0.0-rc3-dev21_all.deb
 mahal --version
 mahal --self-test
 ```
@@ -219,7 +219,7 @@ Lancer ensuite **Mahal** depuis le menu des applications ou avec `mahal` (sans s
 bash build.sh
 ```
 
-La construction exécute les 353 tests unitaires sur fichiers temporaires et simulations (181 moteur, superviseurs, retrait, mesures, capacité, nettoyage, parallélisme et cycle des onglets, 15 diagnostic, 26 mise à jour et parcours de démarrage, 17 ports USB, 37 benchmark, 22 rapports, 16 surveillance bloc/noyau, 16 progression et graphiques, 23 comparatif) avant de générer le paquet dans `dist/`. Aucun disque USB n'est utilisé par ces tests. Le paquet est indépendant de l'architecture CPU, mais le média produit est destiné au démarrage UEFI x86-64.
+La construction exécute les 364 tests unitaires sur fichiers temporaires et simulations (191 moteur, superviseurs, retrait, mesures, capacité, nettoyage, parallélisme et cycle des onglets, 15 diagnostic, 27 mise à jour et parcours de démarrage, 17 ports USB, 37 benchmark, 22 rapports, 16 surveillance bloc/noyau, 16 progression et graphiques, 23 comparatif) avant de générer le paquet dans `dist/`. Aucun disque USB n'est utilisé par ces tests. Le paquet est indépendant de l'architecture CPU, mais le média produit est destiné au démarrage UEFI x86-64.
 
 ## Implantation
 

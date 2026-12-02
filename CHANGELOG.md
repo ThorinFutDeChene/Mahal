@@ -1,3 +1,9 @@
+## 2.0.0-rc3-dev21
+
+- Consolidation RC3 : contrôle SWAP pour toutes les reprises, contrôle supplémentaire des montages visibles et validation de l’identité de partition aux limites destructives. Refus des ISO dans les montages de la cible, y compris FUSE.
+- Nouveau contrôle batterie après téléchargement et avant APT. Conservation des protections, archives, checkpoints et algorithmes existants.
+- 11 nouveaux tests (364 au total). Audit ciblé et plan de recette `AUDIT_RC3.md`. Pas de validation matérielle ou de promotion STABLE.
+
 ## 2.0.0-rc3-dev20
 
 - Historique comparatif local des créations, vérifications et benchmarks, filtres par type, modèle/série, port, format, ISO, version et méthode ; tableau triable et barres comparatives de mesures compatibles, détails copiables.

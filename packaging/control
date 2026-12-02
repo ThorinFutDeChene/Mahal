@@ -1,5 +1,5 @@
 Package: mahal
-Version: 2.0.0~rc3~dev20
+Version: 2.0.0~rc3~dev21
 Section: utils
 Priority: optional
 Architecture: all
@@ -43,4 +43,6 @@ Description: Windows and SCCM USB creator with read-only USB diagnostics
  with synchronized writes, normal unmount and persistent recovery state.
  Read-only comparison of local performance reports by protocol, key, port
  and filesystem, with separate logical and block metrics.
+ Consolidation checks swap, mounted targets, partition identity and
+ battery power immediately before destructive or installation actions.
  This is a development preview, not a general-purpose ISO writer.

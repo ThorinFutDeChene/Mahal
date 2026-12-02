@@ -295,7 +295,7 @@ def download_package(c, folder):
     return path
 
 
-def install_release(tag, channel, release_id, asset_id, sums_id):
+def install_release(tag, channel, release_id, asset_id, sums_id, *, before_install=None):
     # Caller must be authenticated root and hold the engine's global launch lock.
     if os.geteuid() != 0:
         raise RuntimeError('Autorisation administrative requise.')
@@ -307,6 +307,9 @@ def install_release(tag, channel, release_id, asset_id, sums_id):
         path.chmod(0o644)
         folder.chmod(0o755)
         env = {'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LC_ALL': 'C.UTF-8', 'DEBIAN_FRONTEND': 'noninteractive'}
+        # Recheck battery after download and validation, immediately before APT.
+        if before_install is not None:
+            before_install()
         p = subprocess.run(['/usr/bin/apt-get', '-o', 'DPkg::Lock::Timeout=15', '--no-remove',
                             '--only-upgrade', '-y', 'install', str(path)], env=env,
                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -482,6 +485,22 @@ def self_test():
                 self.assertIn('--no-remove', args)
                 self.assertIn('--only-upgrade', args)
                 self.assertEqual(args[0], '/usr/bin/apt-get')
+        def test_audit_power_check_after_download_blocks_apt(self):
+            c = candidate(release('v2.0.0-rc3-dev2'), 'dev')
+            events = []
+            def fake_download(candidate, folder):
+                events.append('download')
+                p = folder / candidate['name']; p.write_bytes(b'fake'); return p
+            def power():
+                events.append('power')
+                raise RuntimeError('Batterie critique')
+            with patch(__name__+'.os.geteuid',return_value=0),patch(__name__+'.confirm_release',return_value=c), \
+                    patch(__name__+'.download_package',side_effect=fake_download),patch(__name__+'.subprocess.run') as apt:
+                with self.assertRaisesRegex(RuntimeError,'Batterie critique'):
+                    install_release('v2.0.0-rc3-dev2','dev',1,2,3,before_install=power)
+                self.assertEqual(events,['download','power'])
+                apt.assert_not_called()
+
         def test_apt_error(self):
             c = candidate(release('v2.0.0-rc3-dev2'), 'dev')
             def fake_download(candidate, folder):
