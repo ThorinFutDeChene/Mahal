@@ -149,7 +149,13 @@ class Operation:
                  'Support : ' + str(record['model']), 'ISO : ' + str(record['iso'] or 'Sans ISO'),
                  'État : ' + LABEL.get(record['status'], str(record['status'])),
                  'Message : ' + str(record['message']), 'Journal : ' + self.log.name]
-        if detail is not None:
+        if record.get('engine') and isinstance(detail, dict) and isinstance(detail.get('state'), dict) and detail['state'].get('bilan'):
+            lines += ['', detail['state']['bilan']]
+            if detail['state'].get('status') != record['status']:
+                lines += ['', 'État réconcilié : ' + LABEL.get(record['status'], str(record['status'])) + ' ; les mesures sont celles du dernier état enregistré.']
+            lines += ['', 'Journal source complet : ' + self.log.stem + '_service.log',
+                      'Mesures détaillées et journal source également disponibles dans le fichier JSON associé.']
+        elif detail is not None:
             lines += ['', 'DÉTAILS', detail if isinstance(detail, str) else json.dumps(detail, ensure_ascii=False, indent=2)]
         elif record.get('detail') is not None:
             lines += ['', 'DÉTAILS', str(record['detail'])]
@@ -355,6 +361,21 @@ def self_test():
             self.assertTrue(list((self.root/'Journaux').glob('*_service.log')))
             reconcile_user(self.root, self.index, alive=lambda pid: None)
             self.assertIn('Interrompue', b.read_text())
+        def test_engine_bilan_readable_and_interruption(self):
+            job = Path(self.temp.name) / ('e'*32); job.mkdir()
+            state = dict(mode='create', model='USB', iso='ref.iso', started=10, updated=11,
+                         status='running', message='Copie', unit='test.service',
+                         bilan='BILAN TECHNIQUE — SESSION\nDurée totale observée : 12 s',
+                         metrics={'schema':1,'elapsed_seconds':12})
+            atomic_text(job/'state.json', json.dumps(state)); atomic_text(job/'operations.log','historique\n')
+            path, status = engine_sync(job,root=self.root,index=self.index,unit_state=lambda u:'failed')
+            self.assertEqual(status,'interrupted')
+            self.assertIn('BILAN TECHNIQUE — SESSION\nDurée totale observée',path.read_text())
+            self.assertIn('État réconcilié', path.read_text())
+            raw = read_json(path.with_suffix('.json'))
+            self.assertEqual(raw['detail']['state']['metrics']['elapsed_seconds'],12)
+            self.assertEqual(raw['detail']['source_journal'],'historique\n')
+
         def test_no_duplicates_engine(self):
             job = Path(self.temp.name) / ('b'*32); job.mkdir()
             atomic_text(job/'state.json', json.dumps(dict(mode='verify', iso='a.iso', started=10,

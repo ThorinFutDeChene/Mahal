@@ -179,7 +179,7 @@ def volume_label(src, files, iso):
     return label or fallback
 
 
-VERSION = '2.0.0-rc3-dev7'
+VERSION = '2.0.0-rc3-dev8'
 # Keep the original root-owned job store and global lock for RC1/RC2 compatibility.
 # Changing it would hide earlier checkpoints and permit concurrent legacy workers.
 BASE = Path('/var/lib/thorinux-cle-usb-v2')
@@ -396,6 +396,226 @@ def unit_state(unit):
         return 'unknown'
 
 
+class SessionMetrics:
+    """Monotonic session measurements, independent of the wall-clock timestamps.
+
+    Phase durations are exclusive. Sync calls are a measured subset of copy;
+    writes count accepted bytes, not physical flash activity.
+    """
+    PHASES = {'preparation': 'Précontrôles', 'iso_hash': 'Empreinte ISO',
+              'inventory': 'Montage / inventaire ISO', 'winpe': 'Contrôle WinPE',
+              'unmount_initial': 'Démontage initial', 'partition': 'Partitionnement GPT',
+              'format': 'Formatage FAT32', 'mount': 'Contrôles / montage FAT32',
+              'resume_check': 'Contrôle de reprise', 'copy_prepare': 'Plan de copie',
+              'copy': 'Copie avec synchronisations', 'verification_prepare': 'Préparation vérification (démontage, purge, remontage RO)',
+              'verify': 'Vérification SHA-256', 'unmount_final': 'Démontage final',
+              'cleanup': 'Nettoyage des montages', 'eject': 'Retrait sécurisé'}
+
+    def __init__(self, clock=time.monotonic, wall=time.time):
+        self.clock, self.wall = clock, wall
+        self.started = wall()
+        self.origin = self.since = clock()
+        self.phase = 'preparation'
+        self.phases = {}
+        self.counts = dict(written_bytes=0, copied_files=0, retained_bytes=0, retained_files=0,
+                           verified_bytes=0, verified_files=0, source_read_bytes=0, target_read_bytes=0,
+                           missing_files_observed=0, missing_dirs_observed=0,
+                           divergent_files_observed=0, extra_entries_observed=0,
+                           resume_missing_files=0, resume_divergent_files=0)
+        self.sync_seconds = 0.0
+        self.final_sync_seconds = None
+        self.final_sync_success = None
+        self.sync_calls = self.sync_failures = 0
+        self.metadata = {}
+        self.previous = {'attempts': 0, 'measured_attempts': 0, 'seconds': 0.0, 'written_bytes': 0,
+                         'complete': True}
+        self.ended = None
+        self.end_clock = None
+
+    def switch(self, phase):
+        if self.ended is not None:
+            return
+        now = self.clock()
+        self.phases[self.phase] = self.phases.get(self.phase, 0.0) + max(0.0, now - self.since)
+        self.phase, self.since = phase, now
+
+    @contextlib.contextmanager
+    def sync(self):
+        start = self.clock()
+        self.sync_calls += 1
+        try:
+            yield
+        except BaseException:
+            self.sync_failures += 1
+            raise
+        finally:
+            self.sync_seconds += max(0.0, self.clock() - start)
+
+    def finish(self):
+        if self.ended is None:
+            self.switch('finished')
+            self.end_clock = self.since
+            self.ended = self.wall()
+
+    def snapshot(self):
+        now = self.clock() if self.end_clock is None else self.end_clock
+        phases = dict(self.phases)
+        if self.ended is None:
+            phases[self.phase] = phases.get(self.phase, 0.0) + max(0.0, now - self.since)
+        copy = phases.get('copy')
+        verify = phases.get('verify')
+        counts = dict(self.counts)
+        seconds = max(0.0, now - self.origin)
+        def rate(n, duration):
+            return n / duration if duration and duration > 0 else None
+        return dict(schema=1, started=self.started, ended=self.ended, elapsed_seconds=seconds,
+                    active_phase=self.phase, phases_seconds=phases, counts=counts,
+                    sync_seconds=self.sync_seconds, sync_calls=self.sync_calls, sync_failures=self.sync_failures,
+                    periodic_sync_seconds=max(0.0, self.sync_seconds - (self.final_sync_seconds or 0.0)),
+                    final_sync_seconds=self.final_sync_seconds, final_sync_success=self.final_sync_success,
+                    copy_excluding_sync_seconds=max(0.0, copy - self.sync_seconds) if copy is not None else None,
+                    copy_logical_bytes_per_second=rate(counts['written_bytes'], copy),
+                    verified_logical_bytes_per_second=rate(counts['verified_bytes'], verify),
+                    metadata=dict(self.metadata), previous_attempts=dict(self.previous),
+                    measured_chain_seconds=self.previous['seconds'] + seconds,
+                    measured_chain_written_bytes=self.previous['written_bytes'] + counts['written_bytes'])
+
+
+def optional_text(path):
+    try:
+        return Path(path).read_text(encoding='utf-8', errors='replace').strip() or None
+    except OSError:
+        return None
+
+
+def support_metadata(disk):
+    """Read the nearest USB device; never borrow a hub's negotiated speed."""
+    info = dict(model=disk.get('model'), serial=disk.get('serial'), capacity_bytes=disk.get('size'),
+                path=disk.get('path'), major_minor=disk.get('maj:min'),
+                manufacturer=None, usb_manufacturer=None, usb_product=None, usb_serial=None,
+                usb_vendor_id=None, usb_product_id=None, usb_port=None, negotiated_mbps=None)
+    try:
+        block = (Path('/sys/class/block') / disk['kname']).resolve(strict=True)
+        info['manufacturer'] = optional_text(block / 'device/vendor')
+        for p in (block, *block.parents):
+            if not re.fullmatch(r'\d+-\d+(?:\.\d+)*', p.name):
+                continue
+            vid, pid = optional_text(p/'idVendor'), optional_text(p/'idProduct')
+            if not vid or not pid:
+                break
+            speed = optional_text(p/'speed')
+            try:
+                mbps = float(speed)
+                speed = mbps if 0 < mbps < 1000000 else None
+            except (TypeError, ValueError):
+                speed = None
+            info.update(usb_manufacturer=optional_text(p/'manufacturer'), usb_product=optional_text(p/'product'),
+                        usb_serial=optional_text(p/'serial'), usb_vendor_id=vid, usb_product_id=pid,
+                        usb_port=p.name, negotiated_mbps=speed)
+            break
+    except (OSError, KeyError, ValueError):
+        pass
+    return info
+
+
+def previous_metrics(job, config):
+    result = {'attempts': 0, 'measured_attempts': 0, 'seconds': 0.0, 'written_bytes': 0, 'complete': True}
+    ident, seen = config.get('previous_job'), {job.name}
+    while ident:
+        if not isinstance(ident, str) or not re.fullmatch(r'[0-9a-f]{32}', ident) or ident in seen or len(seen) > 1000:
+            result['complete'] = False
+            break
+        seen.add(ident)
+        result['attempts'] += 1
+        try:
+            state = read_json(job.parent / ident / 'state.json')
+            m = state.get('metrics')
+            if m and m.get('schema') == 1:
+                result['seconds'] += float(m['elapsed_seconds'])
+                result['written_bytes'] += int(m['counts']['written_bytes'])
+                result['measured_attempts'] += 1
+                if m.get('ended') is None:
+                    result['complete'] = False
+            else:
+                result['complete'] = False
+            ident = state.get('previous_job')
+        except (OSError, ValueError, TypeError, KeyError):
+            result['complete'] = False
+            break
+    return result
+
+
+def task_summary(state):
+    m = state.get('metrics')
+    if not m:
+        return 'Bilan détaillé indisponible : tâche antérieure à la DEV8 ou service non démarré.'
+    c, meta = m['counts'], m['metadata']
+    support = meta.get('support') or {}
+    def val(value):
+        return 'Non disponible' if value is None or value == '' else str(value)
+    def volume(value):
+        return 'Non disponible' if value is None else f'{value:,} octets ({value/2**20:.2f} Mio)'.replace(',', ' ')
+    def duration(value):
+        return 'Non mesurée' if value is None else f'{value:.2f} s'
+    def speed(value):
+        return 'Non applicable' if value is None else f'{value/1e6:.2f} Mo/s ({value/2**20:.2f} Mio/s)'
+    def date(value):
+        return time.strftime('%d/%m/%Y %H:%M:%S %z', time.localtime(value)) if value is not None else 'Non confirmée'
+    lines = ['BILAN TECHNIQUE — SESSION', 'Version Mahal : ' + val(state.get('version')),
+             'Mode : ' + val(state.get('mode')), 'État : ' + val(state.get('status')),
+             'Début : ' + date(m['started']), 'Fin : ' + date(m['ended']),
+             'Durée totale observée : ' + duration(m['elapsed_seconds']),
+             'Noyau : ' + val(meta.get('kernel')) + ' | BIOS : ' + val(meta.get('bios')),
+             '', 'ISO : ' + val(state.get('iso')), 'SHA-256 ISO : ' + val(meta.get('iso_sha256')),
+             'Taille ISO : ' + volume(meta.get('iso_bytes')), 'Volume logique : ' + volume(meta.get('logical_bytes')),
+             '', 'Support : ' + val(support.get('model')),
+             'Fabricant : ' + val(support.get('usb_manufacturer') or support.get('manufacturer')),
+             'Produit USB : ' + val(support.get('usb_product')),
+             'Série bloc / USB : ' + val(support.get('serial')) + ' / ' + val(support.get('usb_serial')),
+             'Capacité : ' + volume(support.get('capacity_bytes')),
+             'VID:PID : ' + val(support.get('usb_vendor_id')) + ':' + val(support.get('usb_product_id')),
+             'Port : ' + val(support.get('usb_port')) + ' | Liaison négociée au lancement : ' + (str(support['negotiated_mbps']) + ' Mbit/s' if support.get('negotiated_mbps') is not None else 'Non disponible'),
+             'Système de fichiers : ' + val(meta.get('filesystem')),
+             'Avertissements : ' + '; '.join(meta.get('warnings') or ['Aucun avertissement de liaison enregistré au lancement.']),
+             '', 'CHRONOMÉTRAGE PAR PHASE (temps écoulé, pauses incluses)',
+             *[f'{label} : {duration(m["phases_seconds"].get(key))}' for key,label in SessionMetrics.PHASES.items()],
+             '  dont appels de synchronisation : ' + duration(m['sync_seconds']) + f' ({m["sync_calls"]} appels, {m["sync_failures"]} échecs)',
+             '  synchronisations en cours de copie : ' + duration(m.get('periodic_sync_seconds')),
+             '  synchronisation finale : ' + duration(m.get('final_sync_seconds')) +
+             (' (réussie)' if m.get('final_sync_success') is True else ' (échec)' if m.get('final_sync_success') is False else ''),
+             '  copie hors appels de synchronisation : ' + duration(m['copy_excluding_sync_seconds']),
+             '', 'COMPTEURS DE LA SESSION', 'Fichiers attendus : ' + val(meta.get('file_count')),
+             'Fichiers à copier (plan) : ' + val(meta.get('planned_files')),
+             'Fichiers copiés : ' + str(c['copied_files']), 'Fichiers conservés : ' + str(c['retained_files']),
+             'Reprise — fichiers initialement manquants / divergents observés : '
+             + str(c['resume_missing_files']) + ' / ' + str(c['resume_divergent_files']),
+             'Fichiers identiques vérifiés : ' + str(c['verified_files']),
+             'Anomalies observées (contrôle non exhaustif en cas d’arrêt au premier défaut) : '
+             f'{c["missing_files_observed"]} fichiers manquants, {c["missing_dirs_observed"]} dossiers manquants, '
+             f'{c["divergent_files_observed"]} fichiers divergents, {c["extra_entries_observed"]} entrées supplémentaires ou en conflit.',
+             'Octets acceptés en écriture (y compris copie partielle) : ' + volume(c['written_bytes']),
+             'Volume conservé : ' + volume(c['retained_bytes']), 'Volume logique vérifié conforme : ' + volume(c['verified_bytes']),
+             'Lecture de vérification finale source / cible : ' + volume(c['source_read_bytes']) + ' / ' + volume(c['target_read_bytes']),
+             'Débit logique de copie, synchronisations incluses : ' + speed(m['copy_logical_bytes_per_second']),
+             'Débit logique de vérification (volume conforme compté une seule fois) : ' + speed(m['verified_logical_bytes_per_second']),
+             'Ces débits applicatifs ne sont pas des débits physiques USB.',
+             '', 'Intégrité : ' + val(state.get('integrity')), 'Démontage final : ' + ('Confirmé' if state.get('unmounted') else 'Non confirmé'),
+             'Nettoyage des montages du service : ' + ('Aucune erreur signalée' if state.get('cleanup_unmount_ok') is True else 'Erreur' if state.get('cleanup_unmount_ok') is False else 'Non confirmé'),
+             'Éjection : ' + val((state.get('removal') or {}).get('status')),
+             'Méthode : ' + val(state.get('verification_method')), 'Démarrage UEFI / Secure Boot : à tester sur la cible.',
+             'Dernier état : ' + val(state.get('message'))]
+    p = m['previous_attempts']
+    if p['attempts']:
+        lines += ['', 'REPRISE — CUMUL DES TENTATIVES MESURÉES (hors intervalle entre tentatives)',
+                  f'Tentatives précédentes mesurées : {p["measured_attempts"]}/{p["attempts"]}',
+                  'Durée cumulée mesurée : ' + duration(m['measured_chain_seconds']),
+                  'Volume écrit cumulé (recopies comprises) : ' + volume(m['measured_chain_written_bytes']),
+                  'Couverture : ' + ('complète pour les sessions enregistrées' if p['complete'] else 'partielle ; tentatives anciennes ou interrompues')]
+    if m['ended'] is None:
+        lines += ['', 'Mesures provisoires : arrêt brutal éventuel, dernière sauvegarde disponible uniquement.']
+    return '\n'.join(lines)
+
+
 class Reporter:
     def __init__(self, job, config):
         self.job = job
@@ -409,6 +629,15 @@ class Reporter:
                       'previous_job': config.get('previous_job')}
         self.last = 0.0
         self.last_log = None
+        self.metrics = None
+
+    def begin_session(self, config):
+        self.metrics = SessionMetrics()
+        self.metrics.metadata.update(kernel=os.uname().release,
+            bios=optional_text('/sys/class/dmi/id/bios_version'), iso_bytes=config['iso_identity'][2])
+        self.metrics.previous = previous_metrics(self.job, config)
+        self.state['started'] = self.metrics.started
+        self.state['boot_validation'] = 'UEFI à tester'
 
     def emit(self, phase, percent, message, status='running', force=False, **metrics):
         now = time.monotonic()
@@ -418,6 +647,10 @@ class Reporter:
         self.state['bars'][phase - 1] = max(0, min(100, int(percent)))
         self.state.update(status=status, phase=phase, percent=int(percent),
                           message=message, updated=time.time(), **metrics)
+        if self.metrics is not None:
+            self.state['metrics'] = self.metrics.snapshot()
+        if self.state.get('metrics'):
+            self.state['bilan'] = task_summary(self.state)
         atomic_json(self.job / 'state.json', self.state, 0o640, self.gid)
         # Persistent log: phase changes, pauses and final result. Progress stays in state.json.
         event = (phase, status, message if force else None)
@@ -433,6 +666,8 @@ class Reporter:
             self.last_log = event
 
     def finish(self, status, message):
+        if self.metrics is not None:
+            self.metrics.finish()
         phase = self.state['phase']
         self.emit(phase, 100 if status == 'success' else self.state['percent'], message,
                   status=status, force=True)
@@ -506,8 +741,9 @@ def advise(f, offset=0, length=0, sequential=False):
 
 
 class FlushBatch:
-    def __init__(self, dst, check_mount=None):
+    def __init__(self, dst, check_mount=None, metrics=None):
         self.dst = dst
+        self.metrics = metrics
         self.check_mount = check_mount or (lambda: None)
         self.bytes = 0
         self.pending = False
@@ -515,7 +751,8 @@ class FlushBatch:
 
     def flush(self):
         self.check_mount()
-        cmd('sync', '-f', self.dst)
+        with self.metrics.sync() if self.metrics else contextlib.nullcontext():
+            cmd('sync', '-f', self.dst)
         self.bytes = 0
         self.pending = False
         self.last = time.monotonic()
@@ -527,7 +764,7 @@ class FlushBatch:
             self.flush()
 
 
-def digest_file(path, size, guard, tick=None):
+def digest_file(path, size, guard, tick=None, read_count=None):
     h = hashlib.sha256()
     done = dropped = 0
     with path.open('rb', buffering=0) as f:
@@ -535,6 +772,8 @@ def digest_file(path, size, guard, tick=None):
         while data := f.read(CHUNK):
             h.update(data)
             done += len(data)
+            if read_count:
+                read_count(len(data))
             if done - dropped >= CACHE_WINDOW:
                 advise(f, dropped, done - dropped)
                 dropped = done
@@ -549,6 +788,7 @@ def digest_file(path, size, guard, tick=None):
 
 def copy_file(source, target, size, guard, batch, tick):
     done = flushed = 0
+    metrics = getattr(batch, 'metrics', None)
     # Replace only a missing or previously demonstrated incorrect file.
     # Interrupted files may remain partial; resume always verifies their full hash.
     with source.open('rb', buffering=0) as rf, target.open('wb', buffering=0) as wf:
@@ -557,7 +797,8 @@ def copy_file(source, target, size, guard, batch, tick):
         def flush_current():
             nonlocal flushed
             batch.check_mount()
-            os.fdatasync(wf.fileno())
+            with metrics.sync() if metrics else contextlib.nullcontext():
+                os.fdatasync(wf.fileno())
             if done > flushed:
                 advise(wf, flushed, done - flushed)
                 advise(rf, flushed, done - flushed)
@@ -570,6 +811,8 @@ def copy_file(source, target, size, guard, batch, tick):
                 if not n:
                     fail(f'Écriture incomplète : {target.name}')
                 view = view[n:]
+                if metrics:
+                    metrics.counts['written_bytes'] += n
             done += len(data)
             if done - flushed >= CACHE_WINDOW:
                 flush_current()
@@ -589,7 +832,7 @@ def expected_tree(dirs, files):
             {p.as_posix().casefold() for p, _ in files})
 
 
-def check_tree(dst, dirs, files, require_all, guard=None):
+def check_tree(dst, dirs, files, require_all, guard=None, metrics=None):
     want_dirs, want_files = expected_tree(dirs, files)
     got_dirs, got_files = set(), set()
     for parent, names, filenames in os.walk(dst, onerror=lambda e: fail(str(e))):
@@ -600,24 +843,33 @@ def check_tree(dst, dirs, files, require_all, guard=None):
             p = Path(parent) / name
             rel = p.relative_to(dst).as_posix().casefold()
             if p.is_symlink() or not (p.is_dir() if is_dir else p.is_file()):
+                if metrics:
+                    metrics.counts['extra_entries_observed'] += 1
                 fail(f'Entrée inattendue : {p.relative_to(dst)}')
             if rel not in want or rel in result:
+                if metrics:
+                    metrics.counts['extra_entries_observed'] += 1
                 fail(f'Entrée supplémentaire ou conflit de nom : {p.relative_to(dst)}. Rien ne sera supprimé automatiquement.')
             result.add(rel)
     if require_all and (got_dirs != want_dirs or got_files != want_files):
+        if metrics:
+            metrics.counts['missing_files_observed'] += len(want_files - got_files)
+            metrics.counts['missing_dirs_observed'] += len(want_dirs - got_dirs)
         missing = sorted((want_dirs - got_dirs) | (want_files - got_files))
         fail(f'Entrées manquantes : {", ".join(missing[:5])} ({len(missing)})')
 
 
 def stage_copy(src, dst, dirs, files, guard, report, batch, resume):
+    metrics = report.metrics
     total = sum(size for _, size in files)
     planned = []
     retained = 0
     kept_bytes = 0
     # Keep unmatched files, including truncated files, in a copy plan.
     if resume:
+        metrics.switch('resume_check')
         report.emit(2, 0, 'Contrôle de la structure de la clé existante.', force=True)
-        check_tree(dst, dirs, files, False, guard)
+        check_tree(dst, dirs, files, False, guard, metrics)
         candidates = []
         for rel, size in files:
             guard.check()
@@ -626,6 +878,8 @@ def stage_copy(src, dst, dirs, files, guard, report, batch, resume):
                 candidates.append((rel, size))
             else:
                 planned.append((rel, size))
+                key = 'resume_divergent_files' if t.exists() else 'resume_missing_files'
+                metrics.counts[key] += 1
         check_total = 2 * sum(size for _, size in candidates)
         checked = 0
         checked_files = 0
@@ -646,13 +900,18 @@ def stage_copy(src, dst, dirs, files, guard, report, batch, resume):
             if digest_file(src / rel, size, guard, checking) == digest_file(dst / rel, size, guard, checking):
                 retained += 1
                 kept_bytes += size
+                metrics.counts.update(retained_files=retained, retained_bytes=kept_bytes)
             else:
                 planned.append((rel, size))
+                metrics.counts['resume_divergent_files'] += 1
             checked_files += 1
             checking(0)
         report.emit(2, 50, f'Contrôle terminé : {retained} fichiers conservés, {len(planned)} à copier.', force=True)
     else:
         planned = list(files)
+    metrics.switch('copy_prepare')
+    metrics.metadata['planned_files'] = len(planned)
+    metrics.metadata['planned_bytes'] = sum(size for _, size in planned)
     for rel in dirs:
         guard.check()
         (dst / rel).mkdir(exist_ok=True)
@@ -672,6 +931,7 @@ def stage_copy(src, dst, dirs, files, guard, report, batch, resume):
         fail('Espace libre insuffisant pour les fichiers restant à copier.')
     base, weight = (50, 50) if resume else (0, 100)
     written = copied = 0
+    metrics.switch('copy')
     start = time.monotonic()
     last_time, last_written, instant = start, 0, 0.0
     report.emit(2, base, f'Copie de {len(planned)} fichiers ; {gib(write_total)} à écrire.', force=True)
@@ -697,20 +957,33 @@ def stage_copy(src, dst, dirs, files, guard, report, batch, resume):
         guard.check(batch.flush)
         copy_file(src / rel, dst / rel, size, guard, batch, show)
         copied += 1
+        metrics.counts['copied_files'] = copied
         show()
     report.emit(2, 99, 'Synchronisation finale des écritures…', force=True)
-    batch.flush()
+    before_sync = metrics.sync_seconds
+    try:
+        batch.flush()
+    except BaseException:
+        metrics.final_sync_success = False
+        raise
+    else:
+        metrics.final_sync_success = True
+    finally:
+        metrics.final_sync_seconds = max(0.0, metrics.sync_seconds - before_sync)
+    metrics.switch('verification_prepare')
     report.emit(2, 100, f'Copie terminée : {copied} copiés, {retained} conservés ; {gib(written)} écrits.',
                 force=True, total=total, done=total, written=written, copied=copied, retained=retained)
 
 
 def stage_verify(src, dst, dirs, files, guard, report):
+    metrics = report.metrics
+    metrics.switch('verify')
     total = sum(size for _, size in files)
     checked = 0
     count = 0
     started = time.monotonic()
     report.emit(3, 0, 'Vérification indépendante SHA-256 : source et clé.', force=True)
-    check_tree(dst, dirs, files, True, guard)
+    check_tree(dst, dirs, files, True, guard, metrics)
 
     def tick(n):
         nonlocal checked
@@ -724,10 +997,19 @@ def stage_verify(src, dst, dirs, files, guard, report):
         guard.check()
         a, b = src / rel, dst / rel
         if b.stat().st_size != size:
+            metrics.counts['divergent_files_observed'] += 1
             fail(f'Taille incorrecte : {rel}')
-        if digest_file(a, size, guard, tick) != digest_file(b, size, guard, tick):
+        def read_source(n):
+            metrics.counts['source_read_bytes'] += n
+        def read_target(n):
+            metrics.counts['target_read_bytes'] += n
+        if digest_file(a, size, guard, tick, read_source) != digest_file(b, size, guard, tick, read_target):
+            metrics.counts['divergent_files_observed'] += 1
             fail(f'Empreinte SHA-256 différente : {rel}')
         count += 1
+        metrics.counts['verified_files'] = count
+        metrics.counts['verified_bytes'] += size
+    metrics.switch('unmount_final')
     report.emit(3, 99, f'{count} fichiers identiques ; démontage final.', force=True, verified=count)
 
 
@@ -814,7 +1096,14 @@ def ensure_selected(config):
 
 def perform(job, config, report, guard):
     mode = config['mode']
+    metrics = report.metrics
     disk, selected, user = ensure_selected(config)
+    metrics.metadata['support'] = support_metadata(disk)
+    speed = metrics.metadata['support'].get('negotiated_mbps')
+    if speed is None:
+        metrics.metadata['warnings'] = ['Vitesse USB négociée non disponible.']
+    elif speed <= 480:
+        metrics.metadata['warnings'] = ['Liaison USB 2.0 ou inférieure : vérifier le port, le câble et le support ; ne prouve pas la capacité maximale du port.']
     expected = config['disk']
     dev = disk['path']
     iso = Path(config['iso'])
@@ -826,6 +1115,7 @@ def perform(job, config, report, guard):
     iso_size = config['iso_identity'][2]
     hashed = 0
     started = time.monotonic()
+    metrics.switch('iso_hash')
     report.emit(1, 0, 'Empreinte SHA-256 de l’image ISO (avant toute écriture USB).', force=True)
 
     def hashing(n):
@@ -841,13 +1131,16 @@ def perform(job, config, report, guard):
     if config.get('expected_sha256') and fingerprint != config['expected_sha256']:
         fail('L’empreinte SHA-256 de l’ISO diffère de celle de la tâche interrompue. Aucune écriture USB.')
     cp['iso_sha256'] = fingerprint
+    metrics.metadata['iso_sha256'] = fingerprint
     checkpoint_save(job, cp, config['gid'])
+    metrics.switch('inventory')
     report.emit(1, 9, 'Empreinte ISO enregistrée ; montage en lecture seule.', force=True)
     cmd('mount', '-o', 'loop,ro,nosuid,nodev,noexec', iso, src)
     report.emit(1, 10, 'Inventaire et contrôle FAT32 / UEFI.', force=True)
     dirs, files = inventory(src, guard, lambda n, d: report.emit(
         1, 10, f'Inventaire : {n} fichiers, {d} dossiers recensés.'))
     total = sum(size for _, size in files)
+    metrics.metadata.update(logical_bytes=total, file_count=len(files), directory_count=len(dirs))
     memory = meminfo()
     report.emit(1, 20, f'{len(files)} fichiers ; {gib(total)} de données ; SWAP total {gib(memory.get("SwapTotal", 0))}.',
                 force=True, total=total, files=len(files))
@@ -855,6 +1148,7 @@ def perform(job, config, report, guard):
         fail('Capacité USB insuffisante (marge FAT32 comprise).')
     label = volume_label(src, files, iso)
     boot = next(src / rel for rel, _ in files if rel.as_posix().casefold() == 'sources/boot.wim')
+    metrics.switch('winpe')
     report.emit(1, 25, 'Contrôle WinPE (boot.wim).', force=True)
     run_wim_verify(boot, job, guard)
     guard.check(force=True)
@@ -865,6 +1159,7 @@ def perform(job, config, report, guard):
             fail('Reprise / vérification : la partition existante doit être FAT32.')
         if (p.get('label') or '').upper() != label.upper():
             fail(f'Étiquette USB différente : attendu {label}, trouvé {p.get("label")}. Aucun changement.')
+    metrics.switch('unmount_initial')
     report.emit(1, 40, 'Démontage des volumes USB.', force=True)
     unmount_user_volumes(disk)
     disk = current_disk(expected, user)
@@ -872,6 +1167,7 @@ def perform(job, config, report, guard):
         fail('Un volume USB est encore monté.')
     guard.cancel()
     if mode == 'create':
+        metrics.switch('partition')
         report.emit(1, 50, 'Création GPT / EFI (effacement confirmé).', force=True)
         source_not_on_target(iso, disk)
         disk = current_disk(expected, user)
@@ -898,6 +1194,7 @@ def perform(job, config, report, guard):
             fail('Remontage automatique de la partition.')
         part = partition(disk)['path']
         guard.cancel()
+        metrics.switch('format')
         report.emit(1, 75, 'Formatage FAT32.', force=True)
         disk = current_disk(expected, user)
         if any(mounts(n) for n in walk(disk)):
@@ -914,6 +1211,7 @@ def perform(job, config, report, guard):
     else:
         p = partition(disk, selected['path'])
         part = p['path']
+    metrics.switch('mount')
     if p.get('fstype') != 'vfat':
         fail('Système de fichiers FAT non détecté.')
     # FAT32 is required, not just FAT16: boot sector BPB RootEntCnt=0 and FATSz16=0.
@@ -932,6 +1230,7 @@ def perform(job, config, report, guard):
         fail('UUID FAT ou PARTUUID GPT introuvable.')
     if (p.get('label') or '').upper() != label.upper():
         fail('Étiquette inattendue après préparation de la clé.')
+    metrics.metadata['filesystem'] = 'FAT32'
     cp['target'] = {'uuid': part_uuid, 'partuuid': p['partuuid'],
                     'label': label, 'path': part}
     checkpoint_save(job, cp, config['gid'])
@@ -957,7 +1256,7 @@ def perform(job, config, report, guard):
         fail('Capacité FAT32 insuffisante après formatage.')
     report.emit(1, 100, f'Partition GPT / FAT32 prête ({label}).', force=True)
     if mode != 'verify':
-        stage_copy(src, dst, dirs, files, guard, report, FlushBatch(dst, mount_check), mode == 'resume')
+        stage_copy(src, dst, dirs, files, guard, report, FlushBatch(dst, mount_check, metrics), mode == 'resume')
         cp['copy_complete'] = True
         checkpoint_save(job, cp, config['gid'])
         guard.cancel()
@@ -976,6 +1275,7 @@ def perform(job, config, report, guard):
         mount_check()
         guard.mount_check = mount_check
     else:
+        metrics.metadata.update(planned_files=0, planned_bytes=0)
         report.emit(2, 100, 'Mode vérification : aucune copie.', force=True)
     report.emit(3, 0, 'Vérification SHA-256 après purge des buffers bloc et montage en lecture seule.',
                 force=True, verification_method='Démontage normal, blockdev --flushbufs, montage ro, SHA-256 par fichier ; lecture tamponnée, fadvise best-effort ; cache interne du support non garanti.',
@@ -983,6 +1283,7 @@ def perform(job, config, report, guard):
     stage_verify(src, dst, dirs, files, guard, report)
     if source_identity(iso) != config['iso_identity']:
         fail('L’ISO a changé pendant le traitement.')
+    report.state['integrity'] = 'verified'
     guard.cancel()
     mount_check()
     guard.mount_check = None
@@ -1231,6 +1532,7 @@ def service_worker(job):
         fail('Service système root requis.')
     config = read_json(job / 'config.json')
     report = Reporter(job, config)
+    report.begin_session(config)
     guard = Guard(job, report)
     global stop_requested
 
@@ -1251,12 +1553,17 @@ def service_worker(job):
     except Exception as exc:
         status, message = 'error', str(exc)
     finally:
+        if report.metrics:
+            report.metrics.switch('cleanup')
         errors = unmount_owned(job)
+        report.state['cleanup_unmount_ok'] = not errors
         if errors:
             status = 'error'
             message += ' Démontage incomplet : ' + '; '.join(errors)
         removal = {'status': 'not_confirmed', 'message': 'Opération non terminée avec succès ; utilisez le bouton d’éjection après contrôle.'}
         if status == 'success' and not stop_requested and not (job / 'cancel').exists():
+            if report.metrics:
+                report.metrics.switch('eject')
             def announce(text):
                 report.emit(3, 99, text, force=True, removal={'status': 'running'})
             try:
@@ -1739,6 +2046,9 @@ def gui_main(abnormal, log_event):
     reports_info.set_line_wrap(True)
     reports_info.set_selectable(True)
     reports_row.pack_start(open_folder, False, False, 0)
+    summary_button = Gtk.Button(label='Bilan de la tâche')
+    summary_button.set_sensitive(False)
+    reports_row.pack_start(summary_button, False, False, 0)
     reports_row.pack_start(reports_info, True, True, 0)
     box.pack_start(reports_row, False, False, 0)
     report_sync_busy = False
@@ -1935,6 +2245,32 @@ def gui_main(abnormal, log_event):
                 buffer.get_text(buffer.get_start_iter(), buffer.get_end_iter(), True), -1)
         d.destroy()
 
+    def show_summary(*_):
+        try:
+            job = latest_job(uid)
+            if not job:
+                return
+            state = read_json(job / 'state.json')
+            state['status'] = recovery_status(state, unit_state(state['unit']))
+            text = task_summary(state)
+        except Exception as exc:
+            dialog('Bilan indisponible', str(exc), Gtk.MessageType.WARNING)
+            return
+        d = Gtk.Dialog(title='Bilan technique de la dernière tâche', transient_for=window, modal=True)
+        d.add_button('Copier le bilan', 1)
+        d.add_button('Fermer', Gtk.ResponseType.CLOSE)
+        d.set_default_size(850, 600)
+        scroll = Gtk.ScrolledWindow()
+        view = Gtk.TextView(editable=False, cursor_visible=False, monospace=True, wrap_mode=Gtk.WrapMode.WORD_CHAR)
+        view.get_buffer().set_text(text)
+        scroll.add(view)
+        d.get_content_area().pack_start(scroll, True, True, 0)
+        d.show_all()
+        while d.run() == 1:
+            from gi.repository import Gdk
+            Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD).set_text(text, -1)
+        d.destroy()
+
     def offer_recovery(automatic=False):
         try:
             job = latest_job(uid)
@@ -2022,6 +2358,17 @@ def gui_main(abnormal, log_event):
                     text += '\nService arrêté sans résultat final. ' + ('Reprise proposée.' if can_recover else 'Aucun point de reprise sûr.')
                 if abnormal and busy:
                     text += '\nFermeture anormale de l’interface détectée ; reconnexion au service.'
+                if not busy and s.get('metrics'):
+                    m = s['metrics']
+                    c = m['counts']
+                    def short_rate(value):
+                        return 'n/a' if value is None else f'{value/1e6:.2f} Mo/s'
+                    text += (f"\nBilan : {m['elapsed_seconds']:.1f} s ; {c['copied_files']} copiés, "
+                             f"{c['retained_files']} conservés, {c['verified_files']} vérifiés.\n"
+                             f"Copie : {short_rate(m['copy_logical_bytes_per_second'])} ; "
+                             f"vérification logique : {short_rate(m['verified_logical_bytes_per_second'])}.")
+                    if m.get('ended') is None:
+                        text += ' Mesures partielles (dernier état enregistré).'
                 for b, value in zip(bars, s['bars']):
                     b.set_fraction(value / 100)
                     b.set_text(f'{value} %')
@@ -2046,6 +2393,7 @@ def gui_main(abnormal, log_event):
         eject_button.set_sensitive(ready and not busy and not launching)
         recover_button.set_sensitive(ready and can_recover and not launching)
         journal_button.set_sensitive(has_job and not launching and (ready or busy))
+        summary_button.set_sensitive(has_job and not launching and (ready or busy))
         diagnostics_button.set_sensitive(ready and not launching)
         ports_button.set_sensitive(ready and not busy and not launching)
         benchmark_button.set_sensitive(ready and not busy and not launching)
@@ -2388,6 +2736,7 @@ def gui_main(abnormal, log_event):
     clean.connect('clicked', lambda *_: invoke(['--cleanup']))
     recover_button.connect('clicked', lambda *_: offer_recovery())
     journal_button.connect('clicked', lambda *_: show_journal(latest_job(uid)) if latest_job(uid) else None)
+    summary_button.connect('clicked', show_summary)
     def close_window(*_):
         if launching or update_flow.phase in ('installing', 'restart', 'repair'):
             dialog('Action en cours', 'Attends la réponse de systemd ou de la demande d’autorisation avant de fermer.')
@@ -2429,6 +2778,7 @@ def self_test():
         def __init__(self):
             self.state = {'phase': 2, 'percent': 0, 'message': ''}
             self.events = []
+            self.metrics = SessionMetrics()
 
         def emit(self, phase, percent, message, **kw):
             self.state.update(phase=phase, percent=percent, message=message, **kw)
@@ -2465,6 +2815,7 @@ def self_test():
             self.guard = Mock()
             self.report = Report()
             self.batch = Batch()
+            self.batch.metrics = self.report.metrics
 
         @staticmethod
         def put(root, rel, data):
@@ -2479,6 +2830,148 @@ def self_test():
 
         def verify(self):
             stage_verify(self.src, self.dst, self.dirs, self.files, self.guard, self.report)
+
+        def test_metrics_exact_create_and_verify(self):
+            self.copy()
+            self.verify()
+            self.report.metrics.finish()
+            m = self.report.metrics.snapshot()
+            total = sum(size for _, size in self.files)
+            self.assertEqual(m['counts']['written_bytes'], total)
+            self.assertEqual(m['counts']['copied_files'], len(self.files))
+            self.assertEqual(m['counts']['verified_bytes'], total)
+            self.assertEqual(m['counts']['source_read_bytes'], total)
+            self.assertEqual(m['counts']['target_read_bytes'], total)
+            self.assertEqual(m['counts']['verified_files'], len(self.files))
+            self.assertTrue(m['final_sync_success'])
+            self.assertIsNotNone(m['final_sync_seconds'])
+            self.assertIsNotNone(m['ended'])
+            self.assertAlmostEqual(sum(m['phases_seconds'].values()), m['elapsed_seconds'])
+
+        def test_metrics_resume_counts(self):
+            self.put(self.dst, 'SMS/valid.dat', b'valid')
+            self.put(self.dst, 'SMS/corrupt.dat', b'XXXXX')
+            self.put(self.dst, 'SMS/partial.dat', b'partial')
+            self.copy(True)
+            m = self.report.metrics.snapshot()
+            c = m['counts']
+            self.assertEqual(c['retained_bytes'], 5)
+            self.assertEqual(c['retained_files'], 1)
+            self.assertEqual(c['resume_divergent_files'], 2)
+            self.assertEqual(c['resume_missing_files'], len(self.files)-3)
+            self.assertEqual(c['written_bytes'], sum(n for _, n in self.files)-5)
+            self.assertEqual(m['metadata']['planned_files'], len(self.files)-1)
+
+        def test_metrics_monotonic_and_sync_subset(self):
+            clock = [0.0]; wall = [1000.0]
+            m = SessionMetrics(lambda: clock[0], lambda: wall[0])
+            clock[0] = 4; m.switch('copy')
+            clock[0] = 5
+            with m.sync():
+                clock[0] = 7
+            clock[0] = 10
+            m.counts['written_bytes'] = 600
+            m.switch('verify')
+            clock[0] = 12
+            m.counts['verified_bytes'] = 600
+            wall[0] = 900
+            m.finish()
+            clock[0] = 99
+            a = m.snapshot()
+            self.assertEqual(a['elapsed_seconds'], 12)
+            self.assertEqual(a['phases_seconds']['copy'], 6)
+            self.assertEqual(a['sync_seconds'], 2)
+            self.assertEqual(a['copy_excluding_sync_seconds'], 4)
+            self.assertEqual(a['copy_logical_bytes_per_second'], 100)
+            self.assertEqual(a['verified_logical_bytes_per_second'], 300)
+            self.assertEqual(a['ended'], 900)
+            self.assertEqual(sum(a['phases_seconds'].values()), 12)
+
+        def test_metrics_sync_failure_observed(self):
+            m = SessionMetrics()
+            batch = FlushBatch(self.dst, metrics=m)
+            with patch.object(module, 'cmd', side_effect=RuntimeError('sync failed')):
+                with self.assertRaisesRegex(RuntimeError, 'sync failed'):
+                    batch.flush()
+            self.assertEqual(m.snapshot()['sync_calls'], 1)
+            self.assertEqual(m.snapshot()['sync_failures'], 1)
+
+        def test_metrics_missing_and_divergent_observed(self):
+            self.copy()
+            target = self.dst / 'SMS/valid.dat'
+            target.unlink()
+            with self.assertRaisesRegex(RuntimeError, 'manquantes'):
+                self.verify()
+            self.assertEqual(self.report.metrics.counts['missing_files_observed'], 1)
+            self.put(self.dst, 'SMS/valid.dat', b'XXXXX')
+            with self.assertRaisesRegex(RuntimeError, 'SHA-256'):
+                self.verify()
+            self.assertEqual(self.report.metrics.counts['divergent_files_observed'], 1)
+
+        def test_metrics_partial_write_count(self):
+            source = self.src / 'large.bin'
+            source.write_bytes(b'X' * (2 * CHUNK))
+            guard = Mock()
+            guard.check.side_effect = Cancelled('annulé')
+            with self.assertRaises(Cancelled):
+                copy_file(source, self.dst/'partial.bin', 2*CHUNK, guard, self.batch, lambda n: None)
+            self.assertEqual(self.report.metrics.counts['written_bytes'], CHUNK)
+            self.assertEqual(self.report.metrics.counts['copied_files'], 0)
+
+        def test_metrics_verify_read_counts_on_cancellation(self):
+            source = self.src/'SMS/valid.dat'
+            guard = Mock(); guard.check.side_effect = Cancelled('annulé')
+            reads = []
+            with self.assertRaises(Cancelled):
+                digest_file(source, 5, guard, read_count=reads.append)
+            self.assertEqual(reads, [5])
+
+        def test_metrics_previous_chain_partial(self):
+            a = self.root / ('a'*32); a.mkdir()
+            b = self.root / ('b'*32); b.mkdir()
+            c = self.root / ('c'*32); c.mkdir()
+            (a/'state.json').write_text(json.dumps({'status':'error'}))
+            (b/'state.json').write_text(json.dumps({'previous_job':a.name,'metrics':{
+                'schema':1,'elapsed_seconds':12.5,'counts':{'written_bytes':120},'ended':None}}))
+            m = previous_metrics(c, {'previous_job':b.name})
+            self.assertEqual(m['attempts'], 2)
+            self.assertEqual(m['measured_attempts'], 1)
+            self.assertEqual(m['seconds'], 12.5)
+            self.assertEqual(m['written_bytes'], 120)
+            self.assertFalse(m['complete'])
+
+        def test_metrics_previous_cycle_refused(self):
+            a = self.root/('a'*32); a.mkdir()
+            (a/'state.json').write_text(json.dumps({'previous_job':a.name}))
+            self.assertFalse(previous_metrics(self.root/('b'*32), {'previous_job':a.name})['complete'])
+
+        def test_metrics_summary_no_fabricated_rates(self):
+            m = SessionMetrics()
+            s = {'metrics':m.snapshot(), 'status':'interrupted', 'mode':'verify'}
+            text = task_summary(s)
+            self.assertIn('Non applicable', text)
+            self.assertIn('Mesures provisoires', text)
+            self.assertIn('à tester sur la cible', text)
+            self.assertIn('indisponible', task_summary({}))
+
+        def test_metrics_reporter_durable_and_cleanup_preserves(self):
+            job = self.root/'job'; job.mkdir()
+            config = {'gid':os.getgid(),'unit':'a','mode':'create','iso':'a.iso',
+                      'iso_identity':[0,0,123,0],'disk':{'path':'/dev/test'}}
+            with patch.object(os,'fchown'):
+                r = Reporter(job,config)
+                r.begin_session(config)
+                r.metrics.counts['written_bytes'] = 123
+                r.emit(2, 20, 'copie', force=True)
+                mid = read_json(job/'state.json')
+                self.assertEqual(mid['metrics']['counts']['written_bytes'],123)
+                self.assertIsNone(mid['metrics']['ended'])
+                r.finish('error','erreur')
+                final = read_json(job/'state.json')
+                self.assertIsNotNone(final['metrics']['ended'])
+                cleanup = Reporter(job,config); cleanup.state = final
+                cleanup.finish('error','nettoyage')
+                self.assertEqual(read_json(job/'state.json')['metrics'], final['metrics'])
 
         def test_creation_et_verification(self):
             self.copy()

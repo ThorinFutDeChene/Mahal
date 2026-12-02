@@ -1,5 +1,5 @@
 Package: mahal
-Version: 2.0.0~rc3~dev7
+Version: 2.0.0~rc3~dev8
 Section: utils
 Priority: optional
 Architecture: all
@@ -21,4 +21,5 @@ Description: Windows and SCCM USB creator with read-only USB diagnostics
  Reports and journals are saved automatically in the user Documents/Mahal
  directory, with live progress and interrupted-operation reconciliation.
  Safe USB removal uses UDisks2 after identity and mount checks.
+ Creation reports include measured phase durations and logical byte counts.
  This is a development preview, not a general-purpose ISO writer.

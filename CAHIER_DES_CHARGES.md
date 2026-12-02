@@ -154,8 +154,8 @@ Afficher dans l'interface et les rapports :
 | 2.0.0-rc3-dev4 | Benchmark séquentiel | Publiée |
 | 2.0.0-rc3-dev5 | Archivage automatique | Publiée (code constaté sur `dev`) |
 | 2.0.0-rc3-dev6 | Retrait sécurisé, intégrité documentée, archivage complémentaire | Publiée (code constaté sur `dev`) — recette matérielle requise |
-| 2.0.0-rc3-dev7 | Parcours de mise à jour au démarrage | Développé — recette réelle requise |
-| 2.0.0-rc3-dev8 | Bilan final et chronométrage | À développer — priorité 1 |
+| 2.0.0-rc3-dev7 | Parcours de mise à jour au démarrage | Publiée — recette réelle requise |
+| 2.0.0-rc3-dev8 | Bilan final et chronométrage | Développé — priorité 1, recette réelle requise |
 | 2.0.0-rc3-dev9 | Surveillance bloc et noyau intégrée | À développer — priorité 1 |
 | 2.0.0-rc3-dev10 | Progression détaillée et graphique simple | À développer — priorité 2 |
 | 2.0.0-rc3-dev11 | Petits fichiers, latences, test prolongé | À développer — priorité 2 |

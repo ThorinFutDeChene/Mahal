@@ -2,7 +2,7 @@
 
 Logiciel de Thorinux Systems pour Ubuntu, développé en Python 3 / GTK 3.
 
-**État : développement 2.0.0-rc3-dev7.** Cette version précise le parcours de mise à jour au démarrage, en conservant le retrait sécurisé UDisks2, l’archivage et les autres modules précédents. La branche `main` est réservée aux versions stables après validation.
+**État : développement 2.0.0-rc3-dev8.** Cette version ajoute un bilan technique par tâche avec compteurs exacts et durées monotones. Elle conserve le parcours de mise à jour, le retrait sécurisé UDisks2, l’archivage et les autres modules précédents. La branche `main` est réservée aux versions stables après validation.
 
 ## Périmètre actuel
 
@@ -97,13 +97,21 @@ Le cahier des charges V2 est documenté dans `CAHIER_DES_CHARGES.md`. Mahal cré
 - Les quatre dossiers `Rapports`, `Journaux`, `Benchmarks` et `Historique` sont créés automatiquement. Les nouveaux rapports de benchmark vont dans `Benchmarks`, les autres dans `Rapports`. Un index JSON par opération dans `Historique` référence les rapports et journaux. Les anciens documents restent à leur emplacement ; les index des rapports existants sont complétés lorsqu'ils sont lisibles. Le journal intégré permet de copier le texte affiché dans le presse-papiers. Pas de sélection de destination.
 - **Limite de recette :** les tests automatisés simulent les réponses UDisks2, les montages et les retraits. Le bus système réel, GTK, Polkit et le comportement de la clé physique doivent être validés sous Ubuntu MATE. Aucun test de cette version n'a encore effectué une éjection réelle.
 
+## Bilan technique et chronométrage (RC3-dev8)
+
+- Le service indépendant mesure les phases avec `time.monotonic()` : précontrôles, SHA-256 ISO, inventaire, contrôle WinPE, démontage initial, partitionnement, formatage, montage, contrôle de reprise, plan de copie, copie, préparation de vérification, vérification, démontage final, nettoyage et éjection. Les durées de phase sont exclusives et incluent les pauses et attentes. Les appels `fdatasync` et `sync -f` sont chronométrés séparément comme sous-ensemble de la copie ; synchronisation finale identifiée. Aucun double comptage. Le temps hors synchronisations n'est pas un temps d'E/S pur. Les vidanges implicites du noyau lors du démontage sont dans la durée du démontage ou de préparation de vérification.
+- Compteurs d'octets acceptés en écriture (y compris les fichiers partiels, non preuve de persistance), fichiers intégralement copiés, conservés après contrôle SHA-256, vérifiés et volume logique conforme. Les lectures source et cible pendant la vérification finale sont comptées séparément. Les anomalies observées sont partielles lorsque le moteur s'arrête au premier défaut ; aucun changement de politique de copie ou de sécurité. Le débit logique de copie utilise la durée de la phase de copie avec ses synchronisations ; le débit logique de vérification utilise le volume conforme compté une seule fois, pas la somme des lectures source/cible. Ce ne sont pas des débits physiques USB.
+- Identification du support au lancement via lsblk/sysfs, SHA-256 et taille ISO, inventaire, noyau, BIOS si accessible, système de fichiers, vitesse négociée et avertissement de liaison lente. Les données manquantes sont indiquées comme indisponibles. L'intégrité, le démontage, l'éjection et l'amorçage restent distincts.
+- **Bilan de la tâche** : fenêtre consultable et copiable, résumé automatique à la fin de la tâche. Rapports TXT/JSON mis à jour avec les mesures et journal source séparé, sans choix de destination. Les tentatives précédentes liées par la reprise sont cumulées séparément, hors intervalle entre tentatives ; couverture partielle signalée pour les anciennes tâches ou mesures non terminées. Une tâche interrompue brutalement ne conserve que le dernier état persisté ; les anciens rapports sans mesures ne sont pas recalculés artificiellement.
+- Les mesures au niveau bloc, les événements noyau pendant la tâche et les graphiques en temps réel sont réservés aux lots suivants. Aucun changement de paramètres noyau, de cache global ou de SWAP.
+
 ## Installation sur Ubuntu MATE
 
 Télécharger le paquet et `SHA256SUMS.txt` depuis la publication GitHub, vérifier les empreintes des fichiers téléchargés puis :
 
 ```sh
 sha256sum --check SHA256SUMS.txt
-sudo apt install ./mahal_2.0.0-rc3-dev7_all.deb
+sudo apt install ./mahal_2.0.0-rc3-dev8_all.deb
 mahal --version
 mahal --self-test
 ```
@@ -116,7 +124,7 @@ Lancer ensuite **Mahal** depuis le menu des applications ou avec `mahal` (sans s
 bash build.sh
 ```
 
-La construction exécute les 151 tests unitaires sur fichiers temporaires et simulations (57 moteur, superviseurs et retrait, 15 diagnostic, 26 mise à jour et parcours de démarrage, 17 ports USB, 18 benchmark, 18 rapports) avant de générer le paquet dans `dist/`. Aucun disque USB n'est utilisé par ces tests. Le paquet est indépendant de l'architecture CPU, mais le média produit est destiné au démarrage UEFI x86-64.
+La construction exécute les 163 tests unitaires sur fichiers temporaires et simulations (68 moteur, superviseurs, retrait et mesures, 15 diagnostic, 26 mise à jour et parcours de démarrage, 17 ports USB, 18 benchmark, 19 rapports) avant de générer le paquet dans `dist/`. Aucun disque USB n'est utilisé par ces tests. Le paquet est indépendant de l'architecture CPU, mais le média produit est destiné au démarrage UEFI x86-64.
 
 ## Implantation
 

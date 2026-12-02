@@ -1,3 +1,10 @@
+## 2.0.0-rc3-dev8
+
+- Bilan de création/reprise/vérification : identité, empreinte ISO, volumes exacts, chronométrage monotone par phase et temps des synchronisations inclus dans la copie.
+- Statistiques de reprise et anomalies observées, débits logiques distincts des mesures bloc, cumul des tentatives liées avec couverture explicite.
+- Résumé automatique, bouton de bilan copiable, rapports texte et JSON continus ; anciennes tâches et points de reprise préservés.
+- 12 tests supplémentaires (163 au total). Recette matérielle et GTK nécessaire.
+
 ## 2.0.0-rc3-dev7
 
 - Parcours explicite au démarrage : aucune version ou réseau indisponible = utilisation de la version installée ; proposition avec choix « Utiliser la version installée » ou « Télécharger et installer ».
