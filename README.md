@@ -2,7 +2,7 @@
 
 Logiciel de Thorinux Systems pour Ubuntu, développé en Python 3 / GTK 3.
 
-**État : développement 2.0.0-rc3-dev5.** Cette version ajoute la gestion automatique des rapports et journaux à tous les modules USB, en conservant le benchmark séquentiel RC3-dev4, le test des ports RC3-dev3, le diagnostic RC3-dev1 et les mises à jour RC3-dev2. La branche `main` est réservée aux versions stables après validation.
+**État : développement 2.0.0-rc3-dev6.** Cette version ajoute le retrait sécurisé UDisks2, documente la méthode de vérification et complète l’archivage automatique, en conservant les modules précédents. La branche `main` est réservée aux versions stables après validation.
 
 ## Périmètre actuel
 
@@ -78,7 +78,7 @@ Le test ne certifie pas la capacité physique ni la fiabilité de toute la mémo
 
 ## Rapports et journaux automatiques (RC3-dev5)
 
-Le cahier des charges V2 est documenté dans `CAHIER_DES_CHARGES.md`. Mahal crée le dossier `Mahal` dans le dossier Documents configuré dans Ubuntu, puis ses sous-dossiers `Rapports` (TXT et JSON) et `Journaux` (LOG). Le bouton **Ouvrir le dossier Mahal** ouvre cet emplacement sans demander de chemin. Les fichiers utilisent la date, l'heure, le type d'opération, le modèle, le nom de l'ISO ou `sans-ISO`, et un identifiant unique. Les noms sont bornés et assainis ; le rapport conserve les informations d'origine.
+Le cahier des charges V2 est documenté dans `CAHIER_DES_CHARGES.md`. Mahal crée le dossier `Mahal` dans le dossier Documents configuré dans Ubuntu, puis ses sous-dossiers `Rapports` (TXT et JSON) et `Journaux` (LOG), complétés depuis la DEV6 par `Benchmarks` et `Historique`. Le bouton **Ouvrir le dossier Mahal** ouvre cet emplacement sans demander de chemin. Les fichiers utilisent la date, l'heure, le type d'opération, le modèle, le nom de l'ISO ou `sans-ISO`, et un identifiant unique. Les noms sont bornés et assainis ; le rapport conserve les informations d'origine.
 
 - Le service de création/reprise exporte ses états et journaux toutes les trois secondes avec les droits de l'utilisateur, même si la fenêtre est fermée ; le journal source reste dans le magasin système protégé. L'interface effectue également un rattrapage au lancement et vérifie périodiquement la dernière tâche. Une interruption détectée sans état final est déclarée interrompue, pas réussie.
 - Le diagnostic et les tests de port enregistrent automatiquement leurs résultats ; la cartographie nommée garde sa fonction distincte. Le benchmark journalise ses étapes pendant la lecture/écriture et conserve son résultat, y compris les échecs. Si l'interface ou le système s'arrête brutalement, les rapports utilisateurs non terminaux sont réconciliés au prochain lancement. Un fichier temporaire de benchmark peut subsister après un arrêt brutal, comme avant.
@@ -86,13 +86,22 @@ Le cahier des charges V2 est documenté dans `CAHIER_DES_CHARGES.md`. Mahal cré
 - Les rapports sont écrits sans root et ne sont jamais utilisés pour autoriser une opération privilégiée. En cas de dossier Documents inaccessible, un avertissement est affiché ; les états et journaux système restent disponibles. Les tests de création et de benchmark refusent un dossier Mahal situé sur le support sélectionné.
 - Les exports peuvent contenir des chemins locaux, des identifiants matériels et des noms d'ISO ; ils restent sur l'ordinateur et ne sont pas transmis à GitHub.
 
+## Retrait sécurisé et archivage complémentaire (RC3-dev6)
+
+- La confirmation de création, reprise ou vérification annonce une tentative de mise hors service automatique après réussite. Le service termine d'abord la vérification et les démontages normaux. Le retrait est séparé du résultat de l'intégrité et de l'amorçage. Tant que le retrait n'est pas confirmé, ne pas débrancher le support ; un démontage seul ne vaut pas une confirmation.
+- Le service vérifie l'identifiant d'instance `diskseq`, la topologie USB, les montages, les dépendances bloc, le SWAP, le lecteur UDisks2 et les lecteurs associés. Il refuse les périphériques composites ou multi-unités, une identité ambiguë, les montages résiduels et les lecteurs signalés système. La mise hors service utilise `org.freedesktop.UDisks2.Drive.PowerOff` via le bus système. La confirmation nécessite une réponse positive **et** la disparition de l'instance USB et bloc. Une erreur, un retrait prématuré, une absence de prise en charge ou un état indéterminé ne déclenche jamais une confirmation verte. Aucun démontage forcé, aucun arrêt manuel de hub. UDisks2 vérifie l'utilisation du lecteur et demande la synchronisation des caches ; cela ne certifie pas la mémoire flash. Voir [manuel UDisks2](https://storaged.org/doc/udisks2-api/latest/gdbus-org.freedesktop.UDisks2.Drive.html).
+- Bouton **Éjecter la clé USB** dans la fenêtre principale et raccourci depuis le benchmark et le test de ports. Sélection explicite du disque et confirmation ; Polkit et verrou commun avant tout démontage normal UDisks2. Le test des ports et le benchmark n'éjectent pas automatiquement le support. Les cas non pris en charge doivent être traités par le gestionnaire de volumes du système ; Mahal ne donne alors aucune autorisation de retrait. Après reconnexion, une nouvelle éjection est nécessaire, même si un ancien rapport indique un succès.
+- Le rapport indique la méthode de vérification, dont le démontage normal, `blockdev --flushbufs` sur la partition cible et le remontage en lecture seule. La vérification autonome effectue aussi ce contrôle avant lecture. Le SHA-256 est calculé fichier par fichier avec des lectures tamponnées et des indications `posix_fadvise` best-effort ; pas de vidage du cache global, ni de garantie sur les caches internes USB. Le résultat d'amorçage UEFI reste à tester.
+- Les quatre dossiers `Rapports`, `Journaux`, `Benchmarks` et `Historique` sont créés automatiquement. Les nouveaux rapports de benchmark vont dans `Benchmarks`, les autres dans `Rapports`. Un index JSON par opération dans `Historique` référence les rapports et journaux. Les anciens documents restent à leur emplacement ; les index des rapports existants sont complétés lorsqu'ils sont lisibles. Le journal intégré permet de copier le texte affiché dans le presse-papiers. Pas de sélection de destination.
+- **Limite de recette :** les tests automatisés simulent les réponses UDisks2, les montages et les retraits. Le bus système réel, GTK, Polkit et le comportement de la clé physique doivent être validés sous Ubuntu MATE. Aucun test de cette version n'a encore effectué une éjection réelle.
+
 ## Installation sur Ubuntu MATE
 
 Télécharger le paquet et `SHA256SUMS.txt` depuis la publication GitHub, vérifier les empreintes des fichiers téléchargés puis :
 
 ```sh
 sha256sum --check SHA256SUMS.txt
-sudo apt install ./mahal_2.0.0-rc3-dev5_all.deb
+sudo apt install ./mahal_2.0.0-rc3-dev6_all.deb
 mahal --version
 mahal --self-test
 ```
@@ -105,7 +114,7 @@ Lancer ensuite **Mahal** depuis le menu des applications ou avec `mahal` (sans s
 bash build.sh
 ```
 
-La construction exécute les 118 tests unitaires sur fichiers temporaires et simulations (37 moteur et superviseurs, 15 diagnostic, 17 mise à jour, 17 ports USB, 18 benchmark, 14 rapports) avant de générer le paquet dans `dist/`. Aucun disque USB n'est utilisé par ces tests. Le paquet est indépendant de l'architecture CPU, mais le média produit est destiné au démarrage UEFI x86-64.
+La construction exécute les 142 tests unitaires sur fichiers temporaires et simulations (57 moteur, superviseurs et retrait, 15 diagnostic, 17 mise à jour, 17 ports USB, 18 benchmark, 18 rapports) avant de générer le paquet dans `dist/`. Aucun disque USB n'est utilisé par ces tests. Le paquet est indépendant de l'architecture CPU, mais le média produit est destiné au démarrage UEFI x86-64.
 
 ## Implantation
 

@@ -283,6 +283,7 @@ def show_dialog(parent, reports):
     gi.require_version('Gtk', '3.0')
     from gi.repository import Gtk, GLib
     dialog = Gtk.Dialog(title='Mahal — Tester les ports USB', transient_for=parent, modal=True)
+    dialog.add_button('Éjecter la clé USB', 1)
     dialog.add_button('Fermer', Gtk.ResponseType.CLOSE)
     dialog.set_default_size(850, 620)
     box = dialog.get_content_area()
@@ -479,13 +480,14 @@ def show_dialog(parent, reports):
     timer = GLib.timeout_add(700, poll)
     dialog.show_all()
     try:
-        dialog.run()
+        response = dialog.run()
     finally:
         GLib.source_remove(timer)
         try:
             end_guided('Fenêtre fermée avant la détection.', 'cancelled')
         finally:
             dialog.destroy()
+    return response == 1
 
 
 def self_test():

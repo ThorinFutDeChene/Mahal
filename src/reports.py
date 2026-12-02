@@ -48,7 +48,7 @@ def state_root():
 def ensure_folders(root=None):
     require_user()
     root = Path(root) if root is not None else documents_root()
-    for path in (root, root / 'Rapports', root / 'Journaux'):
+    for path in (root, root / 'Rapports', root / 'Journaux', root / 'Benchmarks', root / 'Historique'):
         path.mkdir(mode=0o700, parents=True, exist_ok=True)
     return root
 
@@ -119,8 +119,13 @@ class Operation:
             if isinstance(name, str) and name.endswith('_' + self.ident) and Path(name).name == name:
                 self.name = name
         self.log = self.root / 'Journaux' / (self.name + '.log')
-        self.report = self.root / 'Rapports' / (self.name + '.txt')
-        self.json = self.root / 'Rapports' / (self.name + '.json')
+        # Preserve old benchmark reports in place. New benchmark documents have their own directory.
+        folder = self.root / 'Rapports'
+        if kind.startswith('benchmark') and not any((folder / (self.name + suffix)).exists() for suffix in ('.txt', '.json')):
+            folder = self.root / 'Benchmarks'
+        self.report = folder / (self.name + '.txt')
+        self.json = folder / (self.name + '.json')
+        self.history = self.root / 'Historique' / (self.name + '.json')
         self.lock = self.index / (self.ident + '.lock')
         self.initial = dict(schema=1, id=self.ident, name=self.name, kind=kind, model=model or 'USB', iso=iso or None,
                             started=self.started, status='queued', message='Opération préparée.',
@@ -151,6 +156,11 @@ class Operation:
         atomic_text(self.report, '\n'.join(lines) + '\n')
         if record.get('engine') and isinstance(detail, dict) and detail.get('source_journal'):
             atomic_text(self.log.with_name(self.log.stem + '_service.log'), detail['source_journal'])
+        # One small, atomic history index per operation (relative document paths).
+        index_entry = {k: public.get(k) for k in ('id', 'kind', 'model', 'iso', 'started', 'updated', 'status', 'message')}
+        index_entry.update(report=str(self.report.relative_to(self.root)), data=str(self.json.relative_to(self.root)),
+                           journal=str(self.log.relative_to(self.root)))
+        atomic_text(self.history, json.dumps(index_entry, ensure_ascii=False, indent=2) + '\n')
         atomic_text(self.record, json.dumps(record, ensure_ascii=False, indent=2) + '\n')
 
     def event(self, message, status='running', detail=None, *, engine=False, key=None, source_updated=None):
@@ -161,6 +171,8 @@ class Operation:
             if engine and source_updated is not None and record.get('source_updated', 0) > source_updated:
                 return self.report
             if key is not None and record.get('last_engine_key') == key and all(p.exists() for p in (self.report, self.json, self.log)):
+                if not self.history.exists():
+                    self._write(record, record.get('detail'))
                 return self.report
             if not engine and record['status'] in TERMINAL and self.record.exists():
                 return self.report
@@ -190,7 +202,13 @@ def reconcile_user(root=None, index=None, alive=process_token):
     for path in index.glob('*.json'):
         try:
             r = read_json(path)
-            if r.get('engine') or r['status'] in TERMINAL:
+            if r.get('engine'):
+                continue
+            if r['status'] in TERMINAL:
+                op = from_record(r, root, index)
+                with op._locked():
+                    if not op.history.exists() and op.report.exists() and op.json.exists():
+                        op._write(op._load(), r.get('detail'))
                 continue
             if not r.get('process_token') or alive(r['pid']) != r['process_token']:
                 from_record(r, root, index).event('Processus arrêté avant la fin ; résultat non confirmé.', 'interrupted')
@@ -271,6 +289,29 @@ def self_test():
             p.start(); self.addCleanup(p.stop)
         def op(self, kind='diagnostic', model='Clé / test', iso=None, **kw):
             return Operation(kind, model, iso, root=self.root, index=self.index, **kw)
+        def test_automatic_all_folders(self):
+            ensure_folders(self.root)
+            self.assertTrue(all((self.root / name).is_dir() for name in ('Rapports','Journaux','Benchmarks','Historique')))
+        def test_benchmark_and_history(self):
+            op = self.op('benchmark-sequentiel')
+            op.event('début'); op.event('fin', 'success')
+            self.assertEqual(op.report.parent, self.root/'Benchmarks')
+            row = read_json(op.history)
+            self.assertEqual(row['status'], 'success')
+            self.assertEqual(self.root/row['report'], op.report)
+            self.assertFalse(list((self.root/'Rapports').glob('*.txt')))
+        def test_existing_benchmark_not_moved(self):
+            op = self.op('benchmark-sequentiel')
+            old = self.root/'Rapports'/op.report.name
+            old.write_text('historique')
+            again = self.op('benchmark-sequentiel', ident=op.ident, started=op.started)
+            self.assertEqual(again.report, old)
+        def test_rebuild_history_no_duplicate(self):
+            op = self.op(); op.event('fin', 'success')
+            op.history.unlink()
+            self.assertEqual(reconcile_user(self.root, self.index), [])
+            self.assertEqual(len(op.log.read_text().splitlines()), 1)
+            self.assertEqual(read_json(op.history)['status'], 'success')
         def test_paths_and_names(self):
             op = self.op('creation', '../../Clé USB', '../Windows.iso')
             op.event('début')

@@ -417,6 +417,7 @@ def show_dialog(parent, payload, executable, reports):
     from gi.repository import Gtk, GLib
     dialog = Gtk.Dialog(title='Mahal — Benchmark séquentiel USB', transient_for=parent, modal=True)
     dialog.set_default_size(710, 430)
+    dialog.add_button('Éjecter la clé USB', 1)
     dialog.add_button('Fermer', Gtk.ResponseType.CLOSE)
     area = dialog.get_content_area()
     area.set_spacing(12)
@@ -458,6 +459,7 @@ def show_dialog(parent, payload, executable, reports):
         size.set_sensitive(not state['busy'])
         cancel.set_sensitive(state['busy'] and not state['stop'])
         dialog.set_response_sensitive(Gtk.ResponseType.CLOSE, not state['busy'])
+        dialog.set_response_sensitive(1, not state['busy'])
 
     def event(data):
         phase = data['phase']
@@ -584,10 +586,11 @@ def show_dialog(parent, payload, executable, reports):
     sensitivity()
     dialog.show_all()
     while True:
-        dialog.run()
+        response = dialog.run()
         if not state['busy']:
             break
     dialog.destroy()
+    return response == 1
 
 
 def self_test():

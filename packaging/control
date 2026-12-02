@@ -1,10 +1,10 @@
 Package: mahal
-Version: 2.0.0~rc3~dev5
+Version: 2.0.0~rc3~dev6
 Section: utils
 Priority: optional
 Architecture: all
 Maintainer: Thorinux Systems
-Depends: python3 (>= 3.8), python3-gi, gir1.2-gtk-3.0, pkexec | policykit-1, util-linux, mount, parted, udev, dosfstools, wimtools, systemd, coreutils, apt, dpkg, ca-certificates, xdg-utils, xdg-user-dirs
+Depends: python3 (>= 3.8), python3-gi, gir1.2-gtk-3.0, pkexec | policykit-1, util-linux, mount, parted, udev, dosfstools, wimtools, systemd, coreutils, apt, dpkg, ca-certificates, xdg-utils, xdg-user-dirs, udisks2
 Recommends: mate-polkit | policykit-1-gnome
 Homepage: https://github.com/ThorinFutDeChene/Mahal
 Description: Windows and SCCM USB creator with read-only USB diagnostics
@@ -20,4 +20,5 @@ Description: Windows and SCCM USB creator with read-only USB diagnostics
  synchronized writes and verified reads, and records local results.
  Reports and journals are saved automatically in the user Documents/Mahal
  directory, with live progress and interrupted-operation reconciliation.
+ Safe USB removal uses UDisks2 after identity and mount checks.
  This is a development preview, not a general-purpose ISO writer.

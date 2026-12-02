@@ -179,7 +179,7 @@ def volume_label(src, files, iso):
     return label or fallback
 
 
-VERSION = '2.0.0-rc3-dev5'
+VERSION = '2.0.0-rc3-dev6'
 # Keep the original root-owned job store and global lock for RC1/RC2 compatibility.
 # Changing it would hide earlier checkpoints and permit concurrent legacy workers.
 BASE = Path('/var/lib/thorinux-cle-usb-v2')
@@ -944,6 +944,12 @@ def perform(job, config, report, guard):
             fail('La destination USB a été déconnectée.')
 
     guard.cancel()
+    if mode == 'verify':
+        cmd('blockdev', '--flushbufs', part)
+        disk = current_disk(expected, user)
+        fresh = partition(disk, part)
+        if fresh.get('uuid') != part_uuid or fresh.get('partuuid') != cp['target']['partuuid'] or any(mounts(n) for n in walk(disk)):
+            fail('La partition a changé ou a été remontée automatiquement.')
     cmd('mount', '-o', ('ro' if mode == 'verify' else 'rw') + ',nosuid,nodev,noexec,umask=077', part, dst)
     mount_check()
     guard.mount_check = mount_check
@@ -962,11 +968,18 @@ def perform(job, config, report, guard):
         if p.get('uuid') != part_uuid or p.get('partuuid') != cp['target']['partuuid'] or any(mounts(n) for n in walk(disk)):
             fail('La partition a changé ou a été remontée automatiquement.')
         cmd('blockdev', '--flushbufs', part)
+        disk = current_disk(expected, user)
+        fresh = partition(disk, part)
+        if fresh.get('uuid') != part_uuid or fresh.get('partuuid') != cp['target']['partuuid'] or any(mounts(n) for n in walk(disk)):
+            fail('La partition a changé ou a été remontée automatiquement.')
         cmd('mount', '-o', 'ro,nosuid,nodev,noexec,umask=077', part, dst)
         mount_check()
         guard.mount_check = mount_check
     else:
         report.emit(2, 100, 'Mode vérification : aucune copie.', force=True)
+    report.emit(3, 0, 'Vérification SHA-256 après purge des buffers bloc et montage en lecture seule.',
+                force=True, verification_method='Démontage normal, blockdev --flushbufs, montage ro, SHA-256 par fichier ; lecture tamponnée, fadvise best-effort ; cache interne du support non garanti.',
+                iso_sha256=fingerprint)
     stage_verify(src, dst, dirs, files, guard, report)
     if source_identity(iso) != config['iso_identity']:
         fail('L’ISO a changé pendant le traitement.')
@@ -975,7 +988,8 @@ def perform(job, config, report, guard):
     guard.mount_check = None
     cmd('umount', '--', dst)
     cmd('umount', '--', src)
-    report.emit(3, 100, 'Vérification terminée ; volumes démontés.', force=True)
+    report.emit(3, 99, 'Vérification terminée ; volumes démontés. Retrait non encore confirmé.',
+                force=True, unmounted=True, integrity='verified', boot_validation='UEFI à tester')
 
 
 def report_watcher(job, config):
@@ -1004,6 +1018,212 @@ def finish_report_watcher(proc):
         except subprocess.TimeoutExpired:
             proc.terminate()
             print('Export non terminé ; rattrapage au prochain lancement.', flush=True)
+
+
+# UDisks2 PowerOff is distinct from a successful file verification. It can
+# deactivate all LUNs of a USB device, so refuse shared or ambiguous devices.
+UDISKS = 'org.freedesktop.UDisks2'
+BLOCK_IF = UDISKS + '.Block'
+DRIVE_IF = UDISKS + '.Drive'
+SAFE_REMOVE = 'Vous pouvez retirer la clé USB en toute sécurité.'
+UNSAFE_REMOVE = 'Ne retirez pas la clé USB — éjection non confirmée.'
+
+
+def usb_single_storage(disk, sys_block=Path('/sys/class/block')):
+    physical = (sys_block / disk['kname']).resolve(strict=True)
+    usb = None
+    for parent in physical.parents:
+        try:
+            if 'DEVTYPE=usb_device' in (parent / 'uevent').read_text().splitlines():
+                usb = parent
+                break
+        except FileNotFoundError:
+            continue
+    if usb is None:
+        fail('Périphérique USB physique non identifié.')
+    interfaces = [p for p in usb.iterdir() if (p / 'bInterfaceClass').is_file()]
+    if len(interfaces) != 1 or (interfaces[0] / 'bInterfaceClass').read_text().strip().lower() != '08':
+        fail('Périphérique USB composite, hub ou interfaces ambiguës : éjection refusée.')
+    disks_here = []
+    for node in sys_block.iterdir():
+        real = node.resolve(strict=True)
+        if usb in real.parents and not (real / 'partition').exists():
+            disks_here.append(real)
+    if disks_here != [physical]:
+        fail('Plusieurs unités bloc sur ce périphérique USB, ou identité ambiguë.')
+    return usb
+
+
+def udisks_target(objects, number):
+    blocks = [(path, data[BLOCK_IF]) for path, data in objects.items() if BLOCK_IF in data]
+    selected = [(path, b) for path, b in blocks if b.get('DeviceNumber') == number]
+    if len(selected) != 1:
+        fail('Périphérique bloc UDisks2 absent ou ambigu.')
+    path, block = selected[0]
+    drive_path = block.get('Drive')
+    drive = objects.get(drive_path, {}).get(DRIVE_IF, {})
+    if not drive.get('CanPowerOff') or drive.get('ConnectionBus') != 'usb':
+        fail('UDisks2 ne confirme pas la prise en charge du retrait de ce disque USB.')
+    if any(b.get('HintSystem', True) for _, b in blocks if b.get('Drive') == drive_path):
+        fail('UDisks2 signale un volume système ou une classification inconnue.')
+    # More than one whole block device on the drive is not an ordinary USB stick.
+    whole = [p for p, b in blocks if b.get('Drive') == drive_path and
+             UDISKS + '.Partition' not in objects[p]]
+    if whole != [path]:
+        fail('Plusieurs périphériques bloc associés au même lecteur.')
+    sibling = drive.get('SiblingId')
+    if sibling and any(p != drive_path and d.get(DRIVE_IF, {}).get('SiblingId') == sibling
+                       for p, d in objects.items()):
+        fail('Lecteur partagé avec un autre lecteur UDisks2.')
+    return drive_path
+
+
+def udisks_connection():
+    from gi.repository import Gio, GLib
+    bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+    def objects():
+        return bus.call_sync(UDISKS, '/org/freedesktop/UDisks2',
+            'org.freedesktop.DBus.ObjectManager', 'GetManagedObjects', None,
+            GLib.VariantType.new('(a{oa{sa{sv}}})'), Gio.DBusCallFlags.NONE, 5000, None).unpack()[0]
+    def action(path, interface, method):
+        # pkexec has already authorised the operation. Do not trigger a second prompt.
+        bus.call_sync(UDISKS, path, interface, method,
+            GLib.Variant('(a{sv})', ({'auth.no_user_interaction': GLib.Variant('b', True)},)),
+            GLib.VariantType.new('()'), Gio.DBusCallFlags.NONE, 120000, None)
+    return objects, lambda path: action(path, DRIVE_IF, 'PowerOff'), \
+        lambda path: action(path, UDISKS + '.Filesystem', 'Unmount')
+
+
+def no_active_swap(disk):
+    numbers = {n['maj:min'] for n in walk(disk)}
+    for line in Path('/proc/swaps').read_text().splitlines()[1:]:
+        # /proc/swaps escapes whitespace in file names.
+        filename = re.sub(r'\\([0-7]{3})', lambda m: chr(int(m.group(1), 8)), line.split()[0])
+        st = os.stat(filename)
+        dev = st.st_rdev if stat.S_ISBLK(st.st_mode) else st.st_dev
+        if f'{os.major(dev)}:{os.minor(dev)}' in numbers:
+            fail('SWAP actif sur le support USB.')
+
+
+def eject_disk(expected, user, *, allow_unmount=False, progress=None):
+    """Only a positive PowerOff reply AND disappearance of this instance count."""
+    progress = progress or (lambda message: None)
+    if not expected.get('diskseq'):
+        fail('Identifiant d’instance du noyau indisponible : retrait non confirmé.')
+    disk = current_disk(expected, user)
+    usb = usb_single_storage(disk)
+    no_active_swap(disk)
+    major, minor = map(int, expected['major_minor'].split(':'))
+    number = os.makedev(major, minor)
+    objects, power_off, unmount = udisks_connection()
+    drive = udisks_target(objects(), number)
+    progress('Identité, topologie, lecteur UDisks2 et SWAP contrôlés.')
+    if any(mounts(n) for n in walk(disk)):
+        if not allow_unmount:
+            fail('Montage résiduel ou remontage automatique détecté.')
+        # Normal unmount only, limited to verified session mounts. No force/lazy.
+        # Revalidate identity and the selected mount before each unmount.
+        for node in [n for n in walk(disk) if mounts(n)]:
+            disk = current_disk(expected, user)
+            current = [n for n in walk(disk) if n['maj:min'] == node['maj:min'] and
+                       n.get('uuid') == node.get('uuid') and n.get('partuuid') == node.get('partuuid') and
+                       mounts(n) == mounts(node)]
+            if len(current) != 1:
+                fail('Montage modifié pendant le retrait sécurisé.')
+            obj = objects()
+            if udisks_target(obj, number) != drive:
+                fail('Le lecteur UDisks2 a changé.')
+            device_number = os.makedev(*map(int, node['maj:min'].split(':')))
+            candidates = [p for p, d in obj.items() if UDISKS + '.Filesystem' in d and
+                          d.get(BLOCK_IF, {}).get('DeviceNumber') == device_number and
+                          d.get(BLOCK_IF, {}).get('Drive') == drive]
+            if len(candidates) != 1:
+                fail('Montage UDisks2 absent ou ambigu.')
+            current_disk(expected, user)
+            unmount(candidates[0])
+    disk = current_disk(expected, user)
+    if any(mounts(n) for n in walk(disk)):
+        fail('Des volumes USB sont encore montés ou ont été remontés.')
+    if usb_single_storage(disk) != usb:
+        fail('Topologie USB modifiée.')
+    no_active_swap(disk)
+    if udisks_target(objects(), number) != drive:
+        fail('Le lecteur UDisks2 a changé.')
+    # Revalidate immediately before using the stable D-Bus drive object.
+    disk = current_disk(expected, user)
+    if any(mounts(n) for n in walk(disk)):
+        fail('Remontage automatique détecté avant éjection.')
+    progress('Démontage contrôlé ; UDisks2 : synchronisation et mise hors service.')
+    power_off(drive)  # checks use and flushes caches; never infer success from disappearance alone
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        if not usb.exists() and not Path(expected['sysfs']).exists():
+            return {'status': 'confirmed', 'message': SAFE_REMOVE,
+                    'method': 'UDisks2.Drive.PowerOff + disparition du périphérique USB et bloc',
+                    'confirmed_at': time.time(), 'boot_id': boot_id(), 'usb_path': str(usb), 'disk': expected}
+        time.sleep(.2)
+    fail('UDisks2 a répondu mais la disparition du support n’est pas confirmée.')
+
+
+def privileged_eject(payload):
+    uid = auth_uid()
+    if not installed_location():
+        fail('Retrait réservé au paquet Debian installé.')
+    os.environ['PATH'] = '/usr/sbin:/usr/bin:/sbin:/bin'
+    protected_dir(BASE)
+    fd = os.open(BASE / 'launch.lock', os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, 'a') as lock:
+        st = os.fstat(lock.fileno())
+        if st.st_uid != 0 or not stat.S_ISREG(st.st_mode) or st.st_mode & 0o022:
+            fail('Verrou système non sûr.')
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            fail('Une opération ou une mise à jour Mahal est déjà en cours.')
+        ensure_idle()
+        expected = json.loads(payload)
+        def announce(message):
+            print(json.dumps({'event': 'progress', 'message': message}, ensure_ascii=False), flush=True)
+        result = eject_disk(expected, pwd.getpwuid(uid).pw_name,
+                            allow_unmount=True, progress=announce)
+        print(json.dumps({'event': 'result', 'removal': result}, ensure_ascii=False), flush=True)
+
+
+def removal_is_current(removal):
+    disk = removal.get('disk', {})
+    try:
+        if removal.get('boot_id') != boot_id() or not all(disk.get(k) for k in ('sysfs', 'path')) or not removal.get('usb_path'):
+            return False
+        if any(Path(path).exists() for path in (disk['sysfs'], disk['path'], removal['usb_path'])):
+            return False
+        # A reinserted drive may acquire another block name and another port.
+        for connected in disks():
+            if connected.get('type') != 'disk' or connected.get('tran') != 'usb':
+                continue
+            if disk.get('serial') and connected.get('serial') == disk['serial']:
+                return False
+            if (not disk.get('serial') or not connected.get('serial')) and connected.get('model') == disk.get('model') and connected.get('size') == disk.get('size'):
+                return False
+        return True
+    except (OSError, RuntimeError, ValueError, KeyError, TypeError):
+        return False
+
+
+def removal_label(state, status, busy):
+    removal = state.get('removal') or {}
+    if busy:
+        return ('Synchronisation et éjection en cours — ne retirez pas la clé USB.'
+                if removal.get('status') in ('running', 'confirmed') else 'Opération en cours — ne retirez pas la clé USB.')
+    if removal.get('status') == 'confirmed':
+        if not removal_is_current(removal):
+            return 'Éjection précédente confirmée ; connexion actuelle non validée. Nouvelle éjection nécessaire si la clé a été rebranchée.'
+        when = time.strftime('%d/%m/%Y %H:%M:%S', time.localtime(removal['confirmed_at']))
+        disk = removal['disk']
+        target = (disk.get('model') or 'USB') + ' — ' + disk['path']
+        if disk.get('serial'):
+            target += ' — série ' + str(disk['serial'])[-8:]
+        return SAFE_REMOVE + ' (' + target + ' ; ' + when + ' ; ne vaut pas pour une nouvelle connexion.)'
+    return UNSAFE_REMOVE + (' ' + str(removal['message']) if removal.get('message') else '')
 
 
 def service_worker(job):
@@ -1035,6 +1255,17 @@ def service_worker(job):
         if errors:
             status = 'error'
             message += ' Démontage incomplet : ' + '; '.join(errors)
+        removal = {'status': 'not_confirmed', 'message': 'Opération non terminée avec succès ; utilisez le bouton d’éjection après contrôle.'}
+        if status == 'success' and not stop_requested and not (job / 'cancel').exists():
+            def announce(text):
+                report.emit(3, 99, text, force=True, removal={'status': 'running'})
+            try:
+                announce('Retrait sécurisé en cours — ne retirez pas la clé USB.')
+                removal = eject_disk(config['disk'], pwd.getpwuid(config['uid']).pw_name, progress=announce)
+            except Exception as exc:
+                removal = {'status': 'not_confirmed', 'message': str(exc)}
+        report.state['removal'] = removal
+        message += ' | ' + ('Éjection confirmée à la fin de cette tâche.' if removal['status'] == 'confirmed' else UNSAFE_REMOVE + ' ' + removal['message'])
         try:
             report.finish(status, message)
         finally:
@@ -1191,6 +1422,8 @@ def control_locked(action, uid):
     if config['uid'] != uid:
         fail('Tâche appartenant à un autre utilisateur.')
     state = unit_state(config['unit'])
+    if action in ('cancel', 'pause') and (read_json(job / 'state.json').get('removal') or {}).get('status') in ('running', 'confirmed'):
+        fail('Finalisation en cours ou terminée : ne pas interrompre le retrait sécurisé.')
     if action == 'cancel':
         if state not in ('active', 'activating', 'reloading'):
             fail('Aucune tâche active à annuler.')
@@ -1457,13 +1690,20 @@ def gui_main(abnormal, log_event):
     info.set_line_wrap(True)
     info.set_selectable(True)
     box.pack_start(info, True, True, 0)
+    removal_info = Gtk.Label(xalign=0)
+    removal_info.set_line_wrap(True)
+    removal_info.set_selectable(True)
+    manual_removal = None
+    manual_ejecting = False
+    box.pack_start(removal_info, False, False, 0)
     controls = Gtk.Box(spacing=8)
     box.pack_end(controls, False, False, 0)
     pause = Gtk.Button(label='Pause / reprendre')
     cancel = Gtk.Button(label='Annuler proprement')
     clean = Gtk.Button(label='Nettoyer la dernière tâche')
+    eject_button = Gtk.Button(label='Éjecter la clé USB')
     close = Gtk.Button(label='Fermer (service indépendant)')
-    for b in (pause, cancel, clean, close):
+    for b in (pause, cancel, clean, eject_button, close):
         controls.pack_start(b, True, True, 0)
     launching = False
     restart_required = False
@@ -1579,7 +1819,9 @@ def gui_main(abnormal, log_event):
         return False
 
     def invoke(args):
-        nonlocal launching
+        nonlocal launching, manual_removal
+        if args[0] in ('--launch', '--recover'):
+            manual_removal = None
         if launching:
             return
         launching = True
@@ -1650,6 +1892,7 @@ def gui_main(abnormal, log_event):
             m = meminfo()
             if not m.get('SwapTotal'):
                 detail += '\n\nATTENTION : aucun SWAP actif. Recommandé pour une opération volumineuse.'
+            detail += '\n\nAprès réussite, Mahal tentera le retrait sécurisé du support. Attendez la confirmation explicite.'
             if dialog(title, detail, Gtk.MessageType.WARNING, True):
                 invoke(['--launch', mode, str(iso), json.dumps(identity(disk)),
                         node['maj:min'], node.get('uuid') or ''])
@@ -1658,6 +1901,7 @@ def gui_main(abnormal, log_event):
 
     def show_journal(job):
         d = Gtk.Dialog(title='Journal de la tâche', transient_for=window, modal=True)
+        d.add_button('Copier le journal', 1)
         d.add_button('Fermer', Gtk.ResponseType.CLOSE)
         d.set_default_size(780, 420)
         scroll = Gtk.ScrolledWindow()
@@ -1681,7 +1925,11 @@ def gui_main(abnormal, log_event):
                 break
         view.get_buffer().set_text('Dernières tentatives (la plus récente en premier)\n\n' + '\n\n'.join(history))
         d.show_all()
-        d.run()
+        while d.run() == 1:
+            from gi.repository import Gdk
+            buffer = view.get_buffer()
+            Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD).set_text(
+                buffer.get_text(buffer.get_start_iter(), buffer.get_end_iter(), True), -1)
         d.destroy()
 
     def offer_recovery(automatic=False):
@@ -1719,7 +1967,8 @@ def gui_main(abnormal, log_event):
                     f'Dernière activité : {time.strftime("%d/%m/%Y %H:%M:%S", time.localtime(state["updated"]))}\n'
                     f'{state["message"]}\n{detail}\n\n'
                     'Le service contrôlera l’identité de la clé et l’empreinte de l’ISO. '
-                    'Seuls les montages résiduels de cette tâche seront nettoyés. Aucun formatage.')
+                    'Seuls les montages résiduels de cette tâche seront nettoyés. Aucun formatage. '
+                     'Après réussite, Mahal tentera le retrait sécurisé.')
             while True:
                 d = Gtk.MessageDialog(transient_for=window, modal=True, message_type=Gtk.MessageType.WARNING,
                                       buttons=Gtk.ButtonsType.NONE, text='Une tâche précédente doit être récupérée')
@@ -1746,6 +1995,7 @@ def gui_main(abnormal, log_event):
         has_job = False
         can_pause = False
         can_recover = False
+        s = {}
         try:
             m = meminfo()
             psi = memory_pressure()
@@ -1759,9 +2009,11 @@ def gui_main(abnormal, log_event):
                 s = read_json(job / 'state.json')
                 u = unit_state(s['unit'])
                 busy = u in ('active', 'activating', 'reloading', 'deactivating', 'unknown')
-                can_pause = busy and s['phase'] in (2, 3) and s['status'] not in TERMINAL
+                can_pause = busy and s['phase'] in (2, 3) and s['status'] not in TERMINAL and (s.get('removal') or {}).get('status') != 'running'
                 status = recovery_status(s, u)
                 text = s['message']
+                if not manual_ejecting and manual_removal is None:
+                    removal_info.set_text(removal_label(s, status, busy))
                 can_recover = not busy and status != 'success' and bool(recovery_mode(load_checkpoint(job)))
                 if status == 'interrupted':
                     text += '\nService arrêté sans résultat final. ' + ('Reprise proposée.' if can_recover else 'Aucun point de reprise sûr.')
@@ -1773,17 +2025,29 @@ def gui_main(abnormal, log_event):
                 info.set_text(f'{s["iso"]} — {s["disk"]}\nÉtat : {status} / service {u}\n{text}\nJournal : {job / "operations.log"}')
         except Exception as exc:
             info.set_text(f'État indisponible : {exc}')
+            removal_info.set_text(UNSAFE_REMOVE)
             busy = True
+        if manual_ejecting:
+            removal_info.set_text('Retrait sécurisé en cours — ne retirez pas la clé USB.')
+        elif launching:
+            removal_info.set_text('Action en cours — retrait non autorisé par Mahal.')
+        elif manual_removal is not None:
+            removal_info.set_text(removal_label({'removal': manual_removal}, 'success', busy))
         for b in buttons.values():
             b.set_sensitive(not busy and not launching)
         pause.set_sensitive(can_pause and not launching)
-        cancel.set_sensitive(busy and has_job and not launching)
+        finalizing = bool(has_job and (s.get('removal') or {}).get('status') in ('running', 'confirmed'))
+        cancel.set_sensitive(busy and has_job and not launching and not finalizing)
         clean.set_sensitive(has_job and not busy and not launching)
+        eject_button.set_sensitive(not busy and not launching)
         recover_button.set_sensitive(can_recover and not launching)
         journal_button.set_sensitive(has_job and not launching)
         diagnostics_button.set_sensitive(not launching)
         ports_button.set_sensitive(not busy and not launching)
         benchmark_button.set_sensitive(not busy and not launching)
+        text = removal_info.get_text()
+        color = '#18783a' if text.startswith(SAFE_REMOVE) else '#a14b00'
+        removal_info.set_markup('<span foreground="' + color + '" weight="bold">' + GLib.markup_escape_text(text) + '</span>')
         update_idle = not busy and not launching
         channel.set_sensitive(not checking_update and not launching)
         check_button.set_sensitive(not checking_update and not launching)
@@ -1904,17 +2168,21 @@ def gui_main(abnormal, log_event):
         if not update_idle:
             return
         try:
-            load_ports().show_dialog(window, reports)
+            request = load_ports().show_dialog(window, reports)
+            if request:
+                open_eject()
         except Exception as exc:
             dialog('Test des ports indisponible', str(exc), Gtk.MessageType.ERROR)
 
     ports_button.connect('clicked', open_ports)
 
     def open_benchmark(*_):
-        nonlocal launching
+        nonlocal launching, manual_removal
         refresh()
         if not update_idle:
             return
+        manual_removal = None
+        request = False
         # Also prevent update prompts while the volume chooser or modal test is open.
         launching = True
         refresh()
@@ -1936,14 +2204,119 @@ def gui_main(abnormal, log_event):
                 fail('Le dossier Mahal se trouve sur le support à tester.')
             payload = dict(path=path, disk=identity(disk), major_minor=node['maj:min'],
                            uuid=node.get('uuid'), partuuid=node.get('partuuid'))
-            load_benchmark().show_dialog(window, payload, str(Path(__file__).resolve()), reports)
+            request = load_benchmark().show_dialog(window, payload, str(Path(__file__).resolve()), reports)
         except Exception as exc:
             dialog('Benchmark indisponible', str(exc), Gtk.MessageType.ERROR)
         finally:
             launching = False
             refresh()
+        if request:
+            open_eject(preferred=payload['disk'])
 
     benchmark_button.connect('clicked', open_benchmark)
+
+    def open_eject(*_, preferred=None):
+        nonlocal launching, manual_ejecting, manual_removal
+        refresh()
+        if not update_idle:
+            return
+        try:
+            candidates = []
+            for disk in disks():
+                try:
+                    check_disk(disk, user)
+                    expected = identity(disk)
+                    if expected.get('diskseq'):
+                        candidates.append((disk, expected))
+                except (RuntimeError, OSError):
+                    continue
+            if not candidates:
+                fail('Aucun disque USB identifiable disponible.')
+            d = Gtk.Dialog(title='Retrait sécurisé USB', transient_for=window, modal=True)
+            d.add_button('Annuler', Gtk.ResponseType.CANCEL)
+            d.add_button('Continuer', Gtk.ResponseType.OK)
+            d.set_default_response(Gtk.ResponseType.CANCEL)
+            combo = Gtk.ComboBoxText()
+            for disk, _ in candidates:
+                combo.append_text(f'{disk["path"]} — {disk.get("model") or "USB"} — {gib(disk["size"])} — {disk.get("serial") or "série indisponible"}')
+            combo.set_active(next((i for i, (_, e) in enumerate(candidates) if e == preferred), -1))
+            d.get_content_area().pack_start(combo, False, False, 12)
+            d.show_all()
+            accepted = d.run() == Gtk.ResponseType.OK
+            selected = combo.get_active()
+            d.destroy()
+            if not accepted or selected < 0:
+                return
+            disk, expected = candidates[selected]
+            if not dialog('Éjecter ce disque USB ?',
+                          f'{disk["path"]} — {disk.get("model") or "USB"} — {gib(disk["size"])}\n'
+                          'Fermez les fichiers ouverts. Les volumes seront démontés normalement, puis le disque mis hors service si possible.',
+                          Gtk.MessageType.WARNING, True):
+                return
+            # Do not place an export on the volume we are about to detach.
+            destination = reports.ensure_folders()
+            st = destination.stat()
+            if any(n['maj:min'] == f'{os.major(st.st_dev)}:{os.minor(st.st_dev)}' for n in walk(disk)):
+                fail('Le dossier Mahal se trouve sur ce support.')
+            operation = reports.Operation('ejection', expected.get('model'))
+            operation.event('Demande de retrait sécurisé.', detail={'disk': expected})
+        except Exception as exc:
+            dialog('Retrait indisponible', str(exc), Gtk.MessageType.ERROR)
+            return
+        manual_removal = None
+        manual_ejecting = True
+        launching = True
+        refresh()
+        def done(result, error, export_error):
+            nonlocal launching, manual_ejecting, manual_removal
+            launching = False
+            manual_ejecting = False
+            manual_removal = result or {'status': 'not_confirmed', 'message': error}
+            refresh()
+            message = SAFE_REMOVE if result and removal_is_current(result) else UNSAFE_REMOVE
+            detail = f'{expected["path"]} — {expected.get("model") or "USB"}\n' + (error or '')
+            if result:
+                detail += '\nConfirmation valable uniquement pour cette éjection, pas après reconnexion.'
+            if export_error:
+                detail += '\nJournal : ' + export_error
+            dialog(message, detail, Gtk.MessageType.INFO if result else Gtk.MessageType.WARNING)
+            return False
+        def thread():
+            result, error, export_error = None, None, None
+            tail = []
+            try:
+                argv = ['/usr/bin/pkexec', '/usr/bin/python3', '-I', '-B',
+                        str(Path(__file__).resolve()), '--eject', json.dumps(expected)]
+                with subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                      text=True, errors='replace') as proc:
+                    for line in proc.stdout:
+                        try:
+                            data = json.loads(line)
+                            if data.get('event') == 'progress':
+                                try:
+                                    operation.event(data['message'])
+                                except Exception as exc:
+                                    export_error = str(exc)
+                            elif data.get('event') == 'result' and data['removal']['status'] == 'confirmed':
+                                result = data['removal']
+                        except (ValueError, KeyError, TypeError, AttributeError):
+                            tail.append(line.strip())
+                            tail = tail[-10:]
+                    if proc.wait() or not result:
+                        result = None
+                        error = '\n'.join(tail) or 'Aucune confirmation du service.'
+            except Exception as exc:
+                result, error = None, str(exc)
+            try:
+                operation.event(SAFE_REMOVE if result else UNSAFE_REMOVE + ' ' + str(error),
+                                'success' if result else 'error',
+                                detail={'disk': expected, 'removal': result or {'status': 'not_confirmed', 'message': error}})
+            except Exception as exc:
+                export_error = str(exc)
+            GLib.idle_add(done, result, error, export_error)
+        threading.Thread(target=thread, daemon=True).start()
+
+    eject_button.connect('clicked', open_eject)
 
 
     for mode, b in buttons.items():
@@ -2418,6 +2791,234 @@ def self_test():
                     privileged_benchmark('{}', '64')
                 run.assert_not_called()
 
+        def eject_fixture(self, mounted=False):
+            disk = {'type':'disk', 'path':str(self.root/'fake-dev'), 'kname':'sda',
+                    'maj:min':'8:0', 'tran':'usb', 'model':'Test', 'size':1000,
+                    'serial':'SERIAL', 'mountpoints':[], 'children':[]}
+            part = {'type':'part', 'maj:min':'8:1', 'uuid':'ABCD', 'partuuid':'1234',
+                    'mountpoints':['/media/test/USB'] if mounted else []}
+            disk['children'] = [part]
+            usb = self.root/'usb-physical'; usb.mkdir()
+            block = usb/'block'; block.mkdir()
+            expected = {'path':disk['path'], 'major_minor':'8:0', 'diskseq':'10',
+                        'model':'Test', 'serial':'SERIAL', 'size':1000, 'sysfs':str(block)}
+            drive = '/org/freedesktop/UDisks2/drives/test'
+            bp = '/org/freedesktop/UDisks2/block_devices/sda'
+            pp = bp+'1'
+            data = {drive:{DRIVE_IF:{'CanPowerOff':True, 'ConnectionBus':'usb', 'SiblingId':'test'}},
+                    bp:{BLOCK_IF:{'DeviceNumber':os.makedev(8,0), 'Drive':drive, 'HintSystem':False}},
+                    pp:{BLOCK_IF:{'DeviceNumber':os.makedev(8,1), 'Drive':drive, 'HintSystem':False},
+                        UDISKS+'.Partition':{}, UDISKS+'.Filesystem':{}}}
+            return disk, part, expected, usb, data, drive, pp
+
+        def test_eject_confirmed_only_after_poweroff_and_disappearance(self):
+            disk, _, expected, usb, data, drive, _ = self.eject_fixture()
+            power = Mock(side_effect=lambda _: shutil.rmtree(usb))
+            with patch.object(module,'current_disk',return_value=disk), \
+                    patch.object(module,'usb_single_storage',return_value=usb), \
+                    patch.object(module,'no_active_swap'), \
+                    patch.object(module,'udisks_connection',return_value=(lambda:data,power,Mock())):
+                result = eject_disk(expected,'test')
+            power.assert_called_once_with(drive)
+            self.assertEqual(result['status'],'confirmed')
+            self.assertEqual(result['disk'], expected)
+            self.assertEqual(result['message'], SAFE_REMOVE)
+
+        def test_eject_disappearance_without_positive_reply_not_success(self):
+            disk, _, expected, usb, data, _, _ = self.eject_fixture()
+            def error(_):
+                shutil.rmtree(usb)
+                raise RuntimeError('D-Bus interrompu')
+            with patch.object(module,'current_disk',return_value=disk), \
+                    patch.object(module,'usb_single_storage',return_value=usb), \
+                    patch.object(module,'no_active_swap'), \
+                    patch.object(module,'udisks_connection',return_value=(lambda:data,error,Mock())):
+                with self.assertRaisesRegex(RuntimeError,'interrompu'):
+                    eject_disk(expected,'test')
+
+        def test_eject_positive_reply_without_disappearance_refused(self):
+            disk, _, expected, usb, data, _, _ = self.eject_fixture()
+            with patch.object(module,'current_disk',return_value=disk), \
+                    patch.object(module,'usb_single_storage',return_value=usb), \
+                    patch.object(module,'no_active_swap'), \
+                    patch.object(module,'udisks_connection',return_value=(lambda:data,Mock(),Mock())), \
+                    patch.object(time,'monotonic',side_effect=[0,6]):
+                with self.assertRaisesRegex(RuntimeError,'disparition'):
+                    eject_disk(expected,'test')
+
+        def test_eject_refuses_missing_diskseq(self):
+            with patch.object(module,'current_disk') as current:
+                with self.assertRaisesRegex(RuntimeError,'instance'):
+                    eject_disk({'diskseq':None},'test')
+                current.assert_not_called()
+
+        def test_eject_refuses_changed_identity(self):
+            with patch.object(module,'current_disk',side_effect=RuntimeError('La clé USB a changé.')), \
+                    patch.object(module,'udisks_connection') as connection:
+                with self.assertRaisesRegex(RuntimeError,'changé'):
+                    eject_disk({'diskseq':'1'},'test')
+                connection.assert_not_called()
+
+        def test_eject_refuses_swap(self):
+            disk, _, expected, usb, _, _, _ = self.eject_fixture()
+            with patch.object(module,'current_disk',return_value=disk), \
+                    patch.object(module,'usb_single_storage',return_value=usb), \
+                    patch.object(module,'no_active_swap',side_effect=RuntimeError('SWAP actif')), \
+                    patch.object(module,'udisks_connection') as connection:
+                with self.assertRaisesRegex(RuntimeError,'SWAP'):
+                    eject_disk(expected,'test')
+                connection.assert_not_called()
+
+        def test_eject_refuses_residual_mount_automatically(self):
+            disk, _, expected, usb, data, _, _ = self.eject_fixture(True)
+            power, unmount = Mock(), Mock()
+            with patch.object(module,'current_disk',return_value=disk), \
+                    patch.object(module,'usb_single_storage',return_value=usb), \
+                    patch.object(module,'no_active_swap'), \
+                    patch.object(module,'udisks_connection',return_value=(lambda:data,power,unmount)):
+                with self.assertRaisesRegex(RuntimeError,'Montage résiduel'):
+                    eject_disk(expected,'test')
+            power.assert_not_called(); unmount.assert_not_called()
+
+        def test_eject_manual_normal_unmount(self):
+            disk, part, expected, usb, data, drive, pp = self.eject_fixture(True)
+            power = Mock(side_effect=lambda _:shutil.rmtree(usb))
+            unmount = Mock(side_effect=lambda _:part.update(mountpoints=[]))
+            with patch.object(module,'current_disk',return_value=disk), \
+                    patch.object(module,'usb_single_storage',return_value=usb), \
+                    patch.object(module,'no_active_swap'), \
+                    patch.object(module,'udisks_connection',return_value=(lambda:data,power,unmount)):
+                self.assertEqual(eject_disk(expected,'test',allow_unmount=True)['status'],'confirmed')
+            unmount.assert_called_once_with(pp); power.assert_called_once_with(drive)
+
+        def test_eject_manual_busy_mount_refused(self):
+            disk, _, expected, usb, data, _, _ = self.eject_fixture(True)
+            power, unmount = Mock(), Mock(side_effect=RuntimeError('Volume occupé'))
+            with patch.object(module,'current_disk',return_value=disk), \
+                    patch.object(module,'usb_single_storage',return_value=usb), \
+                    patch.object(module,'no_active_swap'), \
+                    patch.object(module,'udisks_connection',return_value=(lambda:data,power,unmount)):
+                with self.assertRaisesRegex(RuntimeError,'occupé'):
+                    eject_disk(expected,'test',allow_unmount=True)
+            power.assert_not_called()
+
+        def test_eject_manual_remount_refused(self):
+            disk, _, expected, usb, data, _, _ = self.eject_fixture(True)
+            power, unmount = Mock(), Mock()  # mount remains present or was immediately remounted
+            with patch.object(module,'current_disk',return_value=disk), \
+                    patch.object(module,'usb_single_storage',return_value=usb), \
+                    patch.object(module,'no_active_swap'), \
+                    patch.object(module,'udisks_connection',return_value=(lambda:data,power,unmount)):
+                with self.assertRaisesRegex(RuntimeError,'montés'):
+                    eject_disk(expected,'test',allow_unmount=True)
+            power.assert_not_called()
+
+        def test_udisks_refuses_shared_sibling(self):
+            _, _, _, _, data, _, _ = self.eject_fixture()
+            data['/other']={DRIVE_IF:{'SiblingId':'test'}}
+            with self.assertRaisesRegex(RuntimeError,'partagé'):
+                udisks_target(data,os.makedev(8,0))
+
+        def test_udisks_refuses_system_drive(self):
+            _, _, _, _, data, _, pp = self.eject_fixture()
+            data[pp][BLOCK_IF]['HintSystem']=True
+            with self.assertRaisesRegex(RuntimeError,'système'):
+                udisks_target(data,os.makedev(8,0))
+
+        def test_udisks_refuses_unsupported(self):
+            _, _, _, _, data, drive, _ = self.eject_fixture()
+            data[drive][DRIVE_IF]['CanPowerOff']=False
+            with self.assertRaisesRegex(RuntimeError,'prise en charge'):
+                udisks_target(data,os.makedev(8,0))
+
+        def test_udisks_refuses_ambiguous_device_number(self):
+            _, _, _, _, data, drive, _ = self.eject_fixture()
+            data['/other']={BLOCK_IF:{'Drive':drive,'DeviceNumber':os.makedev(8,0)}}
+            with self.assertRaisesRegex(RuntimeError,'ambigu'):
+                udisks_target(data,os.makedev(8,0))
+
+        def test_usb_topology_single_storage_and_multi_lun(self):
+            sys_block=self.root/'sysblock'; sys_block.mkdir()
+            usb=self.root/'controller'/'1-1'; usb.mkdir(parents=True)
+            (usb/'uevent').write_text('DEVTYPE=usb_device\n')
+            interface=usb/'1-1:1.0'; interface.mkdir()
+            (interface/'bInterfaceClass').write_text('08\n')
+            physical=interface/'block'/'sda'; physical.mkdir(parents=True)
+            (sys_block/'sda').symlink_to(physical)
+            part=physical/'sda1'; part.mkdir(); (part/'partition').write_text('1')
+            (sys_block/'sda1').symlink_to(part)
+            self.assertEqual(usb_single_storage({'kname':'sda'},sys_block),usb)
+            second=interface/'block'/'sdb'; second.mkdir(); (sys_block/'sdb').symlink_to(second)
+            with self.assertRaisesRegex(RuntimeError,'unités bloc'):
+                usb_single_storage({'kname':'sda'},sys_block)
+            (sys_block/'sdb').unlink()
+            interface2=usb/'1-1:1.1'; interface2.mkdir(); (interface2/'bInterfaceClass').write_text('03')
+            with self.assertRaisesRegex(RuntimeError,'composite'):
+                usb_single_storage({'kname':'sda'},sys_block)
+
+        def test_removal_reconnect_new_port_and_reboot_invalidates(self):
+            disk, _, expected, usb, _, _, _ = self.eject_fixture()
+            shutil.rmtree(usb)
+            removal={'status':'confirmed','disk':expected,'usb_path':str(usb),'boot_id':'boot','confirmed_at':time.time()}
+            with patch.object(module,'boot_id',return_value='boot'), patch.object(module,'disks',return_value=[]):
+                self.assertTrue(removal_is_current(removal))
+                self.assertTrue(removal_label({'removal':removal},'success',False).startswith(SAFE_REMOVE))
+                self.assertFalse(removal_label({'removal':removal},'success',True).startswith(SAFE_REMOVE))
+            with patch.object(module,'boot_id',return_value='boot'), patch.object(module,'disks',return_value=[dict(disk,path='/dev/sdz')]):
+                self.assertFalse(removal_is_current(removal))
+            with patch.object(module,'boot_id',return_value='newboot'), patch.object(module,'disks',return_value=[]):
+                self.assertFalse(removal_is_current(removal))
+
+        def test_eject_service_preserves_creation_result_on_ejection_failure(self):
+            job=self.root/'job'; job.mkdir()
+            cfg={'uid':1000,'disk':{'path':'/dev/test'}}
+            fake=Mock(); fake.state={}
+            with patch.object(module,'read_json',return_value=cfg), \
+                    patch.object(os,'geteuid',return_value=0), patch.object(signal,'signal'), \
+                    patch.object(module,'Reporter',return_value=fake), patch.object(module,'report_watcher'), \
+                    patch.object(module,'finish_report_watcher'), patch.object(module,'perform'), \
+                    patch.object(module,'unmount_owned',return_value=[]), \
+                    patch.object(module,'eject_disk',side_effect=RuntimeError('Éjection refusée')), \
+                    patch.object(module.pwd,'getpwuid',return_value=Mock(pw_name='test')):
+                self.assertEqual(service_worker(job),0)
+            self.assertEqual(fake.state['removal']['status'],'not_confirmed')
+            self.assertEqual(fake.finish.call_args.args[0],'success')
+            self.assertIn(UNSAFE_REMOVE,fake.finish.call_args.args[1])
+
+        def test_eject_service_error_does_not_poweroff(self):
+            job=self.root/'job'; job.mkdir()
+            fake=Mock(); fake.state={}
+            with patch.object(module,'read_json',return_value={}), \
+                    patch.object(os,'geteuid',return_value=0), patch.object(signal,'signal'), \
+                    patch.object(module,'Reporter',return_value=fake), patch.object(module,'report_watcher'), \
+                    patch.object(module,'finish_report_watcher'), \
+                    patch.object(module,'perform',side_effect=RuntimeError('Erreur SHA-256')), \
+                    patch.object(module,'unmount_owned',return_value=[]), patch.object(module,'eject_disk') as eject:
+                self.assertEqual(service_worker(job),1)
+            eject.assert_not_called()
+            self.assertEqual(fake.state['removal']['status'],'not_confirmed')
+            self.assertEqual(fake.finish.call_args.args[0],'error')
+
+        def test_eject_manual_lock_refuses_concurrent_operation(self):
+            with patch.object(module,'BASE',self.root), patch.object(module,'auth_uid',return_value=1000), \
+                    patch.object(module,'installed_location',return_value=True), patch.object(module,'protected_dir'), \
+                    patch.object(os,'fstat',return_value=Mock(st_uid=0,st_mode=stat.S_IFREG|0o600)), \
+                    patch.object(fcntl,'flock',side_effect=BlockingIOError), patch.object(module,'eject_disk') as eject:
+                with self.assertRaisesRegex(RuntimeError,'déjà en cours'):
+                    privileged_eject('{}')
+            eject.assert_not_called()
+
+        def test_eject_manual_refuses_active_service(self):
+            with patch.object(module,'BASE',self.root), patch.object(module,'auth_uid',return_value=1000), \
+                    patch.object(module,'installed_location',return_value=True), patch.object(module,'protected_dir'), \
+                    patch.object(os,'fstat',return_value=Mock(st_uid=0,st_mode=stat.S_IFREG|0o600)), \
+                    patch.object(module,'ensure_idle',side_effect=RuntimeError('Service actif')), \
+                    patch.object(module,'eject_disk') as eject:
+                with self.assertRaisesRegex(RuntimeError,'actif'):
+                    privileged_eject('{}')
+            eject.assert_not_called()
+
+
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(Tests)
     return 0 if unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful() else 1
 
@@ -2456,6 +3057,8 @@ if __name__ == '__main__':
             print(json.dumps(module.record_diagnostic(entries[0]['identity'], load_reports()), ensure_ascii=False, indent=2))
         elif len(sys.argv) == 7 and sys.argv[1] == '--launch':
             launch(*sys.argv[2:])
+        elif len(sys.argv) == 3 and sys.argv[1] == '--eject':
+            privileged_eject(sys.argv[2])
         elif len(sys.argv) == 3 and sys.argv[1] == '--recover':
             recover_latest(sys.argv[2])
         elif len(sys.argv) == 3 and sys.argv[1] == '--service':

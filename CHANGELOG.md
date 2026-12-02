@@ -1,3 +1,11 @@
+## 2.0.0-rc3-dev6
+
+- Retrait sécurisé UDisks2 après réussite des créations, reprises et vérifications ; état distinct du résultat de copie, du contrôle SHA-256 et du boot.
+- Éjection manuelle sous Polkit, verrou commun et contrôle des instances USB ; refus des lecteurs partagés, occupés, non pris en charge ou ambigus.
+- Vérification autonome après démontage et purge des buffers de la partition ; méthode et limites de cache explicites.
+- Création automatique des dossiers Benchmarks et Historique ; index par opération, conservation des anciens documents et copie du journal affiché.
+- 24 nouveaux tests, 142 au total. Recette réelle UDisks2, GTK et Polkit à effectuer.
+
 ## 2.0.0-rc3-dev5
 
 - Rapports texte et JSON et journaux automatiques dans Documents/Mahal, nommage normalisé et bouton d'ouverture.

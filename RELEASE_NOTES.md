@@ -1,13 +1,13 @@
-# Mahal 2.0.0-rc3-dev5 (préversion DEV)
+# Mahal 2.0.0-rc3-dev6 (préversion DEV)
 
-Mise à jour prioritaire : rapports et journaux automatiques.
+Priorité 1 : retrait sécurisé, intégrité documentée et archivage complémentaire.
 
-- Création automatique des dossiers Documents/Mahal/Rapports et Journaux ; bouton « Ouvrir le dossier Mahal ».
-- Rapports TXT/JSON et journaux LOG nommés automatiquement, sans sélection de destination.
-- Journalisation en cours d'opération : export non privilégié du service de création/reprise, enregistrement automatique des diagnostics, tests de ports et benchmarks.
-- Conservation des résultats réussis, échoués, annulés ou interrompus ; rattrapage au lancement, états privilégiés protégés et anciennes données conservées.
-- Cahier des charges V2 documenté ; 118 tests automatisés.
+- Après réussite, tentative d'éjection UDisks2 du support identifié. Le message « Vous pouvez retirer la clé USB en toute sécurité » ne s'affiche qu'après réponse positive et disparition confirmée ; résultat de création et retrait distincts.
+- Éjection manuelle depuis l'écran principal, avec raccourcis depuis le test des ports et le benchmark. Contrôle du verrou, de l'identité, de la topologie, du SWAP et des montages ; refus des lecteurs partagés ou non pris en charge.
+- Vérification autonome renforcée : démontage, purge des buffers de la partition, remontage en lecture seule, SHA-256 fichier par fichier. Pas de vidage global du cache ni de garantie sur le cache interne de la clé. Amorçage UEFI à tester.
+- Dossiers Benchmarks et Historique automatiques, index de rapports, copie du journal affiché, anciens rapports conservés. Cahier des charges V2 consolidé.
+- 142 tests automatisés, sans support réel.
 
-**Préversion :** recette GTK, export sous le compte utilisateur pendant une création réelle, fermeture anormale et mise à jour automatique à valider. Les tests automatisés ne manipulent aucun support physique. Les anciens JSON de diagnostic et benchmark sont conservés, sans migration automatique. Les rapports peuvent contenir des identifiants locaux ; ne pas les publier sans contrôle.
+**Préversion :** recette UDisks2/GTK/Polkit, éjection réelle et reconnexion à valider. Si Mahal refuse l'éjection, ne pas retirer la clé sur la seule foi d'un succès SHA-256. Utiliser uniquement des supports de recette sauvegardés. Les rapports restent locaux.
 
-Depuis RC3-dev2 ou ultérieur, utiliser le canal DEV et vérifier les mises à jour. Pour une installation manuelle, télécharger le paquet et `SHA256SUMS.txt`, vérifier le SHA-256 puis `sudo apt install ./mahal_2.0.0-rc3-dev5_all.deb`.
+Depuis RC3-dev2 ou ultérieur, utiliser le canal DEV et vérifier les mises à jour. Pour une installation manuelle, télécharger le paquet et `SHA256SUMS.txt`, vérifier le SHA-256 puis `sudo apt install ./mahal_2.0.0-rc3-dev6_all.deb`.

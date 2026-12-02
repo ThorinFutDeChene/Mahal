@@ -1,27 +1,176 @@
-# Mahal V2 — Cahier des charges : rapports et journaux
+# Mahal V2 — Cahier des charges consolidé
 
-## Exigences prioritaires validées
+**Éditeur :** Thorinux Systems  
+**Projet :** `ThorinFutDeChene/Mahal` (public, GPL-3.0-only)  
+**Révision :** 2 décembre 2026 — retour de recette n° 001 et exigences complémentaires  
+**Référence de développement :** `2.0.0-rc3-dev6` (lot préparé sur la base de la DEV5).
 
-- Création automatique des dossiers `Mahal/Rapports` et `Mahal/Journaux` dans le dossier Documents de la session Ubuntu (`xdg-user-dir DOCUMENTS`, repli `~/Documents`).
-- Enregistrement systématique : aucun dialogue de destination pour les rapports ou les journaux.
-- Nommage automatique avec date, heure, type d'opération, modèle du support, nom de l'ISO si applicable, sinon `sans-ISO`, et un identifiant unique. Les noms sont assainis et bornés pour le système de fichiers ; les informations détaillées restent dans le rapport.
-- Bouton « Ouvrir le dossier Mahal » dans l'interface.
-- Conservation des rapports des opérations réussies, échouées, annulées et interrompues. Pas de suppression automatique de ces documents.
-- Journalisation au cours de l'opération, et non uniquement à sa fin. Les rapports texte et JSON sont actualisés pendant le traitement.
-- Rapports et journaux lisibles par l'utilisateur séparés des fichiers internes. État de l'interface et index des rapports dans `$XDG_STATE_HOME/mahal` (par défaut `~/.local/state/mahal`).
-- **Aucun choix de chemin pour enregistrer un rapport ou un journal.**
+Ce document complète le cahier des charges existant et rassemble les chantiers de la conversation et du retour de recette n° 001. Les éléments marqués « à développer » ne sont pas inclus dans la DEV6. Les validations logicielles ne remplacent pas la recette matérielle.
 
-## Contrainte de sécurité du moteur privilégié
+## 1. Contraintes permanentes
 
-Les checkpoints qui autorisent la reprise d'un service système doivent rester sous contrôle de root. Le magasin existant `/var/lib/thorinux-cle-usb-v2` est conservé afin de préserver les anciennes tâches et le verrou commun. Les documents utilisateur sont des exports non privilégiés, jamais une source d'instructions pour les opérations de disque. Les états historiques sont préservés.
+- Logiciel libre, code public ; paquets Debian `.deb` ; installation `/opt/mahal/`, lanceur `/usr/bin/mahal`, fichier `.desktop`, icône Ubuntu et prise en charge d'Ubuntu MATE.
+- `main` réservé aux versions stables ; `dev` aux développements ; releases DEV et STABLE distinctes et sans rétrogradation automatique. Contrôle des mises à jour au démarrage, hors connexion non bloquante, confirmation et Polkit, contrôle SHA-256 et métadonnées du paquet, redémarrage après installation. Blocage des installations pendant une tâche USB. Signature indépendante à intégrer avant toute installation sans supervision.
+- Interface graphique non privilégiée. Service système indépendant pour les opérations privilégiées ; verrou commun entre créations, reprises, vérifications, benchmarks et mises à jour.
+- Conserver le moteur Windows/SCCM GPT/EFI/FAT32 UEFI x86-64, le contrôle préalable de l'ISO et de WinPE, la vérification SHA-256 fichier par fichier, la reprise sans reformatage, la détection des interruptions, la pause et l'annulation, la protection mémoire et les journaux.
+- Ne pas modifier automatiquement le SWAP, les paramètres globaux du cache ou les limites natives des requêtes USB (`max_sectors_kb`). Toute optimisation du moteur doit être justifiée par une mesure comparative.
+- Préserver les données de l'utilisateur, les checkpoints et les anciens rapports lors des mises à jour, désinstallations et nettoyages. Les données utilisateur ne doivent jamais servir de source d'autorité pour une opération privilégiée.
+- Toute opération destructive exige identification fiable de la cible, protection des disques système et confirmation explicite.
+- Chaque lot DEV doit être testé et livré sans écraser une release existante ni promouvoir une version STABLE non validée.
 
-## Critères de recette
+## 2. Référence de recette
 
-1. Premier lancement : dossiers créés automatiquement et bouton d'ouverture opérationnel.
-2. Création/reprise/vérification : journal et rapport visibles avant la fin ; état final cohérent avec le service, sans sélection de destination.
-3. Fermeture de l'interface pendant une création : le service et son export indépendant continuent. Arrêt brutal du système : rattrapage des états au prochain lancement ; aucune réussite déclarée en l'absence de résultat final.
-4. Diagnostic, test de port et benchmark : rapport et journal automatiques, y compris si un test échoue ou est interrompu. Cartographie nommée distincte du rapport automatique.
-5. Vérifier la lisibilité et la séparation des états internes, la conservation des anciens journaux et l'absence de modification des données du support par l'export lui-même.
-6. Si le dossier Documents est inaccessible, signaler l'erreur ; conserver le journal système pour rattrapage. Une erreur d'export n'est pas une preuve d'échec du moteur USB.
+Le retour de recette n° 001 décrit une création Windows/SCCM entièrement dans Mahal : 793 fichiers copiés et vérifiés, volume logique annoncé 1,73 Gio, préparation 10 s, copie et synchronisation 160 s, vérification et démontage 20 s, total 190 s. Le débit logique de copie représente environ 77 % du débit de référence d'écriture séquentielle. Aucun défaut majeur du moteur n'est établi. La validation UEFI/Secure Boot reste à faire. Les mesures externes nulles ne permettent pas de conclure à un défaut USB.
 
-Validation matérielle et GTK à effectuer avant promotion STABLE.
+Ne pas publier les identifiants matériels, les chemins locaux ou les noms d'images professionnelles contenus dans les rapports de recette.
+
+## 3. Archivage automatique — priorité 1
+
+État DEV6 : les quatre répertoires, exports TXT/JSON/LOG, bouton d'ouverture, export périodique du service sans root, rattrapage des états interrompus, index Historique et copie du journal affiché sont intégrés. Recette matérielle à effectuer.
+
+Arborescence à atteindre, sous le dossier Documents configuré via XDG :
+
+```text
+Documents/Mahal/
+├── Rapports/
+├── Journaux/
+├── Benchmarks/
+└── Historique/
+```
+
+- Création automatique dès le lancement ; aucun dialogue de destination ou de confirmation d'enregistrement. Un export manuel facultatif peut proposer une destination.
+- Journal distinct par opération, alimenté en cours de tâche ; rapport TXT UTF-8 et données structurées JSON.
+- Noms déterministes avec date, heure, type, modèle USB, ISO ou `sans-ISO` et identifiant unique. Noms assainis et bornés.
+- Conservation des opérations réussies, échouées, interrompues, annulées et reprises ; lien entre tentatives.
+- Ajouter copie dans le presse-papiers au journal intégré, accès direct au journal de la dernière tâche, rangement des résultats de benchmark et index d'historique lisible.
+- Maintenir les anciennes données lisibles et éviter les doublons lors des réexports ; pas de purge automatique. Nettoyer une tâche ne supprime pas ses documents.
+- Exports sous les droits de l'utilisateur uniquement ; si Documents est indisponible, signaler l'erreur et conserver l'état source pour rattrapage.
+- État utilisateur dans `$XDG_STATE_HOME/mahal` (par défaut `~/.local/state/mahal`), paramètres dans `$XDG_CONFIG_HOME/mahal`. Les checkpoints privilégiés restent dans `/var/lib/thorinux-cle-usb-v2/` tant qu'une migration protégée et compatible n'a pas été validée.
+
+## 4. Retrait sécurisé — priorité 1
+
+Distinguer le **résultat de l'opération**, l'**intégrité du média**, l'**état d'éjection** et la **validation d'amorçage**. Un statut `success` ou un débit nul ne suffisent jamais à autoriser un retrait.
+
+### Finalisation automatique des créations, reprises et vérifications
+
+1. Maintenir le verrou d'exclusion pendant la finalisation et bloquer toute nouvelle opération de Mahal sur la cible.
+2. Revalider le support physique (identité USB, série si disponible, topologie, taille, identifiant d'instance, périphérique bloc et partitions). En cas de doute, arrêter la finalisation sans agir sur un autre disque.
+3. Vérifier la fin des écritures et des synchronisations, la fermeture des descripteurs du service et l'absence de tâche USB concurrente. Pour les vérifications, terminer la lecture et le contrôle de l'intégrité.
+4. Démonter normalement les volumes concernés ; vérifier l'absence de montage résiduel, remontage automatique, swap actif, dépendance bloc ou utilisation qui empêche le retrait. Ne pas forcer un démontage ni utiliser de démontage paresseux. Refuser si les contrôles requis sont impossibles ou si un volume tiers reste occupé.
+5. Utiliser l'éjection / mise hors service prise en charge par UDisks2 pour le périphérique physique validé, sous autorisation appropriée. Refuser toute action ambiguë ou susceptible d'affecter un autre support actif (notamment périphériques à plusieurs unités logiques). Ne pas désactiver manuellement un hub partagé. Confirmer le résultat du service système et l'état attendu de la cible ; un périphérique disparu avant confirmation n'est pas une éjection réussie.
+6. Journaliser les contrôles, leur résultat et l'heure ; afficher le message vert uniquement lorsque le retrait sûr a été confirmé. Si l'interface était fermée, présenter le résultat au retour, en distinguant un résultat historique d'un support actuellement connecté. Une reconnexion invalide l'autorisation précédente.
+
+### Messages et comportements
+
+- En cours : « Opération en cours — ne retirez pas la clé USB. »
+- Finalisation : « Synchronisation et éjection en cours — ne retirez pas la clé USB. »
+- Retrait confirmé : « Vous pouvez retirer la clé USB en toute sécurité. »
+- Retrait non confirmé : « Ne retirez pas la clé USB — éjection non confirmée. » Indiquer la cause et proposer de réessayer après résolution, sans force.
+- Échec ou annulation : conserver le statut de la tâche et les points de reprise. Si une éjection sûre a ensuite réellement réussi, afficher séparément le droit de retirer le support et le fait que l'opération n'a pas réussi.
+- Déconnexion imprévue : journaliser l'interruption et ne jamais afficher rétroactivement une autorisation de retrait.
+- Les diagnostics et tests de ports sont non destructifs. Ils ne doivent pas éjecter automatiquement un support que l'utilisateur consulte. Pour déplacer une clé lors d'une cartographie, proposer un bouton d'éjection explicite lorsque la cible est identifiable et que les contrôles réussissent. Même principe à la fin d'un benchmark ; conserver la possibilité de poursuivre d'autres tests. Ne jamais afficher un retrait autorisé pour un volume encore monté.
+- Si l'éjection sûre n'est pas confirmable sur une configuration, indiquer l'échec ou la limitation ; ne pas assimiler un simple démontage à une éjection confirmée.
+
+### Recette spécifique
+
+Tester une réussite, un démontage occupé, un remontage automatique, une erreur de synchronisation, une déconnexion imprévue, un changement d'identité du disque, un refus Polkit, un périphérique multi-unités, une tâche concurrente, l'annulation et la fermeture de l'interface. Tester aussi le refus d'une éjection non prise en charge, et la reconnexion après une éjection confirmée.
+
+**État DEV6 :** contrôle et mise hors service UDisks2 après réussite, retrait manuel avec verrou et Polkit, contrôle de disparition et avertissements intégrés. La vérification autonome inclut maintenant la purge des buffers de la partition après démontage. Les essais physiques restent indispensables. Aucune autorisation de retrait n'est valable pour une nouvelle connexion ; certains lecteurs composites ou non pris en charge sont volontairement refusés.
+
+## 5. Bilan final et chronométrage — priorité 1
+
+Afficher dans l'interface et les rapports :
+
+- Début et fin (horodatage civil), version Mahal, noyau, BIOS si disponible.
+- Nom, taille et SHA-256 de l'ISO ; volume logique à copier.
+- Fabricant, modèle, numéro de série, capacité annoncée, VID/PID, port et topologie, vitesse négociée, système de fichiers.
+- Durées monotones distinctes : analyse ISO, contrôle WinPE, partitionnement/formatage, copie, synchronisations périodiques et finales, vérification, démontage/éjection et total. Clarifier les durées incluses dans d'autres durées pour éviter le double comptage. Séparer tentative courante et cumul des reprises.
+- Octets exacts et nombres de fichiers attendus, copiés, conservés, vérifiés, manquants, divergents et supplémentaires selon le mode. Quantité recopiée et déjà présente en reprise.
+- Débit logique moyen de copie (synchronisation comprise) ; débit de vérification clairement identifié, non assimilé à un débit physique USB ; méthode de lecture et limites du cache.
+- Résultat explicite, avertissements, erreurs, état de démontage et d'éjection, « Démarrage UEFI à tester » jusqu'à validation réelle. Une donnée indisponible ne doit pas être remplacée par une valeur zéro fictive.
+- Ne pas déduire les mesures officielles des seules valeurs arrondies dans les journaux.
+
+## 6. Surveillance USB intégrée — priorité 1
+
+Étendre le diagnostic existant à la création, à la reprise et à la vérification, indépendamment de la fenêtre graphique.
+
+- Capturer l'identité stable de la cible et la vitesse négociée au lancement, après partitionnement et aux changements pertinents. Distinguer une liaison à 480 Mbit/s d'un port exclusivement USB 2.0 ; avertir si un périphérique connu SuperSpeed négocie une liaison plus lente.
+- Échantillonner environ chaque seconde les compteurs bloc du disque physique (`sysfs` ou `/proc/diskstats`), en gérant les remises à zéro, les changements d'identité et les intervalles réels.
+- Enregistrer lecture/écriture au niveau bloc, requêtes/s, latences moyennes observables, occupation, volumes cumulés, moyennes et maxima par phase. Distinguer copie logique, cache et activité bloc ; celle-ci ne prouve pas à elle seule une persistance physique dans la flash.
+- Journaliser les événements noyau pertinents pour la période et le support : erreurs E/S, resets, déconnexions, événements xHCI et FAT32. Signaler les limites d'association et d'accès aux journaux.
+- Détecter l'inactivité prolongée et distinguer calcul, cache, pause, attente et synchronisation. Alerter sans tuer automatiquement une tâche pour un débit nul.
+- En l'absence de mesure fiable, afficher « mesure indisponible ». Ne modifier ni les paramètres natifs du noyau ni le SWAP.
+
+## 7. Intégrité — priorité 1
+
+- Conserver la vérification SHA-256 fichier par fichier, le contrôle de l'arborescence et la protection du mode reprise. Les fichiers valides ne sont pas recopiés.
+- La création et la reprise utilisent déjà synchronisation, démontage, `blockdev --flushbufs` et remontage en lecture seule avant la vérification. Documenter les contrôles effectivement réussis ; renforcer la relecture depuis le support lorsque nécessaire, avec méthode et limites explicites. Ne pas vider globalement les caches.
+- Le mode vérification autonome doit aussi documenter sa méthode de lecture, sans écrire sur le contenu.
+- Aucune réussite complète si fichier manquant, divergent, supplémentaire non attendu, erreur de synchronisation ou démontage. Conserver un état de reprise pertinent.
+- Contrôler l'empreinte officielle de l'image si disponible, sans confondre authenticité de l'ISO, intégrité des fichiers et validation de l'amorçage.
+
+## 8. Ergonomie et progression — priorité 2
+
+- Conserver les étapes préparation, copie/reprise, vérification ; rendre synchronisation, démontage et éjection visibles.
+- Afficher phase active, temps écoulé, octets traités, fichiers traités/total, débit instantané et moyen adapté à la phase.
+- Calculer une estimation lissée et réévaluée ; « estimation indisponible » si non fiable. Le bilan global n'atteint pas 100 % avant l'achèvement des contrôles et du démontage. Ne pas masquer les échecs de finalisation.
+- Ajouter un graphique simple lecture/écriture dans le diagnostic et une présentation finale lisible.
+- Refonte ultérieure : Accueil, Forge, Diagnostic, Benchmark, Intégrité, Historique, Rapports, Paramètres ; logo, écran d'accueil, gestion des canaux et export PDF/CSV/JSON.
+
+## 9. Benchmark et historique comparatif — priorité 2
+
+- Conserver le benchmark séquentiel déjà livré (64 Mio, 256 Mio, 1 Gio, 2 Gio ; synchronisations, SHA-256, lecture directe si possible et repli explicite).
+- Ajouter nombreux petits fichiers (profil de référence : 2 000 fichiers de 4, 16, 64 et 256 Kio ; 166,02 Mio avec répartition égale), latences, erreurs, débit et fichiers/s. Ajouter test prolongé facultatif (exemple : 3 Gio), avec SHA-256 source/destination.
+- Contrôler espace libre, cache, options de montage, identité du support et absence de tâche concurrente. Fichiers temporaires exclusifs, nettoyage sûr, aucun écrasement de données existantes. Avertissement de sauvegarde sur tout test d'écriture (risque des supports contrefaits).
+- Aucun test d'écriture sur un support occupé ; aucun formatage automatique ni changement de système de fichiers sans confirmation explicite.
+- Historique comparatif par clé, port nommé, vitesse négociée, système de fichiers (FAT32, exFAT, NTFS, ext4), taille et méthode, version Mahal, date et ISO si applicable. Comparaison non destructive des résultats existants ; ne jamais reformater pour comparer sans une demande explicite.
+- Séparer les mesures synthétiques de celles des créations réelles. Indiquer le contexte de cache et les limites de comparabilité ; produire recommandations factuelles.
+
+## 10. Chantiers complémentaires déjà identifiés
+
+- F3 : capacité réelle, contrefaçons, fiabilité ; distinguer diagnostic rapide en lecture seule, test en écriture dans l'espace libre et test intégral potentiellement destructif. Confirmation et sauvegarde ; aucune promesse de préserver les données d'une clé frauduleuse.
+- Gestionnaire des tâches et historiques : consultation, reprise, recherche, comparaison, rapports techniques ; conserver les résultats et distinguer l'intégrité du boot.
+- Sécurité : protection explicite des disques système, du home et du swap ; revalidation autour des opérations destructrices ; audit du helper privilégié, des permissions, des fichiers temporaires et de la mise à jour ; signature indépendante des releases et vérification avant installation.
+- Après V2 stable : prise en charge d'ISO Windows générales (WIM dépassant FAT32) et d'images Linux/IMG via moteurs adaptés, puis BIOS Legacy, multiboot, clonage et sauvegarde. Ces travaux ne doivent pas retarder la validation du moteur spécialisé SCCM de la V2.
+
+## 11. Feuille de route proposée
+
+| Version | Lot | Statut |
+|---|---|---|
+| 2.0.0-rc2 | Création, reprise, Debian | Publiée |
+| 2.0.0-rc3-dev1 | Diagnostic USB | Publiée |
+| 2.0.0-rc3-dev2 | Mise à jour au démarrage | Publiée |
+| 2.0.0-rc3-dev3 | Cartographie des ports | Publiée |
+| 2.0.0-rc3-dev4 | Benchmark séquentiel | Publiée |
+| 2.0.0-rc3-dev5 | Archivage automatique | Publiée (code constaté sur `dev`) |
+| 2.0.0-rc3-dev6 | Retrait sécurisé, intégrité documentée, archivage complémentaire | Développé — recette matérielle requise |
+| 2.0.0-rc3-dev7 | Bilan final et chronométrage | À développer — priorité 1 |
+| 2.0.0-rc3-dev8 | Surveillance bloc et noyau intégrée | À développer — priorité 1 |
+| 2.0.0-rc3-dev9 | Progression détaillée et graphique simple | À développer — priorité 2 |
+| 2.0.0-rc3-dev10 | Petits fichiers, latences, test prolongé | À développer — priorité 2 |
+| 2.0.0-rc3-dev11 | Comparatif par clé/port/FS/méthode | À développer — priorité 2 |
+| 2.0.0-rc3 | Recette consolidée des lots précédents | À valider |
+| 2.0.0-rc4 | F3 et historique avancé | À développer |
+| 2.0.0-rc5 | Refonte graphique, logo, écran d'accueil, exports | À développer |
+| 2.0.0-rc6 | Sécurité, signature des mises à jour, recette complète | À développer |
+| 2.0.0 STABLE | Première version stable après validation | À valider |
+| 2.1 et suivantes | Images bootables universelles, multiboot, clonage | Évolutions ultérieures |
+
+La répartition des lots est une proposition et ne constitue pas un engagement de livraison. Les priorités 1 passent avant les benchmarks supplémentaires.
+
+## 12. Recette de non-régression et matériel
+
+- Tests automatisés sans disque réel avant chaque packaging ; vérification du paquet extrait non privilégié et de l'installation/mise à jour Ubuntu MATE.
+- Refaire la recette sur une même image Windows/SCCM et plusieurs clés, même port et même méthode, entièrement via l'interface ; comparer les mesures intégrées au benchmark.
+- Tester ensuite des images Windows/SCCM d’environ 10 Gio et 116 Gio sur supports adaptés. Préserver tout support partiellement créé et préférer la reprise à l’effacement.
+- Tester fermeture de l'interface, service indépendant, pause, reprise, annulation, arrêt brutal et redémarrage. Vérifier l'absence de reformatage et de recopie inutile en reprise.
+- Tester la disponibilité des documents avant/après fin, fermeture, redémarrage et nettoyage ; contrôler les statuts d'échec et le rattrapage.
+- Tester liaison USB 2.0, déconnexion imprévue, erreurs d'E/S, les cas d'éjection de la section 4, les benchmarks sur supports de recette sauvegardés.
+- Valider UEFI et Secure Boot sur une machine de recette sans données sensibles, sans déclencher involontairement un déploiement SCCM.
+- Avant STABLE, terminer une recette matérielle et de sécurité ; les tests unitaires ne certifient ni la mémoire flash, ni l'amorçage, ni l'absence absolue de risque.
+
+## 13. Références techniques
+
+- Cahier des charges et code DEV5 : https://github.com/ThorinFutDeChene/Mahal/tree/v2.0.0-rc3-dev5
+- Retour de recette n° 001, fichier fourni par l'utilisateur (2 décembre 2026).
+- UDisks2, manuel de référence, opération `power-off` et avertissement relatif aux périphériques multi-unités : https://storaged.org/doc/udisks2-api/latest/udisksctl.1.html
