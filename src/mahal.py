@@ -210,7 +210,7 @@ def volume_label(src, files, iso):
     return label or fallback
 
 
-VERSION = '2.0.0-rc3-dev11'
+VERSION = '2.0.0-rc3-dev12'
 # Keep the original root-owned job store and global lock for RC1/RC2 compatibility.
 # Changing it would hide earlier checkpoints and permit concurrent legacy workers.
 BASE = Path('/var/lib/thorinux-cle-usb-v2')
@@ -472,11 +472,14 @@ class SessionMetrics:
                            verified_bytes=0, verified_files=0, source_read_bytes=0, target_read_bytes=0,
                            missing_files_observed=0, missing_dirs_observed=0,
                            divergent_files_observed=0, extra_entries_observed=0,
-                           resume_missing_files=0, resume_divergent_files=0)
+                           resume_missing_files=0, resume_divergent_files=0,
+                           resume_read_bytes=0, resume_checked_files=0)
         self.sync_seconds = 0.0
         self.pause_since = None
         self.pause_reason = None
         self.pause_times = {}
+        self.phase_pause_times = {}
+        self.pause_phase = None
         self.sync_active = 0
         self.final_sync_active = False
         self.final_sync_seconds = None
@@ -513,8 +516,10 @@ class SessionMetrics:
         now = self.clock()
         if self.pause_since is not None:
             self.pause_times[self.pause_reason] = self.pause_times.get(self.pause_reason,0.0) + max(0.0,now-self.pause_since)
+            self.phase_pause_times[self.pause_phase] = self.phase_pause_times.get(self.pause_phase, 0.0) + max(0.0, now-self.pause_since)
         self.pause_since = now if reason else None
         self.pause_reason = reason
+        self.pause_phase = self.phase if reason else None
 
     def finish(self):
         if self.ended is None:
@@ -536,10 +541,15 @@ class SessionMetrics:
         if self.pause_since is not None:
             pauses[self.pause_reason] = pauses.get(self.pause_reason,0.0)+max(0.0,now-self.pause_since)
         wait = sum(pauses.values())
+        phase_pauses = dict(self.phase_pause_times)
+        if self.pause_since is not None:
+            phase_pauses[self.pause_phase] = phase_pauses.get(self.pause_phase, 0.0) + max(0.0, now-self.pause_since)
+        active_phases = {key: max(0.0, val-phase_pauses.get(key, 0.0)) for key,val in phases.items()}
         def rate(n, duration):
             return n / duration if duration and duration > 0 else None
         return dict(schema=1, started=self.started, ended=self.ended, elapsed_seconds=seconds,
-                    active_phase=self.phase, phases_seconds=phases, counts=counts,
+                    active_phase=self.phase, phases_seconds=phases, phase_active_seconds=active_phases, counts=counts,
+                    sync_active=bool(self.sync_active), final_sync_active=self.final_sync_active,
                     pause_seconds=wait,pause_seconds_by_reason=pauses,elapsed_excluding_pauses_seconds=max(0.0,seconds-wait),
                     sync_seconds=self.sync_seconds, sync_calls=self.sync_calls, sync_failures=self.sync_failures,
                     periodic_sync_seconds=max(0.0, self.sync_seconds - (self.final_sync_seconds or 0.0)),
@@ -843,6 +853,8 @@ class Guard:
             healthy = available >= MIN_RECOVER and (psi is None or psi <= PSI_RECOVER)
             if not manual and healthy:
                 self.pressure_count = 0
+                if self.reporter.metrics:
+                    self.reporter.metrics.mark_pause()
                 self.reporter.emit(phase, percent, 'Reprise : ' + old_message, force=True)
                 return
             if manual:
@@ -850,6 +862,8 @@ class Guard:
             elif time.monotonic() - started >= MEMORY_TIMEOUT:
                 fail('Pression mémoire persistante. Arrêt propre ; utilise Reprendre après libération de RAM.')
             if manual != last_manual:
+                if self.reporter.metrics:
+                    self.reporter.metrics.mark_pause('manual' if manual else 'memory')
                 detail = 'Pause demandée.' if manual else 'Pause de protection mémoire : ' + gib(available) + ' disponibles.'
                 self.reporter.emit(phase, percent, detail, status='paused', force=True)
                 last_manual = manual
@@ -1056,18 +1070,18 @@ def stage_copy(src, dst, dirs, files, guard, report, batch, resume):
                 key = 'resume_divergent_files' if t.exists() else 'resume_missing_files'
                 metrics.counts[key] += 1
         check_total = 2 * sum(size for _, size in candidates)
+        metrics.metadata.update(resume_check_bytes=check_total, resume_check_files=len(candidates))
         checked = 0
         checked_files = 0
-        started = time.monotonic()
         report.emit(2, 0, f'Contrôle SHA-256 de {len(candidates)} fichiers existants ; {gib(check_total)} à lire.', force=True)
 
         def checking(n):
             nonlocal checked
             checked += n
-            elapsed = max(time.monotonic() - started, .001)
+            metrics.counts['resume_read_bytes'] = checked
             report.emit(2, min(49, 50 * checked / max(check_total, 1)),
                         f'Contrôle des fichiers existants : {gib(checked)} / {gib(check_total)} lus ; '
-                        f'{checked_files}/{len(candidates)} fichiers ; {checked/elapsed/2**20:.1f} Mio/s',
+                        f'{checked_files}/{len(candidates)} fichiers',
                         checked=checked, check_total=check_total)
 
         for rel, size in candidates:
@@ -1080,6 +1094,7 @@ def stage_copy(src, dst, dirs, files, guard, report, batch, resume):
                 planned.append((rel, size))
                 metrics.counts['resume_divergent_files'] += 1
             checked_files += 1
+            metrics.counts['resume_checked_files'] = checked_files
             checking(0)
         report.emit(2, 50, f'Contrôle terminé : {retained} fichiers conservés, {len(planned)} à copier.', force=True)
     else:
@@ -1107,24 +1122,13 @@ def stage_copy(src, dst, dirs, files, guard, report, batch, resume):
     base, weight = (50, 50) if resume else (0, 100)
     written = copied = 0
     metrics.switch('copy')
-    start = time.monotonic()
-    last_time, last_written, instant = start, 0, 0.0
     report.emit(2, base, f'Copie de {len(planned)} fichiers ; {gib(write_total)} à écrire.', force=True)
 
     def show(n=0):
-        nonlocal written, last_time, last_written, instant
+        nonlocal written
         written += n
-        now = time.monotonic()
-        elapsed = max(now - start, .001)
-        if now - last_time >= 1:
-            instant = (written - last_written) / (now - last_time) / 2**20
-            last_time, last_written = now, written
-        speed = written / elapsed
-        eta = (write_total - written) / speed if speed > 0 else None
-        eta_text = f'{eta/60:.1f} min' if eta is not None else 'calcul...'
         report.emit(2, min(99, base + weight * written / max(write_total, 1)),
                     f'Copie : {gib(written)} / {gib(write_total)} ; {copied}/{len(planned)} fichiers ; '
-                    f'{instant:.1f} Mio/s instantané, {speed/2**20:.1f} Mio/s moyen ; reste estimé {eta_text} ; '
                     f'{retained} conservés ({gib(kept_bytes)}).',
                     total=total, done=kept_bytes+written, written=written, copied=copied, retained=retained)
 
@@ -1134,10 +1138,10 @@ def stage_copy(src, dst, dirs, files, guard, report, batch, resume):
         copied += 1
         metrics.counts['copied_files'] = copied
         show()
-    report.emit(2, 99, 'Synchronisation finale des écritures…', force=True)
     before_sync = metrics.sync_seconds
     metrics.final_sync_active = True
     try:
+        report.emit(2, 99, 'Synchronisation finale des écritures…', force=True)
         batch.flush()
     except BaseException:
         metrics.final_sync_success = False
@@ -1158,7 +1162,6 @@ def stage_verify(src, dst, dirs, files, guard, report):
     total = sum(size for _, size in files)
     checked = 0
     count = 0
-    started = time.monotonic()
     report.emit(3, 0, 'Vérification indépendante SHA-256 : source et clé.', force=True)
     check_tree(dst, dirs, files, True, guard, metrics)
 
@@ -1166,8 +1169,7 @@ def stage_verify(src, dst, dirs, files, guard, report):
         nonlocal checked
         checked += n
         report.emit(3, min(99, 100 * checked / max(2 * total, 1)),
-                    f'Lecture de contrôle {gib(checked)} / {gib(2*total)} ; {count}/{len(files)} fichiers ; '
-                    f'{checked/max(time.monotonic()-started,.001)/2**20:.1f} Mio/s moyen',
+                    f'Lecture de contrôle {gib(checked)} / {gib(2*total)} ; {count}/{len(files)} fichiers',
                     verified=count)
 
     for rel, size in files:
@@ -2439,6 +2441,21 @@ def control_locked(action, uid, ident=None):
             fail('; '.join(errors))
 
 
+def load_progress():
+    import importlib.util
+    name = 'mahal_progress_view'
+    if name not in sys.modules:
+        spec = importlib.util.spec_from_file_location(name, Path(__file__).with_name('progress_view.py'))
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[name] = module
+        try:
+            spec.loader.exec_module(module)
+        except BaseException:
+            sys.modules.pop(name, None)
+            raise
+    return sys.modules[name]
+
+
 def load_io_monitor():
     import importlib.util
     name = 'mahal_io_monitor'
@@ -2684,6 +2701,7 @@ def gui_main(abnormal, log_event):
     notebook.set_scrollable(True)
     box.pack_start(notebook, True, True, 0)
     pages = {}
+    progress_view = load_progress()
     def add_page(ident, label):
         page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=7)
         page.set_border_width(10)
@@ -2698,13 +2716,34 @@ def gui_main(abnormal, log_event):
         info = Gtk.Label(label='Choisis Créer, Reprendre ou Vérifier pour ouvrir un nouvel onglet.', xalign=0)
         info.set_line_wrap(True)
         info.set_selectable(True)
-        page.pack_start(info, True, True, 0)
+        # Keep the new detailed text usable even on smaller displays.
+        detail_scroll = Gtk.ScrolledWindow()
+        detail_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        detail_scroll.set_min_content_height(120)
+        info.set_yalign(0)
+        detail_scroll.add(info)
+        page.pack_start(detail_scroll, True, True, 0)
+        graph = Gtk.Button(label='Graphique des débits USB')
+        if ident is not None:
+            page.pack_start(graph, False, False, 0)
+            def open_graph(*_):
+                data = pages[ident]
+                if data.get('graph_window') is not None:
+                    data['graph_window'].present()
+                    return
+                try:
+                    d = progress_view.show_graph(window, user_dir(uid)/ident, tab.get_text(), Gtk, GLib)
+                    data['graph_window'] = d
+                    d.connect('destroy', lambda *_: data.pop('graph_window', None))
+                except Exception as exc:
+                    dialog('Graphique indisponible', str(exc), Gtk.MessageType.WARNING)
+            graph.connect('clicked', open_graph)
         removal = Gtk.Label(xalign=0)
         removal.set_line_wrap(True)
         removal.set_selectable(True)
         page.pack_start(removal, False, False, 0)
         notebook.append_page(page, tab)
-        pages[ident] = dict(page=page, tab=tab, bars=bars, info=info, removal=removal)
+        pages[ident] = dict(page=page, tab=tab, bars=bars, info=info, removal=removal, estimator=progress_view.Estimate())
         page.show_all()
         return pages[ident]
     add_page(None, '+ Nouvelle tâche')
@@ -3135,9 +3174,12 @@ def gui_main(abnormal, log_event):
                              f"vérification logique : {short_rate(metrics['verified_logical_bytes_per_second'])}.")
                     if metrics.get('ended') is None:
                         text += ' Mesures partielles.'
+                io = load_io_monitor().read_summary(job) if busy else None
+                live_state = dict(s, status=status)
+                detail = data['estimator'].sample(live_state, io, busy=busy)
+                text += '\n' + progress_view.progress_text(detail, SessionMetrics.PHASES, status)
                 if busy:
-                    io = load_io_monitor().read_summary(job)
-                    text += '\n' + (load_io_monitor().short_text(io) if io and not io.get('finished') and time.time()-io['updated']<8 else 'E/S bloc : mesure indisponible.')
+                    text += '\n' + (load_io_monitor().short_text(io) if io and not io.get('finished') and progress_view.fresh(io.get('updated'), time.time()) else 'E/S bloc : mesure indisponible.')
                 for b,value in zip(data['bars'],s['bars']):
                     b.set_fraction(value/100); b.set_text(f'{value} %')
                 data['info'].set_text(f'{s["iso"]} — {s["disk"]}\nÉtat : {status} / service {u}\n{text}\nJournal : {job / "operations.log"}')
@@ -4763,6 +4805,21 @@ def self_test():
             eject.assert_not_called()
 
 
+        def test_progress_phase_active_excludes_only_its_pauses(self):
+            now=[0.0]
+            m=SessionMetrics(clock=lambda: now[0],wall=lambda: 10.0)
+            now[0]=1; m.switch('copy')
+            now[0]=2; m.mark_pause('manual')
+            now[0]=5
+            self.assertEqual(m.snapshot()['phase_active_seconds']['copy'],1)
+            now[0]=6; m.mark_pause()
+            now[0]=8; m.switch('verify')
+            now[0]=11; m.finish()
+            s=m.snapshot()
+            self.assertEqual(s['phase_active_seconds']['copy'],3)
+            self.assertEqual(s['phase_active_seconds']['verify'],3)
+            self.assertEqual(s['pause_seconds'],4)
+
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(Tests)
     return 0 if unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful() else 1
 
@@ -4781,7 +4838,8 @@ if __name__ == '__main__':
             benchmark_result = load_benchmark().self_test()
             reports_result = load_reports().self_test()
             monitor_result = load_io_monitor().self_test()
-            sys.exit(1 if engine_result or diagnostic_result or update_result or ports_result or benchmark_result or reports_result or monitor_result else 0)
+            progress_result = load_progress().self_test()
+            sys.exit(1 if engine_result or diagnostic_result or update_result or ports_result or benchmark_result or reports_result or monitor_result or progress_result else 0)
         elif len(sys.argv) == 4 and sys.argv[1] == '--benchmark':
             sys.exit(privileged_benchmark(*sys.argv[2:]))
         elif len(sys.argv) == 5 and sys.argv[1] == '--benchmark-worker':

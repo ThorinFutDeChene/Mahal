@@ -1,3 +1,9 @@
+## 2.0.0-rc3-dev12
+
+- Suivi individuel par onglet : phase, temps observé, pauses, compteurs de copie/reprise/vérification et débits logiques. Estimation lissée uniquement de la phase mesurable ; invalidation lors des pauses, synchronisations et lacunes.
+- Graphique non modal de lecture/écriture bloc, historique glissant de cinq minutes depuis les journaux JSONL existants, sans interpolation des mesures indisponibles. Aucune écriture sur les supports par le graphique.
+- 17 tests supplémentaires (241 au total), liaisons GTK Cairo ajoutées. Recette matérielle/GTK requise ; aucun changement du moteur de copie ni des seuils d'ordonnancement.
+
 ## 2.0.0-rc3-dev11
 - Isolation des tests loop de la table des montages réelle ; test supplémentaire du partage d’un loop créé par une tâche.
 

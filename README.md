@@ -2,7 +2,7 @@
 
 Logiciel de Thorinux Systems pour Ubuntu, développé en Python 3 / GTK 3.
 
-**État : développement 2.0.0-rc3-dev11.** Première version du parallélisme : deux tâches USB, onglets, priorité mémoire et registre protégé. Les contrôles de la DEV10 restent intégrés. La branche `main` reste réservée aux versions stables après validation.
+**État : développement 2.0.0-rc3-dev12.** Suivi individuel, estimation lissée par phase et graphique des E/S bloc. Les deux tâches simultanées, priorités et contrôles de la DEV11 restent intégrés. La branche `main` reste réservée aux versions stables après validation.
 
 ## Périmètre actuel
 
@@ -131,13 +131,20 @@ Le cahier des charges V2 est documenté dans `CAHIER_DES_CHARGES.md`. Mahal cré
 - Les décisions de pause/reprise et les temps de pause par motif sont archivés. Une pause en copie synchronise les écritures, et le partitionnement, le formatage et la finalisation ne sont pas suspendus arbitrairement. Les actions manuelles de pause restent limitées aux phases de copie et vérification. La reprise après interruption reste explicite, sans reformatage, avec revalidation des données.
 - Première implémentation à éprouver : aucun test matériel, systemd réel ou GTK n'a été exécuté dans le conteneur. Le plafond paramétrable, l'éjection manuelle parallèle, la politique anti-famine avancée et l'aide contextuelle circulaire ⓘ (RC5, priorité 2) restent à développer. Tester uniquement sur deux clés sauvegardées.
 
+## Progression individuelle et graphiques (RC3-dev12)
+
+- Dans chaque onglet : phase active, temps observé et temps de pause, volumes et fichiers traités/attendus, débit logique récent et moyen hors pauses lorsque calculables. Les compteurs de reprise séparent le contrôle SHA-256 des fichiers déjà présents et leur recopie ; en vérification, le volume lu inclut l'ISO et la clé. Le rapport technique conserve les compteurs exacts en octets.
+- Estimation du temps restant pour la phase de lecture ou de copie uniquement (pas pour toute la tâche) : moyenne exponentielle des intervalles monotones hors pauses, après deux intervalles positifs. Réinitialisation sur pause, changement de phase ou de total, progression nulle, rupture de mesure. Instantané et estimation indisponibles si les données sont anciennes (plus de 8 s), en pause ou en synchronisation. Les phases non quantifiables n'ont pas d'ETA ; la durée affichée est celle du dernier état persisté, pas un chronomètre inventé.
+- Le bouton **Graphique des débits USB** ouvre une fenêtre non modale liée à l'identifiant de la tâche. Lecture (bleu continu), écriture (orange discontinu) en Mo/s décimaux au niveau bloc, selon le temps monotone du collecteur. Fenêtre glissante des 5 dernières minutes observées, rafraîchie environ chaque seconde. Lecture bornée au dernier Mio de JSONL, pas de courbe entre les relevés indisponibles ni au travers d'un intervalle > 4 s. Les anciennes tâches sans mesures ne reçoivent aucune valeur artificielle. Les journaux complets restent archivés automatiquement ; le graphique n'écrit rien sur la clé.
+- Aucun changement des algorithmes de copie, du formatage, de l'éjection ou des seuils de l'ordonnanceur. L'interface requiert les liaisons Cairo de GTK (`python3-gi-cairo`). La recette GTK et les mesures sur matériel réel restent obligatoires.
+
 ## Installation sur Ubuntu MATE
 
 Télécharger le paquet et `SHA256SUMS.txt` depuis la publication GitHub, vérifier les empreintes des fichiers téléchargés puis :
 
 ```sh
 sha256sum --check SHA256SUMS.txt
-sudo apt install ./mahal_2.0.0-rc3-dev11_all.deb
+sudo apt install ./mahal_2.0.0-rc3-dev12_all.deb
 mahal --version
 mahal --self-test
 ```
@@ -150,7 +157,7 @@ Lancer ensuite **Mahal** depuis le menu des applications ou avec `mahal` (sans s
 bash build.sh
 ```
 
-La construction exécute les 224 tests unitaires sur fichiers temporaires et simulations (110 moteur, superviseurs, retrait, mesures, capacité, nettoyage et parallélisme, 15 diagnostic, 26 mise à jour et parcours de démarrage, 17 ports USB, 18 benchmark, 22 rapports, 16 surveillance bloc/noyau) avant de générer le paquet dans `dist/`. Aucun disque USB n'est utilisé par ces tests. Le paquet est indépendant de l'architecture CPU, mais le média produit est destiné au démarrage UEFI x86-64.
+La construction exécute les 241 tests unitaires sur fichiers temporaires et simulations (111 moteur, superviseurs, retrait, mesures, capacité, nettoyage et parallélisme, 15 diagnostic, 26 mise à jour et parcours de démarrage, 17 ports USB, 18 benchmark, 22 rapports, 16 surveillance bloc/noyau, 16 progression et graphiques) avant de générer le paquet dans `dist/`. Aucun disque USB n'est utilisé par ces tests. Le paquet est indépendant de l'architecture CPU, mais le média produit est destiné au démarrage UEFI x86-64.
 
 ## Implantation
 
@@ -160,6 +167,7 @@ La construction exécute les 224 tests unitaires sur fichiers temporaires et sim
 - `/opt/mahal/usb_benchmark.py` : benchmark séquentiel.
 - `/opt/mahal/io_monitor.py` : surveillance bloc/noyau, copiée dans le snapshot protégé de chaque nouvelle tâche.
 - `/opt/mahal/reports.py` : export automatique des rapports et journaux sans privilèges.
+- `/opt/mahal/progress_view.py` : estimation par phase et graphique en lecture seule.
 - `/opt/mahal/updates.py` : vérification et installation des publications GitHub.
 - `$XDG_CONFIG_HOME/mahal/updates.json` (par défaut `~/.config/mahal/updates.json`) : canal de mises à jour.
 - `/usr/bin/mahal` : lanceur.
@@ -170,7 +178,7 @@ La construction exécute les 224 tests unitaires sur fichiers temporaires et sim
 
 ## Validation et feuille de route
 
-Les tests unitaires intégrés ne constituent pas une validation matérielle ou un audit de sécurité. Avant de promouvoir en stable : installer sur Ubuntu MATE, valider Polkit, tester création/reprise après arrêt/redémarrage sur une clé USB dédiée et confirmer l'amorçage UEFI. Tester aussi le diagnostic sur des ports USB 2 et USB 3, des supports montés et non montés, et un journal inaccessible. Le benchmark séquentiel doit être validé sur des supports physiques (lecture directe, repli tamponné, verrou Polkit, annulation et retrait). Les créations simultanées, les petits fichiers, les latences, le contrôle F3, le comparatif graphique des débits et l’écran d’accueil ne sont pas inclus. La mise à jour doit encore être validée en conditions réelles (GTK, Polkit, APT et redémarrage).
+Les tests unitaires intégrés ne constituent pas une validation matérielle ou un audit de sécurité. Avant de promouvoir en stable : installer sur Ubuntu MATE, valider Polkit, tester création/reprise après arrêt/redémarrage sur une clé USB dédiée et confirmer l'amorçage UEFI. Tester aussi le diagnostic sur des ports USB 2 et USB 3, des supports montés et non montés, et un journal inaccessible. Le benchmark séquentiel doit être validé sur des supports physiques (lecture directe, repli tamponné, verrou Polkit, annulation et retrait). Les créations simultanées et les graphiques par tâche restent à valider sur deux supports réels. Les petits fichiers, les latences, le contrôle F3, le comparatif graphique entre supports et l’écran d’accueil ne sont pas inclus. La mise à jour doit encore être validée en conditions réelles (GTK, Polkit, APT et redémarrage).
 
 ## Licence
 

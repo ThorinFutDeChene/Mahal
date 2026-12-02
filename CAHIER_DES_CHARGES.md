@@ -176,6 +176,7 @@ Afficher dans l'interface et les rapports :
 - Afficher phase active, temps écoulé, octets traités, fichiers traités/total, débit instantané et moyen adapté à la phase.
 - Calculer une estimation lissée et réévaluée ; « estimation indisponible » si non fiable. Le bilan global n'atteint pas 100 % avant l'achèvement des contrôles et du démontage. Ne pas masquer les échecs de finalisation.
 - Ajouter un graphique simple lecture/écriture dans le diagnostic et une présentation finale lisible.
+- DEV12 : estimation lissée par phase mesurable, hors pauses, invalidée lors des changements de phase, synchronisations et lacunes. Graphique non modal par onglet, lecture et écriture bloc, historique visible de cinq minutes, sans interpolation des lacunes. Les archives conservent les relevés complets. Recette matérielle et GTK à effectuer.
 - Refonte ultérieure : Accueil, Forge, Diagnostic, Benchmark, Intégrité, Historique, Rapports, Paramètres ; logo, écran d'accueil, gestion des canaux et export PDF/CSV/JSON.
 
 ### Aide contextuelle de l’interface — priorité 2 (RC5)
@@ -216,8 +217,8 @@ Afficher dans l'interface et les rapports :
 | 2.0.0-rc3-dev8 | Bilan final et chronométrage | Publiée — recette réelle requise |
 | 2.0.0-rc3-dev9 | Surveillance bloc et noyau intégrée, contrôle de capacité explicite | Publiée — recette réelle requise |
 | 2.0.0-rc3-dev10 | Nettoyage ciblé des ressources de fin de tâche | Publiée — recette réelle requise |
-| 2.0.0-rc3-dev11 | Créations simultanées, un onglet et un service par clé, ordonnanceur mémoire à priorités | Première implémentation DEV — recette réelle requise |
-| 2.0.0-rc3-dev12 | Progression détaillée et graphique simple | À développer — priorité 2 |
+| 2.0.0-rc3-dev11 | Créations simultanées, un onglet et un service par clé, ordonnanceur mémoire à priorités | Publiée — recette réelle requise |
+| 2.0.0-rc3-dev12 | Progression détaillée et graphique simple | Implémentation DEV, recette matérielle requise — priorité 2 |
 | 2.0.0-rc3-dev13 | Petits fichiers, latences, test prolongé | À développer — priorité 2 |
 | 2.0.0-rc3-dev14 | Comparatif par clé/port/FS/méthode | À développer — priorité 2 |
 | 2.0.0-rc3 | Recette consolidée des lots précédents | À valider |
