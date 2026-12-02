@@ -3,15 +3,15 @@
 **Éditeur :** Thorinux Systems  
 **Projet :** `ThorinFutDeChene/Mahal` (public, GPL-3.0-only)  
 **Révision :** 2 décembre 2026 — retour de recette n° 001 et exigences complémentaires  
-**Référence de développement :** `2.0.0-rc3-dev7` (lot préparé sur la base de la DEV6).
+**Référence de développement :** `2.0.0-rc3-dev10` (lot préparé sur la base de la DEV9 publiée).
 
-Ce document complète le cahier des charges existant et rassemble les chantiers de la conversation et du retour de recette n° 001. Les éléments marqués « à développer » ne sont pas inclus dans la DEV7. Les validations logicielles ne remplacent pas la recette matérielle.
+Ce document complète le cahier des charges existant et rassemble les chantiers de la conversation et du retour de recette n° 001. Les éléments marqués « à développer » ne sont pas inclus dans la DEV10. Les validations logicielles ne remplacent pas la recette matérielle.
 
 ## 1. Contraintes permanentes
 
 - Logiciel libre, code public ; paquets Debian `.deb` ; installation `/opt/mahal/`, lanceur `/usr/bin/mahal`, fichier `.desktop`, icône Ubuntu et prise en charge d'Ubuntu MATE.
 - `main` réservé aux versions stables ; `dev` aux développements ; releases DEV et STABLE distinctes et sans rétrogradation automatique. Contrôle des mises à jour au démarrage, hors connexion non bloquante, confirmation et Polkit, contrôle SHA-256 et métadonnées du paquet, redémarrage après installation. Blocage des installations pendant une tâche USB. Signature indépendante à intégrer avant toute installation sans supervision.
-- Interface graphique non privilégiée. Service système indépendant pour les opérations privilégiées ; verrou commun entre créations, reprises, vérifications, benchmarks et mises à jour.
+- Interface graphique non privilégiée. Service système indépendant pour chaque opération privilégiée. Jusqu’à la DEV10 : verrou commun entre créations, reprises, vérifications, benchmarks et mises à jour. Évolution prioritaire : exclusion par disque et verrou global des mises à jour, selon la section suivante.
 - Conserver le moteur Windows/SCCM GPT/EFI/FAT32 UEFI x86-64, le contrôle préalable de l'ISO et de WinPE, la vérification SHA-256 fichier par fichier, la reprise sans reformatage, la détection des interruptions, la pause et l'annulation, la protection mémoire et les journaux.
 - Ne pas modifier automatiquement le SWAP, les paramètres globaux du cache ou les limites natives des requêtes USB (`max_sectors_kb`). Toute optimisation du moteur doit être justifiée par une mesure comparative.
 - Préserver les données de l'utilisateur, les checkpoints et les anciens rapports lors des mises à jour, désinstallations et nettoyages. Les données utilisateur ne doivent jamais servir de source d'autorité pour une opération privilégiée.
@@ -27,6 +27,38 @@ Ce document complète le cahier des charges existant et rassemble les chantiers 
 - Recette : tester les quatre cas, la réponse réseau tardive, l’annulation de Polkit, un échec APT et une opération active. Vérifier la préservation des points de reprise et rapports.
 
 **État DEV7 :** parcours et tests automatisés intégrés ; recette GTK/Polkit/APT réelle nécessaire.
+
+### Nettoyage des ressources de fin de tâche — priorité 1
+
+- Contrôle systématique après création, reprise, vérification, échec ou annulation : montages de la tâche, arrêt de son collecteur, répertoires temporaires vides, association loop à l’ISO et libération normale après démontage.
+- Suppression uniquement des résidus temporaires propres à la tâche et identifiés dans son répertoire protégé ; aucune suppression récursive d’un montage, aucun détachement forcé d’un loop, aucun effacement des checkpoints, ISO, documents ou fichiers inconnus. Un loop préexistant ou partagé doit rester disponible pour ses autres utilisateurs.
+- Bilan final avec état distinct du nettoyage, des fichiers vérifiés et du retrait sécurisé. En cas d’incertitude ou d’erreur, expliciter les ressources restantes et ne pas annoncer un nettoyage intégral.
+- Maintenir les synchronisations et les indications ciblées au noyau. Ne jamais vider globalement le cache RAM ou le SWAP. Les résultats des demandes de libération mémoire restent dépendants du noyau.
+
+**État DEV10 :** contrôle ciblé et tests automatisés intégrés ; observation réelle des loops et des montages à valider.
+
+### Créations simultanées, un onglet par clé — priorité 1 (prochain lot DEV11)
+
+**Objectif :** pouvoir lancer plusieurs créations indépendantes sans attendre la fin de la précédente, y compris depuis la même image ISO ; pouvoir suivre chaque clé individuellement dans une seule fenêtre Mahal. Cette fonctionnalité doit être développée avant les graphiques et les benchmarks supplémentaires.
+
+**Interface et cycle de vie :**
+
+- Un bouton « Nouvelle création » ouvre un nouvel onglet de préparation. Chaque onglet permet sa propre sélection ISO et USB et ses propres contrôles de capacité et confirmations destructrices. Le lancement d’une tâche n’empêche pas d’ouvrir un autre onglet et de lancer une autre clé admissible.
+- Un onglet par clé/tâche en cours, libellé par modèle, capacité et identifiant distinctif ; état (préparation, copie, pause, vérification, synchronisation, éjection, terminé, erreur) et progression individuels. Les clés déjà réservées ne sont pas sélectionnables ailleurs.
+- Dans chaque onglet : pause/reprise, annulation, journal, bilan et éjection ciblés. Fermer un onglet de suivi ou la fenêtre ne doit ni annuler ni arrêter silencieusement le service ; pouvoir retrouver les onglets actifs au prochain lancement. Un nouvel onglet n’efface pas le résultat de la tâche précédente.
+- Les rapports, journaux, télémétrie, checkpoints et commandes de reprise restent indépendants et sont associés à l’identifiant unique de la tâche, sans dialogue de destination. Après panne ou redémarrage, présenter chaque tâche interrompue ; vérifier son identité avant reprise, sans reformater automatiquement.
+
+**Architecture et sécurité :**
+
+- Faire évoluer `active.json`, `latest`, le contrôle des services et le verrou commun vers un registre protégé multi-tâches et des réservations par disque physique entier (pas par partition, nom `/dev/sdX` ou numéro de série seul). Revalidation de l’instance noyau et de l’identité autour des écritures. Réservations atomiques entre instances de Mahal et entre utilisateurs, conservées jusqu’à l’arrêt confirmé du service et la finalisation. Refuser les identités ambiguës et les états inconnus. Préserver la lecture et la reprise des tâches des anciennes versions ; refuser le parallélisme en présence d’un service historique actif tant que sa compatibilité n’est pas établie.
+- Conserver une exclusion système pour les mises à jour : aucun téléchargement/install accepté pendant une tâche active lorsque le parcours le bloque, aucune installation pendant une opération USB, une finalisation ou une réservation non résolue. Les opérations benchmark, F3 et éjection doivent respecter les réservations ; conserver l’exclusion globale pour les modules qui ne sont pas encore compatibles.
+- Contrôler les dépendances croisées : ne pas formater un disque utilisé comme source ISO, volume de rapports, support d’une autre tâche ou périphérique partagé ; revérifier les descendants et empêcher toute éjection affectant une autre clé, même via un hub ou un lecteur multi-unités.
+- Chaque tâche possède son propre montage et service, et son suivi d’E/S. La lecture simultanée d’une même ISO est permise si les montages/loops partagés sont gérés sans destruction ; la DEV10 ne sait pas encore distinguer tous les loops concurrents. Ne jamais détacher un loop utilisé par une autre tâche ni nettoyer ses ressources. Si un support est déconnecté, ne mettre en échec que la tâche affectée.
+- Limiter la charge agrégée CPU/RAM/E/S. Proposition initiale à valider en recette : deux créations simultanées, limite paramétrable après validation matérielle ; prise en compte de la RAM, du swap, de la pression mémoire et des contrôleurs USB partagés. Les protections mémoire individuelles restent nécessaires ; ajouter une supervision collective et prévenir les pauses simultanées incohérentes. Le débit partagé du contrôleur peut diminuer, sans conclure à une anomalie.
+
+**Recette obligatoire :** deux clés sur la même ISO, deux clés sur des ISO différentes, lancement concurrent sur une même clé refusé, changements de noms de périphériques, retrait imprévu de l’une pendant que l’autre continue, pause/annulation/éjection ciblées, fermeture/réouverture de la fenêtre, interruption et reprise de plusieurs tâches, conservation de tous les journaux, pression mémoire agrégée, blocage des mises à jour et nettoyage indépendant. Les tests simulés ne remplacent pas une recette avec deux supports sauvegardés.
+
+**État DEV10 :** exigence inscrite, non implémentée. Le verrou global reste en vigueur jusqu’à la validation du nouveau moteur.
 
 ## 2. Référence de recette
 
@@ -162,10 +194,12 @@ Afficher dans l'interface et les rapports :
 | 2.0.0-rc3-dev6 | Retrait sécurisé, intégrité documentée, archivage complémentaire | Publiée (code constaté sur `dev`) — recette matérielle requise |
 | 2.0.0-rc3-dev7 | Parcours de mise à jour au démarrage | Publiée — recette réelle requise |
 | 2.0.0-rc3-dev8 | Bilan final et chronométrage | Publiée — recette réelle requise |
-| 2.0.0-rc3-dev9 | Surveillance bloc et noyau intégrée, contrôle de capacité explicite | Développée — priorité 1, recette réelle requise |
-| 2.0.0-rc3-dev10 | Progression détaillée et graphique simple | À développer — priorité 2 |
-| 2.0.0-rc3-dev11 | Petits fichiers, latences, test prolongé | À développer — priorité 2 |
-| 2.0.0-rc3-dev12 | Comparatif par clé/port/FS/méthode | À développer — priorité 2 |
+| 2.0.0-rc3-dev9 | Surveillance bloc et noyau intégrée, contrôle de capacité explicite | Publiée — recette réelle requise |
+| 2.0.0-rc3-dev10 | Nettoyage ciblé des ressources de fin de tâche | Développée — priorité 1, recette réelle requise |
+| 2.0.0-rc3-dev11 | Créations simultanées, un onglet et un service par clé | À développer — priorité 1 |
+| 2.0.0-rc3-dev12 | Progression détaillée et graphique simple | À développer — priorité 2 |
+| 2.0.0-rc3-dev13 | Petits fichiers, latences, test prolongé | À développer — priorité 2 |
+| 2.0.0-rc3-dev14 | Comparatif par clé/port/FS/méthode | À développer — priorité 2 |
 | 2.0.0-rc3 | Recette consolidée des lots précédents | À valider |
 | 2.0.0-rc4 | F3 et historique avancé | À développer |
 | 2.0.0-rc5 | Refonte graphique, logo, écran d'accueil, exports | À développer |

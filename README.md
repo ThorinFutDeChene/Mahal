@@ -2,7 +2,7 @@
 
 Logiciel de Thorinux Systems pour Ubuntu, développé en Python 3 / GTK 3.
 
-**État : développement 2.0.0-rc3-dev9.** Cette version ajoute la surveillance des E/S bloc et des événements noyau pendant les tâches et explicite le contrôle de capacité avant écriture. Elle conserve le bilan technique, le parcours de mise à jour, le retrait sécurisé UDisks2, l’archivage et les autres modules précédents. La branche `main` est réservée aux versions stables après validation.
+**État : développement 2.0.0-rc3-dev10.** Contrôle final et nettoyage ciblé des ressources de chaque tâche, en conservant la surveillance, le bilan, le retrait sécurisé, la reprise, l’archivage et les autres modules. La branche `main` reste réservée aux versions stables après validation.
 
 ## Périmètre actuel
 
@@ -115,13 +115,21 @@ Le cahier des charges V2 est documenté dans `CAHIER_DES_CHARGES.md`. Mahal cré
 - Les relevés et événements sont conservés dans le journal système de tâche (`io-samples.jsonl` et `io-summary.json`) puis exportés sans privilèges dans `Documents/Mahal/Journaux/*_io.jsonl`, avec résumé TXT/JSON et lien dans l'historique. Le collecteur survit à la fermeture de l'interface tant que le service fonctionne. Un arrêt brutal laisse les derniers relevés persistés, sans reconstitution fictive ; aucune destination à choisir. Une panne de la télémétrie ne transforme pas à elle seule une création valide en échec.
 - Aucun formatage ou test supplémentaire n'est lancé par la surveillance. Aucun réglage natif du noyau, vidage global du cache ou changement de SWAP. Les courbes et l'ergonomie avancée restent le prochain chantier. Les essais sur support physique restent nécessaires.
 
+## Nettoyage ciblé de fin de tâche (RC3-dev10)
+
+- Le service contrôle les montages `iso` et `usb` de son propre répertoire de tâche avec `/proc/self/mountinfo`, refuse les montages imbriqués ou superposés, utilise uniquement le démontage normal et retire les répertoires devenus vides. Aucun effacement récursif d'un point de montage.
+- Avant et après le montage ISO, une observation de l'identité de son fichier (inode et périphérique) et du loop associé est persistée dans `resources.json`. Après démontage, le service attend brièvement la libération normale du loop par le noyau. Aucun `losetup -d` forcé : les associations préexistantes, partagées ou ambiguës sont préservées ; une libération non confirmée est signalée. Le suivi est aussi utilisable lors du nettoyage manuel d'une tâche arrêtée.
+- Après arrêt confirmé du collecteur E/S, les seuls résidus supprimables sont les fichiers atomiques `.state-*` et `.io-*` conformes du répertoire système protégé de la tâche. Aucune suppression de l'ISO, de fichiers de la clé, des checkpoints, des journaux, de l'historique ou des fichiers inconnus. Les liens symboliques et fichiers non conformes sont conservés avec avertissement. Les résidus d'un collecteur non arrêté sont conservés.
+- Le bilan TXT/JSON contient le résultat du nettoyage, des démontages, de l'observation du loop et de l'arrêt de la surveillance. L'intégrité, le retrait sécurisé et le nettoyage sont des résultats distincts. Aucune libération totale de la RAM n'est promise : les indications `posix_fadvise` restent indicatives et le noyau gère son cache. Aucun `drop_caches` global ni `swapoff`.
+- **Créations simultanées (prochain lot prioritaire, RC3-dev11) :** onglet et service indépendants par clé, verrous par disque et exclusion globale des mises à jour, reprise et éjection ciblées, coordination des ressources mémoire et des ISO partagées. La DEV10 conserve volontairement le verrou global et ne permet pas encore plusieurs créations à la fois. Voir le cahier des charges pour les critères de sécurité et de recette.
+
 ## Installation sur Ubuntu MATE
 
 Télécharger le paquet et `SHA256SUMS.txt` depuis la publication GitHub, vérifier les empreintes des fichiers téléchargés puis :
 
 ```sh
 sha256sum --check SHA256SUMS.txt
-sudo apt install ./mahal_2.0.0-rc3-dev9_all.deb
+sudo apt install ./mahal_2.0.0-rc3-dev10_all.deb
 mahal --version
 mahal --self-test
 ```
@@ -134,7 +142,7 @@ Lancer ensuite **Mahal** depuis le menu des applications ou avec `mahal` (sans s
 bash build.sh
 ```
 
-La construction exécute les 187 tests unitaires sur fichiers temporaires et simulations (73 moteur, superviseurs, retrait, mesures et capacité, 15 diagnostic, 26 mise à jour et parcours de démarrage, 17 ports USB, 18 benchmark, 22 rapports, 16 surveillance bloc/noyau) avant de générer le paquet dans `dist/`. Aucun disque USB n'est utilisé par ces tests. Le paquet est indépendant de l'architecture CPU, mais le média produit est destiné au démarrage UEFI x86-64.
+La construction exécute les 203 tests unitaires sur fichiers temporaires et simulations (89 moteur, superviseurs, retrait, mesures, capacité et nettoyage, 15 diagnostic, 26 mise à jour et parcours de démarrage, 17 ports USB, 18 benchmark, 22 rapports, 16 surveillance bloc/noyau) avant de générer le paquet dans `dist/`. Aucun disque USB n'est utilisé par ces tests. Le paquet est indépendant de l'architecture CPU, mais le média produit est destiné au démarrage UEFI x86-64.
 
 ## Implantation
 
@@ -154,7 +162,7 @@ La construction exécute les 187 tests unitaires sur fichiers temporaires et sim
 
 ## Validation et feuille de route
 
-Les tests unitaires intégrés ne constituent pas une validation matérielle ou un audit de sécurité. Avant de promouvoir en stable : installer sur Ubuntu MATE, valider Polkit, tester création/reprise après arrêt/redémarrage sur une clé USB dédiée et confirmer l'amorçage UEFI. Tester aussi le diagnostic sur des ports USB 2 et USB 3, des supports montés et non montés, et un journal inaccessible. Le benchmark séquentiel doit être validé sur des supports physiques (lecture directe, repli tamponné, verrou Polkit, annulation et retrait). Les petits fichiers, les latences, le contrôle F3, le comparatif graphique des débits et l’écran d’accueil ne sont pas inclus. La mise à jour doit encore être validée en conditions réelles (GTK, Polkit, APT et redémarrage).
+Les tests unitaires intégrés ne constituent pas une validation matérielle ou un audit de sécurité. Avant de promouvoir en stable : installer sur Ubuntu MATE, valider Polkit, tester création/reprise après arrêt/redémarrage sur une clé USB dédiée et confirmer l'amorçage UEFI. Tester aussi le diagnostic sur des ports USB 2 et USB 3, des supports montés et non montés, et un journal inaccessible. Le benchmark séquentiel doit être validé sur des supports physiques (lecture directe, repli tamponné, verrou Polkit, annulation et retrait). Les créations simultanées, les petits fichiers, les latences, le contrôle F3, le comparatif graphique des débits et l’écran d’accueil ne sont pas inclus. La mise à jour doit encore être validée en conditions réelles (GTK, Polkit, APT et redémarrage).
 
 ## Licence
 

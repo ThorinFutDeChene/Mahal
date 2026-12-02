@@ -3,8 +3,8 @@ set -euo pipefail
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
 export LC_ALL=C.UTF-8
 umask 022
-version=2.0.0-rc3-dev9
-# The internal Debian Version is 2.0.0~rc3~dev8. Avoid tilde in GitHub asset names.
+version=2.0.0-rc3-dev10
+# The internal Debian Version is 2.0.0~rc3~dev10. Avoid tilde in GitHub asset names.
 package="mahal_${version}_all.deb"
 for cmd in dpkg-deb python3 install gzip sha256sum; do
     command -v "$cmd" >/dev/null || { echo "Missing: $cmd" >&2; exit 1; }

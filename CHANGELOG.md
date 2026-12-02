@@ -1,3 +1,10 @@
+## 2.0.0-rc3-dev10
+
+- Contrôle final des montages de tâche, démontage normal et suppression limitée aux répertoires vides ; refus des montages imbriqués, superposés ou résiduels.
+- Observation du loop associé à l’ISO avant/après montage et contrôle de sa libération après démontage ; aucun détachement forcé, protection des associations préexistantes ou ambiguës.
+- Nettoyage limité aux résidus atomiques internes conformes après arrêt du collecteur ; préservation des checkpoints, journaux, données utilisateur et historiques. Résultat distinct dans le bilan technique, sans purge globale de RAM/SWAP.
+- 16 tests supplémentaires (203 au total). Cahier des charges : créations simultanées et onglet par clé passent en priorité 1 pour le prochain lot ; pas encore disponibles dans cette version.
+
 ## 2.0.0-rc3-dev9
 
 - Contrôle explicite de la capacité avant écriture : volume logique, marge FAT/GPT renforcée, refus avant formatage et espace libre réel après formatage.

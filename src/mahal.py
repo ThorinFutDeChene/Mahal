@@ -210,7 +210,7 @@ def volume_label(src, files, iso):
     return label or fallback
 
 
-VERSION = '2.0.0-rc3-dev9'
+VERSION = '2.0.0-rc3-dev10'
 # Keep the original root-owned job store and global lock for RC1/RC2 compatibility.
 # Changing it would hide earlier checkpoints and permit concurrent legacy workers.
 BASE = Path('/var/lib/thorinux-cle-usb-v2')
@@ -639,6 +639,15 @@ def task_summary(state):
              'Éjection : ' + val((state.get('removal') or {}).get('status')),
              'Méthode : ' + val(state.get('verification_method')), 'Démarrage UEFI / Secure Boot : à tester sur la cible.',
              'Dernier état : ' + val(state.get('message'))]
+    cleanup = state.get('resource_cleanup')
+    if cleanup:
+        temps = cleanup['temporary']
+        lines += ['', 'NETTOYAGE DES RESSOURCES', cleanup['message'],
+                  'Loop : ' + cleanup['loop']['message'],
+                  'Fichiers temporaires internes supprimés : ' + str(len(temps['removed'])),
+                  'Surveillance arrêtée : ' + ('Oui' if cleanup['monitor_stopped'] else 'Non confirmé'),
+                  'Erreurs de montage / nettoyage : ' + ('; '.join(cleanup['mount_errors'] + temps['errors']) or 'Aucune signalée'),
+                  cleanup['cache_policy']]
     capacity = meta.get('capacity_preflight')
     if capacity:
         lines += ['', 'CONTRÔLE DE CAPACITÉ AVANT ÉCRITURE',
@@ -699,8 +708,11 @@ class Reporter:
             try:
                 if not self.io_monitor.stop():
                     self.state['io_monitor_error'] = 'Arrêt de la surveillance non confirmé ; derniers relevés disponibles.'
+                    return False
             except Exception as exc:
                 self.state['io_monitor_error'] = str(exc)
+                return False
+        return True
 
     def begin_session(self, config):
         self.metrics = SessionMetrics()
@@ -1134,19 +1146,177 @@ def run_wim_verify(boot, job, guard):
         fail(f'WinPE invalide ou contrôle interrompu (code {p.returncode}). Voir wim-verification.log.')
 
 
+def mount_entries(path, text=None):
+    """Exact mountpoint and descendants, including bind/stacked mounts."""
+    if text is None:
+        text = Path('/proc/self/mountinfo').read_text(encoding='utf-8', errors='surrogateescape')
+    target = str(path)
+    result = []
+    for line in text.splitlines():
+        fields = line.split(' ')
+        if len(fields) < 7 or '-' not in fields:
+            fail('Table des montages illisible.')
+        location = re.sub(r'\\([0-7]{3})', lambda m: chr(int(m.group(1), 8)), fields[4])
+        if location == target or location.startswith(target + '/'):
+            result.append({'path': location, 'device': fields[2]})
+    return result
+
+
+def loop_inventory(iso_identity):
+    """Read-only inventory by backing inode/device, never by loop name alone."""
+    result = subprocess.run(['/usr/sbin/losetup', '--list', '--json', '--output',
+        'NAME,MAJ:MIN,BACK-INO,BACK-MAJ:MIN,AUTOCLEAR'], capture_output=True,
+        text=True, timeout=5, env={**os.environ, 'LC_ALL':'C'})
+    if result.returncode:
+        fail('Inventaire loop indisponible : ' + result.stderr.strip())
+    records = json.loads(result.stdout)['loopdevices']
+    if not isinstance(records, list):
+        fail('Inventaire loop invalide.')
+    wanted = f'{os.major(iso_identity[0])}:{os.minor(iso_identity[0])}'
+    matched = []
+    for item in records:
+        dev = str(item['maj:min'])
+        if not re.fullmatch(r'\d+:\d+', dev):
+            fail('Identité loop invalide.')
+        if int(item['back-ino']) != iso_identity[1] or str(item['back-maj:min']) != wanted:
+            continue
+        seq = optional_text(Path('/sys/dev/block') / dev / 'diskseq')
+        matched.append({'name': str(item['name']), 'device': dev,
+                        'diskseq': seq, 'autoclear': item['autoclear']})
+    return matched
+
+
+def loop_key(record):
+    # Missing diskseq is deliberately conservative: no destructive action is taken.
+    return record['device'], record.get('diskseq')
+
+
+def record_loop_before(job, iso_identity):
+    record = {'schema': 1, 'boot_id': boot_id(), 'iso_identity': iso_identity,
+              'baseline': None, 'mounted': None}
+    try:
+        record['baseline'] = loop_inventory(iso_identity)
+    except Exception as exc:
+        record['observation_error'] = str(exc)
+    atomic_json(job / 'resources.json', record)
+    return record
+
+
+def record_loop_after(job, record):
+    try:
+        mounts_here = mount_entries(job / 'iso')
+        if len(mounts_here) != 1 or mounts_here[0]['path'] != str(job / 'iso'):
+            fail('Montage ISO absent ou ambigu.')
+        loops = [r for r in loop_inventory(record['iso_identity'])
+                 if r['device'] == mounts_here[0]['device']]
+        if len(loops) != 1:
+            fail('Association loop / ISO non confirmée.')
+        record['mounted'] = loops[0]
+    except Exception as exc:
+        record['observation_error'] = str(exc)
+    atomic_json(job / 'resources.json', record)
+
+
+def check_loop_release(job, timeout=3):
+    """Let normal unmount/autoclear release loops. Never detach by guessed name."""
+    try:
+        if not (job / 'resources.json').exists():
+            return {'status': 'not_tracked', 'message': 'Aucun suivi loop enregistré (ancienne tâche ou montage non atteint).'}
+        record = read_json(job / 'resources.json')
+        if record['boot_id'] != boot_id():
+            return {'status':'released_by_reboot', 'message':'Instance loop de la tâche terminée avec le noyau précédent.'}
+        if record['baseline'] is None:
+            fail('Inventaire avant montage indisponible ; propriété du loop non confirmée.')
+        baseline = {loop_key(r) for r in record['baseline']}
+        mounted = record.get('mounted')
+        shared = mounted is not None and loop_key(mounted) in baseline
+        deadline = time.monotonic() + timeout
+        while True:
+            current = loop_inventory(record['iso_identity'])
+            remaining = [r for r in current if loop_key(r) not in baseline]
+            # Never mistake a loop with an unreadable sequence for release.
+            if not remaining:
+                if shared:
+                    return {'status':'shared', 'message':'Loop préexistant réutilisé ; non détaché par Mahal.', 'loop':mounted}
+                if mounted is not None:
+                    return {'status':'released', 'message':'Association loop de cette ISO libérée après démontage.', 'loop':mounted}
+                return {'status':'not_observed', 'message':'Aucun nouveau loop de cette ISO observé après nettoyage ; montage initial non confirmé.'}
+            if time.monotonic() >= deadline:
+                return {'status':'remaining', 'message':'Association(s) loop encore présente(s) ou attribution ambiguë ; aucun détachement forcé.',
+                        'remaining':remaining, 'loop':mounted}
+            time.sleep(.2)
+    except Exception as exc:
+        return {'status':'unknown', 'message':'Libération loop non confirmée : ' + str(exc)}
+
+
 def unmount_owned(job):
     failures = []
     for name in ('usb', 'iso'):
         path = job / name
-        if os.path.ismount(path):
-            try:
+        try:
+            records = mount_entries(path)
+            if len(records) > 1 or (records and records[0]['path'] != str(path)):
+                fail('Montage imbriqué ou superposé : nettoyage automatique refusé.')
+            if records:
+                if path.is_symlink():
+                    fail('Chemin de montage symbolique : refus.')
                 cmd('umount', '--', path)
-            except Exception as e:
-                failures.append(str(e))
-        if path.exists() and not os.path.ismount(path):
-            with contextlib.suppress(OSError):
-                path.rmdir()
+            if mount_entries(path):
+                fail('Montage résiduel après démontage.')
+            if path.exists() or path.is_symlink():
+                if path.is_symlink():
+                    fail('Répertoire de montage symbolique conservé.')
+                path.rmdir()  # Never recursively delete a mountpoint or its contents.
+        except Exception as exc:
+            failures.append(f'{name} : {exc}')
     return failures
+
+
+def clean_atomic_temps(job, *, monitor_stopped=True, owner=0):
+    """Only abandoned mkstemp files in the protected job directory, not data/logs."""
+    removed, errors = [], []
+    dfd = None
+    try:
+        dfd = os.open(job, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        st = os.fstat(dfd)
+        if st.st_uid != owner or st.st_mode & 0o022:
+            fail('Répertoire de tâche non protégé.')
+        for name in os.listdir(dfd):
+            if not re.fullmatch(r'\.(?:state|io)-[a-z0-9_]{8}', name):
+                continue
+            if name.startswith('.io-') and not monitor_stopped:
+                errors.append(name + ' : collecteur non arrêté, fichier conservé.')
+                continue
+            try:
+                st = os.stat(name, dir_fd=dfd, follow_symlinks=False)
+                if not stat.S_ISREG(st.st_mode) or st.st_uid != owner or st.st_nlink != 1 or st.st_mode & 0o022:
+                    fail('Objet temporaire non conforme, conservé.')
+                os.unlink(name, dir_fd=dfd)
+                removed.append(name)
+            except OSError as exc:
+                errors.append(f'{name} : {exc}')
+            except RuntimeError as exc:
+                errors.append(f'{name} : {exc}')
+        if removed:
+            os.fsync(dfd)
+    except Exception as exc:
+        errors.append(str(exc))
+    finally:
+        if dfd is not None:
+            os.close(dfd)
+    return {'removed':removed, 'errors':errors}
+
+
+def cleanup_result(job, mount_errors, monitor_stopped=True):
+    loop = check_loop_release(job)
+    temps = clean_atomic_temps(job, monitor_stopped=monitor_stopped)
+    confirmed = not mount_errors and not temps['errors'] and monitor_stopped and loop['status'] in (
+        'released', 'released_by_reboot', 'shared')
+    return {'status':'confirmed' if confirmed else 'not_confirmed', 'mount_errors':mount_errors,
+            'loop':loop, 'temporary':temps, 'monitor_stopped':bool(monitor_stopped),
+            'message':('Nettoyage des ressources de cette tâche confirmé.' if confirmed else
+                       'Nettoyage des ressources non entièrement confirmé ; consulter le bilan.'),
+            'cache_policy':'Synchronisations et fadvise ciblés ; aucun drop_caches global, aucun swapoff.'}
 
 
 def ensure_selected(config):
@@ -1208,7 +1378,9 @@ def perform(job, config, report, guard):
     checkpoint_save(job, cp, config['gid'])
     metrics.switch('inventory')
     report.emit(1, 9, 'Empreinte ISO enregistrée ; montage en lecture seule.', force=True)
+    resources = record_loop_before(job, config['iso_identity'])
     cmd('mount', '-o', 'loop,ro,nosuid,nodev,noexec', iso, src)
+    record_loop_after(job, resources)
     report.emit(1, 10, 'Inventaire et contrôle FAT32 / UEFI.', force=True)
     dirs, files = inventory(src, guard, lambda n, d: report.emit(
         1, 10, f'Inventaire : {n} fichiers, {d} dossiers recensés.'))
@@ -1650,7 +1822,10 @@ def service_worker(job):
         report.state['removal'] = removal
         message += ' | ' + ('Éjection confirmée à la fin de cette tâche.' if removal['status'] == 'confirmed' else UNSAFE_REMOVE + ' ' + removal['message'])
         try:
-            report.stop_monitor()
+            monitor_stopped = report.stop_monitor()
+            cleanup = cleanup_result(job, errors, monitor_stopped)
+            report.state['resource_cleanup'] = cleanup
+            message += ' | ' + cleanup['message']
             report.finish(status, message)
         finally:
             finish_report_watcher(exporter)
@@ -1736,7 +1911,7 @@ def launch(mode, iso_name, expected_json, selected_major, selected_uuid):
         fcntl.flock(lock, fcntl.LOCK_EX)
         ensure_idle()
         previous_job = latest_job(uid)
-        if previous_job and any(os.path.ismount(previous_job / name) for name in ('iso', 'usb')):
+        if previous_job and any(mount_entries(previous_job / name) for name in ('iso', 'usb')):
             fail('La tâche précédente laisse des montages actifs. Utilise Nettoyer la dernière tâche.')
         iso = Path(iso_name).resolve(strict=True)
         if iso.suffix.lower() != '.iso':
@@ -1781,6 +1956,8 @@ def recover_latest(ident):
         check_disk(disk, user)
         report = Reporter(job, old)
         report.state = state
+        report.state['resource_cleanup'] = cleanup_result(job, errors)
+        report.state['cleanup_unmount_ok'] = not errors
         status = recovery_status(state, unit_state(old['unit']))
         detail = failure_detail(old['unit'], cp) if status == 'interrupted' else state['message']
         report.finish(status, state['message'] + ' | Reprise demandée. ' + detail)
@@ -1830,14 +2007,17 @@ def control_locked(action, uid):
         if state not in ('inactive', 'failed'):
             fail(f'Nettoyage refusé : état du service {state}.')
         errors = unmount_owned(job)
-        if errors:
-            fail('; '.join(errors))
         old = read_json(job / 'state.json')
         report = Reporter(job, config)
         report.state = old
+        cleanup = cleanup_result(job, errors)
+        report.state['resource_cleanup'] = cleanup
+        report.state['cleanup_unmount_ok'] = not errors
         status = recovery_status(old, state)
         reason = failure_detail(config['unit'], load_checkpoint(job)) if status == 'interrupted' else ''
-        report.finish(status, old['message'] + ' | Montages de cette tâche nettoyés. ' + reason)
+        report.finish(status, old['message'] + ' | ' + cleanup['message'] + ' ' + reason)
+        if errors:
+            fail('; '.join(errors))
 
 
 def load_io_monitor():
@@ -2937,6 +3117,141 @@ def self_test():
         def verify(self):
             stage_verify(self.src, self.dst, self.dirs, self.files, self.guard, self.report)
 
+        def test_cleanup_mountinfo_exact_and_nested(self):
+            lines = (r'1 0 7:0 / /task\040one/iso ro - iso9660 /dev/loop0 ro' + '\n' +
+                     r'2 1 7:1 / /task\040one/iso/nested ro - ext4 /dev/loop1 ro' + '\n' +
+                     r'3 0 7:2 / /task\040one/isotope ro - ext4 /dev/loop2 ro')
+            self.assertEqual(mount_entries(Path('/task one/iso'), lines),
+                             [{'path':'/task one/iso','device':'7:0'},
+                              {'path':'/task one/iso/nested','device':'7:1'}])
+
+        def test_cleanup_normal_unmount_and_remove_empty_dirs(self):
+            job=self.root/'job'; job.mkdir(); (job/'iso').mkdir(); (job/'usb').mkdir()
+            active = {str(job/'iso'): [{'path':str(job/'iso'),'device':'7:0'}]}
+            with patch.object(module,'mount_entries',side_effect=lambda p:active.get(str(p), [])), \
+                    patch.object(module,'cmd',side_effect=lambda *a: active.pop(str(a[-1]))) as command:
+                self.assertEqual(unmount_owned(job),[])
+            command.assert_called_once_with('umount','--',job/'iso')
+            self.assertFalse((job/'iso').exists()); self.assertFalse((job/'usb').exists())
+
+        def test_cleanup_refuses_nested_mounts(self):
+            job=self.root/'job'; job.mkdir(); (job/'iso').mkdir()
+            nested = [{'path':str(job/'iso/nested'),'device':'7:0'}]
+            with patch.object(module,'mount_entries',side_effect=lambda p:nested if p.name=='iso' else []), \
+                    patch.object(module,'cmd') as command:
+                self.assertTrue(unmount_owned(job))
+            command.assert_not_called(); self.assertTrue((job/'iso').exists())
+
+        def test_cleanup_refuses_residual_mount(self):
+            job=self.root/'job'; job.mkdir(); (job/'iso').mkdir()
+            mounted = [{'path':str(job/'iso'),'device':'7:0'}]
+            with patch.object(module,'mount_entries',side_effect=lambda p:mounted if p.name=='iso' else []), \
+                    patch.object(module,'cmd') as command:
+                self.assertIn('résiduel',unmount_owned(job)[0])
+            command.assert_called_once(); self.assertTrue((job/'iso').exists())
+
+        def test_cleanup_never_recurses_into_nonempty_dir(self):
+            job=self.root/'job'; job.mkdir(); (job/'usb').mkdir()
+            data=job/'usb'/'unexpected'; data.write_bytes(b'preserve')
+            with patch.object(module,'mount_entries',return_value=[]), patch.object(module,'cmd') as command:
+                self.assertTrue(unmount_owned(job))
+            command.assert_not_called(); self.assertEqual(data.read_bytes(),b'preserve')
+
+        def cleanup_loop(self, device='7:0', seq='123'):
+            return {'device':device,'diskseq':seq,'name':'/dev/loop0','autoclear':True}
+
+        def cleanup_record(self, baseline, mounted, boot=None):
+            job=self.root/'job'; job.mkdir()
+            atomic_json(job/'resources.json',{'schema':1,'boot_id':boot or boot_id(),
+                        'iso_identity':[os.makedev(8,1),123,42,0],
+                        'baseline':baseline,'mounted':mounted})
+            return job
+
+        def test_cleanup_loop_inventory_matches_backing_inode_and_device(self):
+            rows=[{'name':'/dev/loop0','maj:min':'7:0','back-ino':123,'back-maj:min':'8:1','autoclear':True},
+                  {'name':'/dev/loop1','maj:min':'7:1','back-ino':123,'back-maj:min':'8:2','autoclear':False},
+                  {'name':'/dev/loop2','maj:min':'7:2','back-ino':124,'back-maj:min':'8:1','autoclear':False}]
+            with patch.object(subprocess,'run',return_value=Mock(returncode=0,stdout=json.dumps({'loopdevices':rows}))) as run, \
+                    patch.object(module,'optional_text',return_value='123'):
+                self.assertEqual(loop_inventory([os.makedev(8,1),123,42,0]),[self.cleanup_loop()])
+            self.assertIn('--list',run.call_args.args[0]); self.assertNotIn('--detach',run.call_args.args[0])
+
+        def test_cleanup_tracks_loop_before_and_after(self):
+            job=self.root/'job'; job.mkdir()
+            loop=self.cleanup_loop()
+            with patch.object(module,'loop_inventory',side_effect=[[],[loop]]), \
+                    patch.object(module,'mount_entries',return_value=[{'path':str(job/'iso'),'device':'7:0'}]):
+                record=record_loop_before(job,[os.makedev(8,1),123,42,0])
+                record_loop_after(job,record)
+            saved=read_json(job/'resources.json')
+            self.assertEqual(saved['baseline'],[]); self.assertEqual(saved['mounted'],loop)
+
+        def test_cleanup_loop_released(self):
+            job=self.cleanup_record([],self.cleanup_loop())
+            with patch.object(module,'loop_inventory',return_value=[]):
+                self.assertEqual(check_loop_release(job,0)['status'],'released')
+
+        def test_cleanup_shared_loop_preserved(self):
+            loop=self.cleanup_loop(); job=self.cleanup_record([loop],loop)
+            with patch.object(module,'loop_inventory',return_value=[loop]), patch.object(module,'cmd') as command:
+                self.assertEqual(check_loop_release(job,0)['status'],'shared')
+            command.assert_not_called()
+
+        def test_cleanup_remaining_loop_not_detached(self):
+            loop=self.cleanup_loop(); job=self.cleanup_record([],loop)
+            with patch.object(module,'loop_inventory',return_value=[loop]), patch.object(module,'cmd') as command:
+                result=check_loop_release(job,0)
+            self.assertEqual(result['status'],'remaining'); self.assertEqual(result['remaining'],[loop]); command.assert_not_called()
+
+        def test_cleanup_unobserved_and_unknown_are_not_confirmed(self):
+            job=self.cleanup_record([],None)
+            with patch.object(module,'loop_inventory',return_value=[]):
+                self.assertEqual(check_loop_release(job,0)['status'],'not_observed')
+            with patch.object(module,'loop_inventory',side_effect=RuntimeError('unavailable')):
+                self.assertEqual(check_loop_release(job,0)['status'],'unknown')
+
+        def test_cleanup_previous_boot_no_detach(self):
+            job=self.cleanup_record([],self.cleanup_loop(),boot='previous')
+            with patch.object(module,'loop_inventory') as inventory_mock:
+                self.assertEqual(check_loop_release(job,0)['status'],'released_by_reboot')
+            inventory_mock.assert_not_called()
+
+        def test_cleanup_temps_preserve_reports_and_checkpoints(self):
+            job=self.root/'job'; job.mkdir(mode=0o700)
+            keep=['state.json','recovery.json','operations.log','io-samples.jsonl','resources.json','worker.py','cancel','unrelated.tmp']
+            for name in keep+['.state-abcdefgh','.io-12345678']:
+                (job/name).write_bytes(b'data')
+            result=clean_atomic_temps(job,owner=os.getuid())
+            self.assertEqual(set(result['removed']),{'.state-abcdefgh','.io-12345678'})
+            self.assertFalse(result['errors']); self.assertEqual(set(os.listdir(job)),set(keep))
+
+        def test_cleanup_temps_refuse_symlink_hardlink_and_live_monitor(self):
+            job=self.root/'job'; job.mkdir(mode=0o700)
+            data=self.root/'data'; data.write_bytes(b'data')
+            (job/'.state-abcdefgh').symlink_to(data)
+            os.link(data,job/'.state-12345678')
+            (job/'.io-12345678').write_bytes(b'live')
+            result=clean_atomic_temps(job,owner=os.getuid(),monitor_stopped=False)
+            self.assertEqual(len(result['errors']),3); self.assertFalse(result['removed'])
+            self.assertEqual(data.read_bytes(),b'data'); self.assertEqual(len(os.listdir(job)),3)
+
+        def test_cleanup_temps_refuses_unprotected_directory(self):
+            job=self.root/'job'; job.mkdir(); job.chmod(0o777)
+            temp=job/'.state-abcdefgh'; temp.write_bytes(b'data')
+            result=clean_atomic_temps(job,owner=os.getuid())
+            self.assertTrue(result['errors']); self.assertTrue(temp.exists())
+
+        def test_cleanup_status_independent_of_integrity(self):
+            job=self.root/'job'; job.mkdir()
+            with patch.object(module,'check_loop_release',return_value={'status':'released','message':'ok'}), \
+                    patch.object(module,'clean_atomic_temps',return_value={'removed':[],'errors':[]}):
+                self.assertEqual(cleanup_result(job,[])['status'],'confirmed')
+                self.assertEqual(cleanup_result(job,['mount'])['status'],'not_confirmed')
+                self.assertEqual(cleanup_result(job,[],False)['status'],'not_confirmed')
+            with patch.object(module,'check_loop_release',return_value={'status':'unknown','message':'unknown'}), \
+                    patch.object(module,'clean_atomic_temps',return_value={'removed':[],'errors':[]}):
+                self.assertEqual(cleanup_result(job,[])['status'],'not_confirmed')
+
         def test_capacity_estimate_uses_logical_content_and_margin(self):
             c = capacity_estimate(8*2**30, [Path('d')], [(Path('d/f'), 3*2**30)], 2*2**30)
             self.assertEqual(c['logical_bytes'], 3*2**30)
@@ -2961,6 +3276,8 @@ def self_test():
                       'iso_identity':source_identity(iso),'gid':os.getgid()}
             with patch.object(module,'ensure_selected',return_value=(disk,part,'test')), \
                     patch.object(module,'inventory',return_value=([],[(Path('file'),2**30)])), \
+                    patch.object(module,'loop_inventory',return_value=[]), \
+                    patch.object(module,'mount_entries',return_value=[]), \
                     patch.object(os,'fchown'), \
                     patch.object(module,'cmd') as command, patch.object(module,'run_wim_verify') as wim:
                 with self.assertRaisesRegex(RuntimeError,'Capacité USB insuffisante avant'):
