@@ -1,3 +1,12 @@
+## 2.0.0-rc3-dev2
+
+- Vérification automatique des releases GitHub au démarrage, hors thread GTK.
+- Sélecteur DEV/STABLE persistant, contrôle manuel, aucun retour de version automatique.
+- Installation après confirmation et autorisation Polkit, sous le verrou du moteur USB.
+- Téléchargement HTTPS depuis le dépôt officiel, vérification SHA-256, taille et métadonnées Debian, installation APT et redémarrage.
+- 21 nouveaux tests (4 verrou et 17 mise à jour) ; 43 tests historiques conservés.
+- Signature indépendante et recette réelle GTK/Polkit/APT à effectuer ; benchmark repoussé au lot suivant.
+
 ## 2.0.0-rc3-dev1
 
 - Diagnostic USB en lecture seule, module indépendant du moteur RC2.

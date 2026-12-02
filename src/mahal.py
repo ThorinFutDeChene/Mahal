@@ -179,7 +179,7 @@ def volume_label(src, files, iso):
     return label or fallback
 
 
-VERSION = '2.0.0-rc3-dev1'
+VERSION = '2.0.0-rc3-dev2'
 # Keep the original root-owned job store and global lock for RC1/RC2 compatibility.
 # Changing it would hide earlier checkpoints and permit concurrent legacy workers.
 BASE = Path('/var/lib/thorinux-cle-usb-v2')
@@ -1203,6 +1203,42 @@ def load_diagnostics():
     return sys.modules[name]
 
 
+def load_updates():
+    import importlib.util
+    name = 'mahal_updates'
+    if name not in sys.modules:
+        spec = importlib.util.spec_from_file_location(name, Path(__file__).with_name('updates.py'))
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[name] = module
+        try:
+            spec.loader.exec_module(module)
+        except BaseException:
+            sys.modules.pop(name, None)
+            raise
+    return sys.modules[name]
+
+
+def installed_location():
+    return Path(__file__).resolve() == Path('/opt/mahal/mahal.py')
+
+
+def privileged_update(tag, channel, release_id, asset_id, sums_id):
+    auth_uid()
+    if not installed_location():
+        fail('Mise à jour réservée au paquet Debian installé.')
+    os.environ['PATH'] = '/usr/sbin:/usr/bin:/sbin:/bin'
+    protected_dir(BASE)
+    # Same lock as the engine, including previous RC2 and dev1 installations.
+    fd = os.open(BASE / 'launch.lock', os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, 'a') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            fail('Une opération ou une mise à jour est déjà en cours.')
+        ensure_idle()
+        load_updates().install_release(tag, channel, int(release_id), int(asset_id), int(sums_id))
+
+
 def gui():
     if os.geteuid() == 0:
         fail('Lance l’interface sans sudo.')
@@ -1233,10 +1269,12 @@ def gui():
         if abnormal:
             log_event('Fermeture anormale précédente détectée : ' + str(previous.get('started')))
         log_event('Ouverture interface ' + VERSION)
-        gui_main(abnormal, log_event)
+        restart = gui_main(abnormal, log_event)
         session.update(status='closed', closed=time.time())
         atomic_json(marker, session)
         log_event('Fermeture normale de l’interface (service indépendant).')
+    if restart:
+        os.execv('/usr/bin/mahal', ['mahal'])
 
 
 def gui_main(abnormal, log_event):
@@ -1293,6 +1331,31 @@ def gui_main(abnormal, log_event):
     for b in (pause, cancel, clean, close):
         controls.pack_start(b, True, True, 0)
     launching = False
+    restart_required = False
+    checking_update = False
+    update_candidate = None
+    update_idle = False
+    updater = load_updates()
+    update_row = Gtk.Box(spacing=8)
+    box.pack_start(update_row, False, False, 0)
+    update_row.pack_start(Gtk.Label(label='Canal :'), False, False, 0)
+    channel = Gtk.ComboBoxText()
+    channel.append('stable', 'STABLE')
+    channel.append('dev', 'DEV (préversions incluses)')
+    selected_channel = updater.channel_for(updater.version_info('v' + VERSION)[0])
+    channel.set_active_id(selected_channel)
+    with contextlib.suppress(OSError):
+        updater.save_channel(selected_channel)
+    update_row.pack_start(channel, False, False, 0)
+    check_button = Gtk.Button(label='Vérifier les mises à jour')
+    install_button = Gtk.Button(label='Installer la mise à jour')
+    install_button.set_sensitive(False)
+    update_row.pack_start(check_button, False, False, 0)
+    update_row.pack_start(install_button, False, False, 0)
+    update_info = Gtk.Label(label='Mises à jour : vérification au démarrage.', xalign=0)
+    update_info.set_line_wrap(True)
+    update_info.set_selectable(True)
+    box.pack_start(update_info, False, False, 0)
 
     def dialog(message, secondary='', kind=Gtk.MessageType.INFO, confirm=False):
         d = Gtk.MessageDialog(transient_for=window, modal=True, message_type=kind,
@@ -1472,6 +1535,7 @@ def gui_main(abnormal, log_event):
         return False
 
     def refresh():
+        nonlocal update_idle
         busy = False
         has_job = False
         can_pause = False
@@ -1510,8 +1574,114 @@ def gui_main(abnormal, log_event):
         cancel.set_sensitive(busy and has_job and not launching)
         clean.set_sensitive(has_job and not busy and not launching)
         recover_button.set_sensitive(can_recover and not launching)
-        journal_button.set_sensitive(has_job)
+        journal_button.set_sensitive(has_job and not launching)
+        diagnostics_button.set_sensitive(not launching)
+        update_idle = not busy and not launching
+        channel.set_sensitive(not checking_update and not launching)
+        check_button.set_sensitive(not checking_update and not launching)
+        install_button.set_sensitive(bool(update_candidate) and update_idle and not checking_update)
         return True
+
+    def update_done(error):
+        nonlocal launching, restart_required
+        launching = False
+        if error:
+            update_info.set_text('Installation échouée ; vérifier APT et réessayer.')
+            with contextlib.suppress(OSError):
+                log_event('Mise à jour échouée : ' + error[-2000:])
+            dialog('Mise à jour non installée', error[-5000:], Gtk.MessageType.ERROR)
+            refresh()
+        else:
+            restart_required = True
+            with contextlib.suppress(OSError):
+                log_event('Mise à jour installée ; redémarrage.')
+            window.destroy()
+        return False
+
+    def install_update(*_):
+        nonlocal launching
+        refresh()
+        if not update_idle or checking_update or not update_candidate:
+            return
+        c = dict(update_candidate)
+        if not dialog('Installer Mahal ' + c['tag'][1:] + ' ?',
+                      'Canal : ' + c['channel'].upper() + '\n'
+                      'Le paquet sera téléchargé depuis GitHub, contrôlé et installé par APT. '
+                      'Une autorisation administrateur sera demandée. Mahal redémarrera ensuite.\n'
+                      'Les journaux et points de reprise sont conservés. La publication ne possède pas encore de signature indépendante.',
+                      Gtk.MessageType.QUESTION, True):
+            return
+        refresh()
+        if not update_idle:
+            update_info.set_text('Mise à jour disponible ; terminer la tâche USB avant installation.')
+            return
+        launching = True
+        refresh()
+        update_info.set_text('Téléchargement et installation en cours (Polkit / APT)…')
+        def thread():
+            try:
+                args = ['/usr/bin/pkexec', '/usr/bin/python3', '-I', '-B',
+                        str(Path(__file__).resolve()), '--install-update', c['tag'], c['channel'],
+                        str(c['release_id']), str(c['asset_id']), str(c['sums_id'])]
+                result = subprocess.run(args, capture_output=True, text=True, errors='replace')
+                error = ((result.stdout + result.stderr).strip() or f'Code {result.returncode}') if result.returncode else None
+            except Exception as exc:
+                error = str(exc)
+            GLib.idle_add(update_done, error)
+        threading.Thread(target=thread, daemon=True).start()
+
+    def check_done(result, error, automatic):
+        nonlocal checking_update, update_candidate
+        checking_update = False
+        update_candidate = result
+        if error:
+            update_info.set_text('Mise à jour : vérification indisponible (réseau, GitHub ou installation).')
+            with contextlib.suppress(OSError):
+                log_event('Vérification des mises à jour : ' + error[:1000])
+            if not automatic:
+                dialog('Vérification indisponible', error, Gtk.MessageType.WARNING)
+        elif result:
+            update_info.set_text('Mise à jour disponible : ' + result['tag'][1:] + ' — ' + result['channel'].upper())
+        else:
+            update_info.set_text('Aucune version plus récente disponible sur ce canal.')
+        refresh()
+        if result and update_idle and not any(w.get_visible() and w.get_modal() for w in Gtk.Window.list_toplevels()):
+            install_update()
+        return False
+
+    def check_updates(automatic=False):
+        nonlocal checking_update, update_candidate
+        if checking_update or (launching and not automatic):
+            return False
+        if not installed_location():
+            update_info.set_text('Mise à jour disponible uniquement pour l’installation Debian.')
+            return False
+        checking_update = True
+        update_candidate = None
+        selected = channel.get_active_id()
+        update_info.set_text('Recherche des mises à jour sur GitHub…')
+        refresh()
+        def thread():
+            try:
+                result, error = updater.check(selected), None
+            except Exception as exc:
+                result, error = None, str(exc)
+            GLib.idle_add(check_done, result, error, automatic)
+        threading.Thread(target=thread, daemon=True).start()
+        return False
+
+    def change_channel(*_):
+        nonlocal update_candidate
+        update_candidate = None
+        try:
+            updater.save_channel(channel.get_active_id())
+        except (OSError, ValueError) as exc:
+            dialog('Canal non enregistré', str(exc), Gtk.MessageType.WARNING)
+        check_updates()
+
+    channel.connect('changed', change_channel)
+    check_button.connect('clicked', lambda *_: check_updates())
+    install_button.connect('clicked', install_update)
 
     def open_diagnostics(*_):
         try:
@@ -1543,8 +1713,14 @@ def gui_main(abnormal, log_event):
     window.show_all()
     refresh()
     GLib.timeout_add_seconds(2, refresh)
-    GLib.idle_add(offer_recovery, True)
+    def startup():
+        offer_recovery(True)
+        # Recovery takes precedence; a check never blocks the GTK main loop.
+        GLib.idle_add(check_updates, True)
+        return False
+    GLib.idle_add(startup)
     Gtk.main()
+    return restart_required
 
 
 def self_test():
@@ -1876,6 +2052,55 @@ def self_test():
                 self.assertEqual(previous, cp)
                 self.assertEqual(reporter.return_value.finish.call_args.args[0], 'interrupted')
 
+        def test_mise_a_jour_refuse_service_actif(self):
+            with patch.object(module, 'BASE', self.root), \
+                    patch.object(module, 'auth_uid', return_value=1000), \
+                    patch.object(module, 'installed_location', return_value=True), \
+                    patch.object(module, 'protected_dir'), \
+                    patch.object(module, 'ensure_idle', side_effect=RuntimeError('service actif')), \
+                    patch.object(module, 'load_updates') as updates:
+                with self.assertRaisesRegex(RuntimeError, 'service actif'):
+                    privileged_update('v2.0.0', 'stable', '1', '2', '3')
+                updates.assert_not_called()
+
+        def test_mise_a_jour_verrou_commun(self):
+            def installed(*args):
+                with (self.root / 'launch.lock').open('a') as other:
+                    with self.assertRaises(BlockingIOError):
+                        fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with patch.object(module, 'BASE', self.root), \
+                    patch.object(module, 'auth_uid', return_value=1000), \
+                    patch.object(module, 'installed_location', return_value=True), \
+                    patch.object(module, 'protected_dir'), \
+                    patch.object(module, 'ensure_idle') as idle, \
+                    patch.object(module, 'load_updates') as updates:
+                updates.return_value.install_release.side_effect = installed
+                privileged_update('v2.0.0', 'stable', '1', '2', '3')
+                idle.assert_called_once()
+                updates.return_value.install_release.assert_called_once_with('v2.0.0', 'stable', 1, 2, 3)
+            with (self.root / 'launch.lock').open('a') as other:
+                fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+        def test_mise_a_jour_refuse_verrou_occupe(self):
+            with (self.root / 'launch.lock').open('a') as held:
+                fcntl.flock(held, fcntl.LOCK_EX)
+                with patch.object(module, 'BASE', self.root), \
+                        patch.object(module, 'auth_uid', return_value=1000), \
+                        patch.object(module, 'installed_location', return_value=True), \
+                        patch.object(module, 'protected_dir'), \
+                        patch.object(module, 'ensure_idle') as idle:
+                    with self.assertRaisesRegex(RuntimeError, 'déjà en cours'):
+                        privileged_update('v2.0.0', 'stable', '1', '2', '3')
+                    idle.assert_not_called()
+
+        def test_mise_a_jour_refuse_source_non_installee(self):
+            with patch.object(module, 'auth_uid', return_value=1000), \
+                    patch.object(module, 'installed_location', return_value=False), \
+                    patch.object(module, 'protected_dir') as protected:
+                with self.assertRaisesRegex(RuntimeError, 'paquet Debian'):
+                    privileged_update('v2.0.0', 'stable', '1', '2', '3')
+                protected.assert_not_called()
+
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(Tests)
     return 0 if unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful() else 1
 
@@ -1889,7 +2114,12 @@ if __name__ == '__main__':
         elif sys.argv[1:] == ['--self-test']:
             engine_result = self_test()
             diagnostic_result = load_diagnostics().self_test()
-            sys.exit(1 if engine_result or diagnostic_result else 0)
+            update_result = load_updates().self_test()
+            sys.exit(1 if engine_result or diagnostic_result or update_result else 0)
+        elif len(sys.argv) == 3 and sys.argv[1] == '--check-update':
+            print(json.dumps(load_updates().check(sys.argv[2]), ensure_ascii=False, indent=2))
+        elif len(sys.argv) == 7 and sys.argv[1] == '--install-update':
+            privileged_update(*sys.argv[2:])
         elif sys.argv[1:] == ['--list-usb']:
             print(json.dumps(load_diagnostics().discover(), ensure_ascii=False, indent=2))
         elif len(sys.argv) == 3 and sys.argv[1] == '--diagnostic-json':

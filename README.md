@@ -2,7 +2,7 @@
 
 Logiciel de Thorinux Systems pour Ubuntu, développé en Python 3 / GTK 3.
 
-**État : développement 2.0.0-rc3-dev1.** Cette version ajoute le premier lot du chantier RC3. La branche `main` est réservée aux versions stables après validation.
+**État : développement 2.0.0-rc3-dev2.** Cette version ajoute le mécanisme de mise à jour au démarrage au diagnostic RC3-dev1. La branche `main` est réservée aux versions stables après validation.
 
 ## Périmètre actuel
 
@@ -37,13 +37,25 @@ Remplacer `/dev/sdX` par le chemin d'un disque USB affiché par la première com
 Le diagnostic ne valide ni la capacité physique, ni la fiabilité de la mémoire flash.
 Le journal peut être inaccessible selon les droits de l'utilisateur ; l'absence de message n'exclut pas un défaut.
 
+## Mises à jour au démarrage (RC3-dev2)
+
+La première installation de RC3-dev2 est manuelle si la version précédente ne possède pas encore le mécanisme de mise à jour. À chaque lancement ultérieur, une recherche non bloquante est effectuée sur les releases publiques du dépôt `ThorinFutDeChene/Mahal`, sans identifiants GitHub. Une indisponibilité réseau ou API ne bloque pas Mahal. La reprise des tâches a priorité.
+
+- **STABLE** : uniquement les releases stables. **DEV** : stables et préversions. Une installation DEV sélectionne DEV par défaut ; le choix persiste. Pas de rétrogradation automatique, y compris si l'utilisateur passe en STABLE alors qu'aucune stable plus récente n'est disponible.
+- La dernière version admissible est comparée selon les règles de version Debian. Brouillons et releases incomplètes sont écartés. Le contrôle automatique peut aussi être relancé manuellement.
+- Une mise à jour disponible est proposée à l'utilisateur si aucune tâche USB n'est active. L'installation exige confirmation puis autorisation Polkit. Les téléchargements privilégiés ne prennent aucun chemin ni URL fournis par l'interface : dépôt fixe, tag validé, redirections HTTPS limitées, contrôle de l'identité de la release, taille, SHA-256, métadonnées Debian.
+- L'installation utilise APT, sous le verrou système commun du moteur, et refuse toute opération si un service Mahal est actif ou indéterminé. Elle ne demande pas la suppression d'autres paquets. En cas de succès, Mahal se ferme proprement puis se relance ; les historiques et points de reprise sont conservés.
+- Limite : la confiance repose actuellement sur HTTPS et le dépôt GitHub. `SHA256SUMS.txt` est fourni par la même release et ne constitue pas une signature indépendante. La mise en place d'une signature vérifiable et la protection des clés sont nécessaires avant une installation non supervisée. Le flux GTK / Polkit / APT / redémarrage doit encore être testé sur Ubuntu MATE avec une prochaine release.
+
+Pour le contrôle CLI sans installation : `mahal --check-update dev` ou `mahal --check-update stable` (JSON ou erreur ; aucune installation automatique dans ce mode).
+
 ## Installation sur Ubuntu MATE
 
 Télécharger le paquet et `SHA256SUMS.txt` depuis la publication GitHub, vérifier les empreintes des fichiers téléchargés puis :
 
 ```sh
 sha256sum --check SHA256SUMS.txt
-sudo apt install ./mahal_2.0.0-rc3-dev1_all.deb
+sudo apt install ./mahal_2.0.0-rc3-dev2_all.deb
 mahal --version
 mahal --self-test
 ```
@@ -56,12 +68,14 @@ Lancer ensuite **Mahal** depuis le menu des applications ou avec `mahal` (sans s
 bash build.sh
 ```
 
-La construction exécute les 43 tests unitaires non destructifs (28 moteur et 15 diagnostic) avant de générer le paquet dans `dist/`. Aucun disque USB n'est utilisé par ces tests. Le paquet est indépendant de l'architecture CPU, mais le média produit est destiné au démarrage UEFI x86-64.
+La construction exécute les 64 tests unitaires non destructifs (28 moteur historique, 4 verrou de mise à jour, 15 diagnostic, 17 mise à jour) avant de générer le paquet dans `dist/`. Aucun disque USB n'est utilisé par ces tests. Le paquet est indépendant de l'architecture CPU, mais le média produit est destiné au démarrage UEFI x86-64.
 
 ## Implantation
 
 - `/opt/mahal/mahal.py` : code installé, appartenant à root.
 - `/opt/mahal/usb_diagnostics.py` : module de diagnostic en lecture seule.
+- `/opt/mahal/updates.py` : vérification et installation des publications GitHub.
+- `$XDG_CONFIG_HOME/mahal/updates.json` (par défaut `~/.config/mahal/updates.json`) : canal de mises à jour.
 - `/usr/bin/mahal` : lanceur.
 - `/usr/share/applications/mahal.desktop` : menu.
 - `/usr/share/icons/hicolor/scalable/apps/mahal.svg` : icône provisoire.
@@ -70,7 +84,7 @@ La construction exécute les 43 tests unitaires non destructifs (28 moteur et 15
 
 ## Validation et feuille de route
 
-Les tests unitaires intégrés ne constituent pas une validation matérielle ou un audit de sécurité. Avant de promouvoir en stable : installer sur Ubuntu MATE, valider Polkit, tester création/reprise après arrêt/redémarrage sur une clé USB dédiée et confirmer l'amorçage UEFI. Tester aussi le diagnostic sur des ports USB 2 et USB 3, des supports montés et non montés, et un journal inaccessible. Le benchmark, le contrôle F3, l'historique comparatif, l'écran d'accueil et les mises à jour automatiques ne sont pas inclus dans ce premier lot.
+Les tests unitaires intégrés ne constituent pas une validation matérielle ou un audit de sécurité. Avant de promouvoir en stable : installer sur Ubuntu MATE, valider Polkit, tester création/reprise après arrêt/redémarrage sur une clé USB dédiée et confirmer l'amorçage UEFI. Tester aussi le diagnostic sur des ports USB 2 et USB 3, des supports montés et non montés, et un journal inaccessible. Le benchmark, le contrôle F3, l'historique comparatif et l'écran d'accueil ne sont pas inclus dans cette version. La mise à jour doit encore être validée en conditions réelles (GTK, Polkit, APT et redémarrage).
 
 ## Licence
 

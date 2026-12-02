@@ -1,12 +1,12 @@
-# Mahal 2.0.0-rc3-dev1 (DEV)
+# Mahal 2.0.0-rc3-dev2 (préversion DEV)
 
-Premier lot du chantier RC3 : diagnostic USB en lecture seule, sans ISO ni droits administrateur.
+Cette version ajoute la mise à jour de Mahal au démarrage, avant le benchmark USB.
 
-- Identité du support, vitesse de liaison négociée et avertissement USB 2.0 ou inférieur.
-- Topologie USB, contrôleur, systèmes de fichiers, montages, cache bloc et journal noyau accessible.
-- Rapports JSON locaux sur demande ; commandes `mahal --list-usb` et `mahal --diagnostic-json /dev/sdX`.
-- Moteur Windows/SCCM RC2 conservé et 43 tests unitaires (28 + 15).
+- Vérification non bloquante des releases GitHub, canal DEV/STABLE persistant et contrôle manuel.
+- Proposition automatique d'installation, confirmation et autorisation Polkit, contrôle SHA-256 et métadonnées du paquet, APT puis redémarrage.
+- Verrou système commun avec les tâches USB ; aucune mise à jour pendant un service actif.
+- Moteur RC2 et diagnostic RC3-dev1 conservés ; 64 tests unitaires.
 
-**Limites :** préversion DEV. Aucun test de capacité réelle, aucun benchmark d'écriture, aucune comparaison historique automatique. La vitesse négociée n'est pas le débit mesuré. Le journal noyau peut être incomplet ou inaccessible. Validation sur Ubuntu MATE et clés physiques encore requise.
+**Préversion :** le flux complet de mise à jour GTK/Polkit/APT et le redémarrage doivent être validés sur Ubuntu MATE avec une release ultérieure. Le SHA-256 de la release et HTTPS ne remplacent pas une signature indépendante. Aucune installation silencieuse. Benchmark et contrôle intégral de capacité non inclus. Aucun changement de canal n'entraîne de rétrogradation.
 
-Installer après vérification de SHA256SUMS.txt : `sudo apt install ./mahal_2.0.0-rc3-dev1_all.deb`.
+Première installation manuelle : télécharger le `.deb` et `SHA256SUMS.txt`, vérifier le SHA-256 et exécuter `sudo apt install ./mahal_2.0.0-rc3-dev2_all.deb`. Démarrer `mahal` sans sudo. Les prochaines mises à jour seront proposées par le programme.
