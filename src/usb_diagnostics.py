@@ -303,7 +303,19 @@ def save_report(report, base=None):
     return path
 
 
-def show_dialog(parent):
+def record_diagnostic(expected, reports):
+    op = reports.Operation('diagnostic', expected.get('model') or expected.get('path'))
+    op.event('Collecte des informations USB, en lecture seule.')
+    try:
+        result = diagnostic(expected)
+    except Exception as exc:
+        op.event(str(exc), 'error')
+        raise
+    op.event('Diagnostic terminé ; aucune écriture USB.', 'success', result)
+    return result
+
+
+def show_dialog(parent, reports):
     """GTK dialog. Expensive reads occur in a worker thread, never as root."""
     import threading
     import gi
@@ -322,8 +334,7 @@ def show_dialog(parent):
     combo = Gtk.ComboBoxText()
     refresh = Gtk.Button(label='Actualiser')
     start = Gtk.Button(label='Diagnostiquer')
-    save = Gtk.Button(label='Enregistrer le rapport JSON')
-    for button in (combo, refresh, start, save):
+    for button in (combo, refresh, start):
         row.pack_start(button, button is combo, button is combo, 0)
     area.pack_start(row, False, False, 0)
     status = Gtk.Label(xalign=0)
@@ -340,7 +351,6 @@ def show_dialog(parent):
         combo.set_sensitive(idle)
         refresh.set_sensitive(idle)
         start.set_sensitive(idle and combo.get_active() >= 0)
-        save.set_sensitive(idle and state['report'] is not None)
 
     def execute(fn, done, message):
         if state['busy'] or state['closed']:
@@ -394,22 +404,12 @@ def show_dialog(parent):
         def done(report):
             state['report'] = report
             view.get_buffer().set_text(render(report))
-            status.set_text('Diagnostic termine. Aucune ecriture effectuee sur le support.')
-        execute(lambda: diagnostic(expected), done, 'Collecte des informations...')
-
-    def save_current(*_):
-        if state['report'] is None:
-            return
-        try:
-            path = save_report(state['report'])
-            status.set_text('Rapport enregistre : ' + str(path))
-        except OSError as exc:
-            status.set_text('Enregistrement impossible : ' + str(exc))
+            status.set_text('Diagnostic terminé. Rapport et journal enregistrés automatiquement dans Documents/Mahal.')
+        execute(lambda: record_diagnostic(expected, reports), done, 'Collecte des informations...')
 
     combo.connect('changed', changed)
     refresh.connect('clicked', refresh_list)
     start.connect('clicked', start_diagnostic)
-    save.connect('clicked', save_current)
     dialog.show_all()
     refresh_list()
     dialog.run()

@@ -278,7 +278,7 @@ def render_history(rows):
     return '\n'.join(lines)
 
 
-def show_dialog(parent):
+def show_dialog(parent, reports):
     import gi
     gi.require_version('Gtk', '3.0')
     from gi.repository import Gtk, GLib
@@ -331,18 +331,41 @@ def show_dialog(parent):
     keys = None
     updating = False
     last_topology = None
+    guided_record = None
+    last_logged = None
+
+    def record_device(d, port_name=None):
+        op = reports.Operation('test-port', device_name(d))
+        op.event('Test du port USB en lecture seule.')
+        op.event(d['result'], 'success', dict(device=d, name=port_name, reference_match=reference_match(reference,d)))
+
+    def end_guided(message, state):
+        nonlocal guided_record
+        if guided_record:
+            guided_record.event(message, state)
+            guided_record = None
 
     def selected():
         index = combo.get_active()
         return entries[index] if 0 <= index < len(entries) else None
 
     def change(*_):
+        nonlocal last_logged
         if updating:
             return
         d = selected()
         result.set_text(render_device(d, reference) if d else 'Aucun périphérique sélectionné.')
         save.set_sensitive(d is not None)
         reference_button.set_sensitive(d is not None)
+        key = (device_key(d), d.get('speed_mbps'), d.get('classification')) if d else None
+        if key and key != last_logged:
+            try:
+                record_device(d)
+                last_logged = key
+            except Exception as exc:
+                status.set_text('Rapport non enregistré : ' + str(exc))
+        elif key is None:
+            last_logged = None
 
     def load_map():
         try:
@@ -362,6 +385,10 @@ def show_dialog(parent):
             updating = False
             guide.baseline = None
             guide.pending = None
+            try:
+                end_guided(str(exc), "error")
+            except Exception as error:
+                status.set_text(str(error))
             change()
             return True
         old = selected()
@@ -379,12 +406,20 @@ def show_dialog(parent):
             updating = False
             keys = new_keys
         if event == 'found':
+            try:
+                end_guided('Branchement détecté ; rapport du périphérique enregistré séparément.', 'success')
+            except Exception as exc:
+                status.set_text(str(exc))
             index = next(i for i, d in enumerate(entries) if device_key(d) == device_key(found))
             combo.set_active(index)
             name.set_text('')
             name.grab_focus()
             status.set_text('Branchement détecté. Indique le nom du port puis enregistre le résultat.')
         elif event == 'ambiguous':
+            try:
+                end_guided('Plusieurs nouveaux périphériques détectés.', 'error')
+            except Exception as exc:
+                status.set_text(str(exc))
             status.set_text('Plusieurs nouveaux périphériques détectés. Sélectionne le bon ou relance la détection.')
         elif event == 'waiting':
             status.set_text('En attente d’un nouveau branchement USB…')
@@ -398,12 +433,20 @@ def show_dialog(parent):
         return True
 
     def start_guided(*_):
+        nonlocal guided_record
         try:
+            end_guided('Nouveau test demandé.', 'cancelled')
+            guided_record = reports.Operation('detection-port', device_name(reference) if reference else 'USB')
+            guided_record.event('En attente d’un branchement USB.')
             guide.arm(snapshot()['devices'])
             combo.set_active(-1)
             name.set_text('')
             status.set_text('Branche la clé de test sur le port à identifier.')
-        except (RuntimeError, OSError) as exc:
+        except (RuntimeError, OSError, ValueError) as exc:
+            try:
+                end_guided(str(exc), 'error')
+            except Exception:
+                pass
             status.set_text(str(exc))
 
     def choose_reference(*_):
@@ -420,6 +463,7 @@ def show_dialog(parent):
             return
         try:
             row = save_observation(name.get_text(), d, reference)
+            record_device(row['device'], row['name'])
             status.set_text(f'Port « {row["name"]} » enregistré. Éjecte proprement la clé avant le prochain test.')
             load_map()
             tabs.set_current_page(1)
@@ -438,7 +482,10 @@ def show_dialog(parent):
         dialog.run()
     finally:
         GLib.source_remove(timer)
-        dialog.destroy()
+        try:
+            end_guided('Fenêtre fermée avant la détection.', 'cancelled')
+        finally:
+            dialog.destroy()
 
 
 def self_test():

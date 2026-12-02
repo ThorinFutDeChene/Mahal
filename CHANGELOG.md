@@ -1,3 +1,10 @@
+## 2.0.0-rc3-dev5
+
+- Rapports texte et JSON et journaux automatiques dans Documents/Mahal, nommage normalisé et bouton d'ouverture.
+- Export de la création/reprise pendant le service, sans privilèges ; rattrapage des tâches interrompues et historique système conservé.
+- Diagnostic, test des ports et benchmark : enregistrement automatique sans dialogue de destination, rapports d'erreur et d'interruption.
+- Cahier des charges V2 ajouté ; 16 nouveaux tests, 118 tests au total. Recette matérielle et GTK à effectuer.
+
 ## 2.0.0-rc3-dev4
 
 - Benchmark séquentiel : fichier temporaire exclusif de 64 Mio à 2 Gio, synchronisation par lots, relecture O_DIRECT si possible, comparaison SHA-256, nettoyage contrôlé.

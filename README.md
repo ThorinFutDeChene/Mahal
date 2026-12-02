@@ -2,7 +2,7 @@
 
 Logiciel de Thorinux Systems pour Ubuntu, développé en Python 3 / GTK 3.
 
-**État : développement 2.0.0-rc3-dev4.** Cette version ajoute le benchmark séquentiel des gros fichiers au test des ports RC3-dev3, au diagnostic RC3-dev1 et aux mises à jour RC3-dev2. La branche `main` est réservée aux versions stables après validation.
+**État : développement 2.0.0-rc3-dev5.** Cette version ajoute la gestion automatique des rapports et journaux à tous les modules USB, en conservant le benchmark séquentiel RC3-dev4, le test des ports RC3-dev3, le diagnostic RC3-dev1 et les mises à jour RC3-dev2. La branche `main` est réservée aux versions stables après validation.
 
 ## Périmètre actuel
 
@@ -24,7 +24,7 @@ Il fonctionne sans ISO, sans sudo et sans ouvrir les périphériques bloc en éc
 - Vitesse négociée lue dans sysfs et avertissement USB 2.0 ou inférieur ; aucun débit réel déduit.
 - Partitions, systèmes de fichiers, options de montage visibles et cache bloc annoncé par le noyau.
 - Échantillon des 1000 derniers messages noyau accessibles du démarrage courant ; association indicative.
-- Enregistrement volontaire d'un rapport JSON local dans `$XDG_DATA_HOME/mahal/diagnostics` (par défaut `~/.local/share/mahal/diagnostics`). Les rapports peuvent contenir des identifiants matériels et des chemins locaux ; ne pas les publier sans vérification.
+- Enregistrement automatique du rapport texte, JSON et journal dans `Documents/Mahal`, y compris si le diagnostic échoue. Les rapports peuvent contenir des identifiants matériels et des chemins locaux ; ne pas les publier sans vérification.
 
 Commandes de diagnostic, sans sudo :
 
@@ -72,9 +72,19 @@ Le bouton **Benchmark USB** permet de mesurer l'écriture puis la lecture d'un f
 - Écriture de données aléatoires en blocs de 4 Mio, synchronisation `fsync` tous les 64 Mio et à la fin, indication de libération des pages de cache (`posix_fadvise`, sans vider le cache global). La relecture tente `O_DIRECT` avec tampon aligné, puis recommence en mode tamponné si le système de fichiers refuse explicitement le mode direct. Une erreur matérielle d'E/S n'est pas masquée par un repli. La méthode de lecture et les limites du cache sont indiquées.
 - Les débits en Mio/s sont mesurés sur le temps applicatif complet : génération et SHA-256, E/S et synchronisations comprises. Le rapport contient également les temps cumulés des appels d'E/S et des synchronisations. La vitesse USB négociée est distincte du débit mesuré. Les caches internes du support ne sont pas désactivés ; un petit test ne reflète pas forcément les performances soutenues d'une clé.
 - Comparaison SHA-256 du contenu écrit et relu. Le fichier exclusif est supprimé à la fin, y compris en cas d'erreur ou d'annulation lorsque possible. En cas d'arrêt brutal, de coupure ou de retrait du support, un fichier caché `.mahal-benchmark-*.tmp` peut rester sur la clé : le vérifier manuellement, aucune suppression automatique d'un ancien fichier.
-- Résultats locaux JSON (même en cas d'échec après démarrage) dans `$XDG_DATA_HOME/mahal/benchmarks/`, par défaut `~/.local/share/mahal/benchmarks/`. Ils incluent identité du disque, système de fichiers, options de montage, vitesse USB et méthode de lecture, horodatage, volumes, durées et intégrité. Ces données peuvent être sensibles : ne pas les publier sans contrôle.
+- Résultats automatiques dans `Documents/Mahal/Rapports` et journal dans `Documents/Mahal/Journaux`, y compris en cas d'échec après démarrage. Ils incluent identité du disque, système de fichiers, options de montage, vitesse USB et méthode de lecture, horodatage, volumes, durées et intégrité. Ces données peuvent être sensibles : ne pas les publier sans contrôle.
 
 Le test ne certifie pas la capacité physique ni la fiabilité de toute la mémoire ; F3, les petits fichiers, les latences et le comparatif graphique feront l'objet de versions ultérieures.
+
+## Rapports et journaux automatiques (RC3-dev5)
+
+Le cahier des charges V2 est documenté dans `CAHIER_DES_CHARGES.md`. Mahal crée le dossier `Mahal` dans le dossier Documents configuré dans Ubuntu, puis ses sous-dossiers `Rapports` (TXT et JSON) et `Journaux` (LOG). Le bouton **Ouvrir le dossier Mahal** ouvre cet emplacement sans demander de chemin. Les fichiers utilisent la date, l'heure, le type d'opération, le modèle, le nom de l'ISO ou `sans-ISO`, et un identifiant unique. Les noms sont bornés et assainis ; le rapport conserve les informations d'origine.
+
+- Le service de création/reprise exporte ses états et journaux toutes les trois secondes avec les droits de l'utilisateur, même si la fenêtre est fermée ; le journal source reste dans le magasin système protégé. L'interface effectue également un rattrapage au lancement et vérifie périodiquement la dernière tâche. Une interruption détectée sans état final est déclarée interrompue, pas réussie.
+- Le diagnostic et les tests de port enregistrent automatiquement leurs résultats ; la cartographie nommée garde sa fonction distincte. Le benchmark journalise ses étapes pendant la lecture/écriture et conserve son résultat, y compris les échecs. Si l'interface ou le système s'arrête brutalement, les rapports utilisateurs non terminaux sont réconciliés au prochain lancement. Un fichier temporaire de benchmark peut subsister après un arrêt brutal, comme avant.
+- L'ancien historique système est réexporté lorsque lisible. Les anciens JSON et journaux locaux restent conservés à leurs emplacements historiques, sans suppression ni conversion automatique des anciens diagnostics et benchmarks. Aucun rapport n'est purgé automatiquement.
+- Les rapports sont écrits sans root et ne sont jamais utilisés pour autoriser une opération privilégiée. En cas de dossier Documents inaccessible, un avertissement est affiché ; les états et journaux système restent disponibles. Les tests de création et de benchmark refusent un dossier Mahal situé sur le support sélectionné.
+- Les exports peuvent contenir des chemins locaux, des identifiants matériels et des noms d'ISO ; ils restent sur l'ordinateur et ne sont pas transmis à GitHub.
 
 ## Installation sur Ubuntu MATE
 
@@ -82,7 +92,7 @@ Télécharger le paquet et `SHA256SUMS.txt` depuis la publication GitHub, vérif
 
 ```sh
 sha256sum --check SHA256SUMS.txt
-sudo apt install ./mahal_2.0.0-rc3-dev4_all.deb
+sudo apt install ./mahal_2.0.0-rc3-dev5_all.deb
 mahal --version
 mahal --self-test
 ```
@@ -95,7 +105,7 @@ Lancer ensuite **Mahal** depuis le menu des applications ou avec `mahal` (sans s
 bash build.sh
 ```
 
-La construction exécute les 102 tests unitaires sur fichiers temporaires et simulations (35 moteur et superviseurs, 15 diagnostic, 17 mise à jour, 17 ports USB, 18 benchmark) avant de générer le paquet dans `dist/`. Aucun disque USB n'est utilisé par ces tests. Le paquet est indépendant de l'architecture CPU, mais le média produit est destiné au démarrage UEFI x86-64.
+La construction exécute les 118 tests unitaires sur fichiers temporaires et simulations (37 moteur et superviseurs, 15 diagnostic, 17 mise à jour, 17 ports USB, 18 benchmark, 14 rapports) avant de générer le paquet dans `dist/`. Aucun disque USB n'est utilisé par ces tests. Le paquet est indépendant de l'architecture CPU, mais le média produit est destiné au démarrage UEFI x86-64.
 
 ## Implantation
 
@@ -103,12 +113,13 @@ La construction exécute les 102 tests unitaires sur fichiers temporaires et sim
 - `/opt/mahal/usb_diagnostics.py` : module de diagnostic en lecture seule.
 - `/opt/mahal/usb_ports.py` : test rapide et cartographie des ports.
 - `/opt/mahal/usb_benchmark.py` : benchmark séquentiel.
+- `/opt/mahal/reports.py` : export automatique des rapports et journaux sans privilèges.
 - `/opt/mahal/updates.py` : vérification et installation des publications GitHub.
 - `$XDG_CONFIG_HOME/mahal/updates.json` (par défaut `~/.config/mahal/updates.json`) : canal de mises à jour.
 - `/usr/bin/mahal` : lanceur.
 - `/usr/share/applications/mahal.desktop` : menu.
 - `/usr/share/icons/hicolor/scalable/apps/mahal.svg` : icône provisoire.
-- `$XDG_STATE_HOME/mahal` (par défaut `~/.local/state/mahal`) : journal de l'interface, sauf si l'ancien répertoire `thorinux-cle-usb-v2` existe déjà.
+- `$XDG_STATE_HOME/mahal` (par défaut `~/.local/state/mahal`) : état de l'interface et index des rapports. Le verrou historique est également pris si nécessaire ; les anciens fichiers sont conservés.
 - `/var/lib/thorinux-cle-usb-v2` : magasin privilégié historique (points de reprise, journaux de service, verrou global). Conservé volontairement pour rester compatible avec les tâches antérieures. Le programme conserve ces données lors d'une mise à jour ou d'une désinstallation.
 
 ## Validation et feuille de route

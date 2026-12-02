@@ -3,8 +3,8 @@ set -euo pipefail
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
 export LC_ALL=C.UTF-8
 umask 022
-version=2.0.0-rc3-dev4
-# The internal Debian Version remains 2.0.0~rc3~dev4. Avoid tilde in GitHub asset names.
+version=2.0.0-rc3-dev5
+# The internal Debian Version remains 2.0.0~rc3~dev5. Avoid tilde in GitHub asset names.
 package="mahal_${version}_all.deb"
 for cmd in dpkg-deb python3 install gzip sha256sum; do
     command -v "$cmd" >/dev/null || { echo "Missing: $cmd" >&2; exit 1; }
@@ -22,6 +22,7 @@ install -m 0644 src/mahal.py "$stage/opt/mahal/mahal.py"
 install -m 0644 src/usb_diagnostics.py "$stage/opt/mahal/usb_diagnostics.py"
 install -m 0644 src/usb_ports.py "$stage/opt/mahal/usb_ports.py"
 install -m 0644 src/usb_benchmark.py "$stage/opt/mahal/usb_benchmark.py"
+install -m 0644 src/reports.py "$stage/opt/mahal/reports.py"
 install -m 0644 src/updates.py "$stage/opt/mahal/updates.py"
 install -m 0755 packaging/mahal "$stage/usr/bin/mahal"
 install -m 0644 packaging/mahal.desktop "$stage/usr/share/applications/mahal.desktop"
@@ -29,6 +30,7 @@ install -m 0644 packaging/mahal.svg "$stage/usr/share/icons/hicolor/scalable/app
 install -m 0644 LICENSE "$stage/usr/share/doc/mahal/LICENSE"
 install -m 0644 packaging/copyright "$stage/usr/share/doc/mahal/copyright"
 install -m 0644 README.md "$stage/usr/share/doc/mahal/README.md"
+install -m 0644 CAHIER_DES_CHARGES.md "$stage/usr/share/doc/mahal/CAHIER_DES_CHARGES.md"
 gzip -n -9 -c CHANGELOG.md > "$stage/usr/share/doc/mahal/changelog.gz"
 # Record package payload checksums for dpkg --verify.
 (cd "$stage" && find opt usr -type f -print0 | sort -z | xargs -0 md5sum) > "$stage/DEBIAN/md5sums"

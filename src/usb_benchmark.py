@@ -410,7 +410,7 @@ def summary(report):
     return '\n'.join(lines)
 
 
-def show_dialog(parent, payload, executable):
+def show_dialog(parent, payload, executable, reports):
     require_user()
     import gi
     gi.require_version('Gtk', '3.0')
@@ -507,6 +507,12 @@ def show_dialog(parent, payload, executable):
         confirm.destroy()
         if not accepted:
             return
+        try:
+            operation = reports.Operation('benchmark-sequentiel', payload['disk'].get('model') or 'USB')
+            operation.event(f'Test de {mib} Mio demandé ; autorisation et contrôle du volume.')
+        except Exception as exc:
+            info.set_text('Rapport non initialisé : ' + str(exc))
+            return
         state.update(busy=True, proc=None, stop=False)
         for bar in bars.values():
             bar.set_fraction(0)
@@ -517,6 +523,9 @@ def show_dialog(parent, payload, executable):
         def thread():
             report, error = None, None
             tail = []
+            last_record = 0.0
+            last_phase = None
+            journal_error = None
             try:
                 args = ['/usr/bin/pkexec', '/usr/bin/python3', '-I', '-B', executable,
                         '--benchmark', json.dumps(payload, ensure_ascii=False), str(mib)]
@@ -532,6 +541,14 @@ def show_dialog(parent, payload, executable):
                             data = json.loads(text)
                             if data.get('event') == 'progress':
                                 GLib.idle_add(event, data)
+                                now = time.monotonic()
+                                if data.get('phase') != last_phase or now - last_record >= 3:
+                                    try:
+                                        operation.event(data['message'], detail=data)
+                                    except Exception as exc:
+                                        journal_error = str(exc)
+                                    last_record = now
+                                    last_phase = data.get('phase')
                             elif data.get('event') == 'result':
                                 report = data['report']
                         except (ValueError, AttributeError, KeyError, TypeError):
@@ -540,13 +557,21 @@ def show_dialog(parent, payload, executable):
                     proc.wait()
                 if report is not None:
                     try:
-                        error = 'Historique : ' + str(save_report(report))
+                        path = operation.event(summary(report), report['status'], report)
+                        error = 'Rapport : ' + str(path)
+                        if journal_error:
+                            error += '\nJournal partiel : ' + journal_error
                     except Exception as exc:
-                        error = 'Historique non enregistré : ' + str(exc)
+                        error = 'Rapport non enregistré : ' + str(exc)
                 else:
                     error = '\n'.join(tail) or 'Service interrompu avant résultat.'
+                    operation.event(error, 'cancelled' if state['stop'] else ('error' if proc.returncode else 'interrupted'))
             except Exception as exc:
                 error = str(exc)
+                try:
+                    operation.event(error, 'error')
+                except Exception as save_error:
+                    error += '\nRapport non enregistré : ' + str(save_error)
             finally:
                 with lock:
                     state['proc'] = None

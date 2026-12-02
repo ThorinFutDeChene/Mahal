@@ -179,7 +179,7 @@ def volume_label(src, files, iso):
     return label or fallback
 
 
-VERSION = '2.0.0-rc3-dev4'
+VERSION = '2.0.0-rc3-dev5'
 # Keep the original root-owned job store and global lock for RC1/RC2 compatibility.
 # Changing it would hide earlier checkpoints and permit concurrent legacy workers.
 BASE = Path('/var/lib/thorinux-cle-usb-v2')
@@ -404,7 +404,7 @@ class Reporter:
                       'message': 'En attente du service système',
                       'unit': config['unit'], 'mode': config['mode'],
                       'iso': Path(config['iso']).name,
-                      'disk': config['disk']['path'], 'updated': time.time(),
+                      'disk': config['disk']['path'], 'model': config['disk'].get('model'), 'updated': time.time(),
                       'bars': [0, 0, 0], 'version': VERSION, 'started': time.time(),
                       'previous_job': config.get('previous_job')}
         self.last = 0.0
@@ -978,6 +978,34 @@ def perform(job, config, report, guard):
     report.emit(3, 100, 'Vérification terminée ; volumes démontés.', force=True)
 
 
+def report_watcher(job, config):
+    """Independent unprivileged exporter; the protected engine log remains authoritative."""
+    script = Path('/opt/mahal/reports.py')
+    if not script.is_file():
+        return None
+    uid, gid = int(config['uid']), int(config['gid'])
+    if uid <= 0 or gid < 0:
+        return None
+    try:
+        return subprocess.Popen(['/usr/bin/setpriv', '--reuid=' + str(uid), '--regid=' + str(gid),
+            '--init-groups', '--no-new-privs', '--inh-caps=-all', '--ambient-caps=-all',
+            '--bounding-set=-all', '--reset-env', '/usr/bin/python3', '-I', '-B',
+            str(script), '--watch-job', str(job)], stdin=subprocess.DEVNULL)
+    except OSError as exc:
+        print('Export des rapports non démarré ; journal système conservé : ' + str(exc), flush=True)
+        return None
+
+
+def finish_report_watcher(proc):
+    if proc is not None:
+        try:
+            if proc.wait(timeout=8):
+                print('Export incomplet ; rattrapage au prochain lancement.', flush=True)
+        except subprocess.TimeoutExpired:
+            proc.terminate()
+            print('Export non terminé ; rattrapage au prochain lancement.', flush=True)
+
+
 def service_worker(job):
     if os.geteuid() != 0:
         fail('Service système root requis.')
@@ -992,6 +1020,7 @@ def service_worker(job):
 
     signal.signal(signal.SIGTERM, terminate)
     status, message = 'error', 'Traitement interrompu.'
+    exporter = report_watcher(job, config)
     try:
         perform(job, config, report, guard)
         status, message = 'success', 'Fichiers identiques à l’ISO ; clé démontée. Démarrage UEFI à tester sur la cible.'
@@ -1006,7 +1035,10 @@ def service_worker(job):
         if errors:
             status = 'error'
             message += ' Démontage incomplet : ' + '; '.join(errors)
-        report.finish(status, message)
+        try:
+            report.finish(status, message)
+        finally:
+            finish_report_watcher(exporter)
     return 0 if status == 'success' else 1
 
 
@@ -1188,6 +1220,21 @@ def control_locked(action, uid):
         report.finish(status, old['message'] + ' | Montages de cette tâche nettoyés. ' + reason)
 
 
+def load_reports():
+    import importlib.util
+    name = 'mahal_reports'
+    if name not in sys.modules:
+        spec = importlib.util.spec_from_file_location(name, Path(__file__).with_name('reports.py'))
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[name] = module
+        try:
+            spec.loader.exec_module(module)
+        except BaseException:
+            sys.modules.pop(name, None)
+            raise
+    return sys.modules[name]
+
+
 def load_diagnostics():
     import importlib.util
     name = 'mahal_usb_diagnostics'
@@ -1322,15 +1369,21 @@ def gui():
         fail('Lance l’interface sans sudo.')
     state_home = Path(os.environ.get('XDG_STATE_HOME') or (Path.home() / '.local/state'))
     legacy = state_home / 'thorinux-cle-usb-v2'
-    # Preserve the old GUI journal and lock on systems already using RC2.
-    local = legacy if legacy.is_dir() else state_home / 'mahal'
+    # Canonical GUI state, while holding the old lock if a legacy RC2 exists.
+    local = state_home / 'mahal'
     local.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with (local / 'gui.lock').open('a') as lock:
+    with contextlib.ExitStack() as stack:
         try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            for path in ([legacy, local] if legacy.is_dir() else [local]):
+                lock = stack.enter_context((path / 'gui.lock').open('a'))
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            fail('Une interface RC2 est déjà ouverte.')
+            fail('Une interface Mahal ou RC2 est déjà ouverte.')
         marker = local / 'gui-session.json'
+        if legacy.is_dir() and not marker.exists():
+            with contextlib.suppress(OSError, ValueError):
+                atomic_json(marker, read_json(legacy / 'gui-session.json'))
+            # The original legacy logs are preserved, not moved.
         previous = None
         try:
             previous = read_json(marker)
@@ -1365,7 +1418,7 @@ def gui_main(abnormal, log_event):
     user = pwd.getpwuid(uid).pw_name
     window = Gtk.Window(title=f'Mahal — USB Forge & Diagnostics {VERSION}')
     window.set_icon_name('mahal')
-    window.set_default_size(820, 520)
+    window.set_default_size(850, 580)
     window.set_border_width(18)
     box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
     window.add(box)
@@ -1438,6 +1491,56 @@ def gui_main(abnormal, log_event):
     update_info.set_line_wrap(True)
     update_info.set_selectable(True)
     box.pack_start(update_info, False, False, 0)
+    reports = load_reports()
+    reports_row = Gtk.Box(spacing=8)
+    open_folder = Gtk.Button(label='Ouvrir le dossier Mahal')
+    reports_info = Gtk.Label(label='Rapports et journaux : enregistrement automatique.', xalign=0)
+    reports_info.set_line_wrap(True)
+    reports_info.set_selectable(True)
+    reports_row.pack_start(open_folder, False, False, 0)
+    reports_row.pack_start(reports_info, True, True, 0)
+    box.pack_start(reports_row, False, False, 0)
+    report_sync_busy = False
+    report_sync_initial = True
+
+    def sync_reports():
+        nonlocal report_sync_busy, report_sync_initial
+        if report_sync_busy:
+            return True
+        report_sync_busy = True
+        initial = report_sync_initial
+        report_sync_initial = False
+        def finished_sync(root, errors):
+            nonlocal report_sync_busy
+            report_sync_busy = False
+            reports_info.set_text(('Rapports : ' + str(root)) if not errors else
+                'Rapports : export incomplet, journaux internes conservés. ' + errors[0])
+            return False
+        def work():
+            root, errors = None, []
+            try:
+                root = reports.ensure_folders()
+                if initial:
+                    errors += reports.reconcile_user(root)
+                    errors += reports.reconcile_engine(uid, unit_state, root)
+                else:
+                    job = latest_job(uid)
+                    if job:
+                        reports.engine_sync(job, root=root, unit_state=unit_state)
+            except Exception as exc:
+                errors.append(str(exc))
+            GLib.idle_add(finished_sync, root, errors)
+        threading.Thread(target=work, daemon=True).start()
+        return True
+
+    def open_reports_folder(*_):
+        try:
+            root = reports.ensure_folders()
+            subprocess.Popen(['/usr/bin/xdg-open', str(root)], stdin=subprocess.DEVNULL)
+        except Exception as exc:
+            dialog('Dossier Mahal indisponible', str(exc), Gtk.MessageType.ERROR)
+
+    open_folder.connect('clicked', open_reports_folder)
 
     def dialog(message, secondary='', kind=Gtk.MessageType.INFO, confirm=False):
         d = Gtk.MessageDialog(transient_for=window, modal=True, message_type=kind,
@@ -1483,13 +1586,25 @@ def gui_main(abnormal, log_event):
         refresh()
 
         def thread():
+            previous_job = None
             try:
+                if args[0] == '--launch':
+                    previous_job = latest_job(uid)
                 result = subprocess.run(['/usr/bin/pkexec', '/usr/bin/python3', '-I', '-B',
                                          str(Path(__file__).resolve()), *args],
                                         capture_output=True, text=True, errors='replace')
                 error = (result.stdout + result.stderr).strip() or f'Code {result.returncode}' if result.returncode else None
             except Exception as exc:
                 error = str(exc)
+            if error and args[0] == '--launch':
+                try:
+                    if latest_job(uid) == previous_job:
+                        mode = {'create': 'creation', 'resume': 'reprise', 'verify': 'verification'}[args[1]]
+                        op = reports.Operation(mode, json.loads(args[3]).get('model'), Path(args[2]).name)
+                        op.event('Demande de lancement confirmée.')
+                        op.event(error, 'error')
+                except Exception as exc:
+                    error += '\nRapport non enregistré : ' + str(exc)
             GLib.idle_add(finished, error)
         threading.Thread(target=thread, daemon=True).start()
 
@@ -1513,6 +1628,15 @@ def gui_main(abnormal, log_event):
                 return
             iso = Path(filename).resolve(strict=True)
             source_not_on_target(iso, disk)
+            # The user document path must not be on the selected medium.
+            destination = reports.documents_root()
+            existing = destination
+            while not existing.exists() and existing != existing.parent:
+                existing = existing.parent
+            st = existing.stat()
+            if any(n['maj:min'] == f'{os.major(st.st_dev)}:{os.minor(st.st_dev)}' for n in walk(disk)):
+                fail('Le dossier Mahal se trouve sur le support sélectionné. Aucun effacement ni écriture.')
+            reports.ensure_folders(destination)
             detail = f'{disk["path"]} — {disk.get("model") or "USB"} — {gib(disk["size"])}\nISO : {iso.name}\n'
             if mode == 'create':
                 detail += '\nToutes les données de ce disque USB seront effacées après contrôle de l’ISO.'
@@ -1769,7 +1893,7 @@ def gui_main(abnormal, log_event):
 
     def open_diagnostics(*_):
         try:
-            load_diagnostics().show_dialog(window)
+            load_diagnostics().show_dialog(window, reports)
         except Exception as exc:
             dialog('Diagnostic indisponible', str(exc), Gtk.MessageType.ERROR)
 
@@ -1780,7 +1904,7 @@ def gui_main(abnormal, log_event):
         if not update_idle:
             return
         try:
-            load_ports().show_dialog(window)
+            load_ports().show_dialog(window, reports)
         except Exception as exc:
             dialog('Test des ports indisponible', str(exc), Gtk.MessageType.ERROR)
 
@@ -1803,9 +1927,16 @@ def gui_main(abnormal, log_event):
             if not folder:
                 return
             disk, node, path = selected_disk(folder, user)
+            destination = reports.documents_root()
+            existing = destination
+            while not existing.exists() and existing != existing.parent:
+                existing = existing.parent
+            st = existing.stat()
+            if any(n['maj:min'] == f'{os.major(st.st_dev)}:{os.minor(st.st_dev)}' for n in walk(disk)):
+                fail('Le dossier Mahal se trouve sur le support à tester.')
             payload = dict(path=path, disk=identity(disk), major_minor=node['maj:min'],
                            uuid=node.get('uuid'), partuuid=node.get('partuuid'))
-            load_benchmark().show_dialog(window, payload, str(Path(__file__).resolve()))
+            load_benchmark().show_dialog(window, payload, str(Path(__file__).resolve()), reports)
         except Exception as exc:
             dialog('Benchmark indisponible', str(exc), Gtk.MessageType.ERROR)
         finally:
@@ -1837,6 +1968,8 @@ def gui_main(abnormal, log_event):
     window.show_all()
     refresh()
     GLib.timeout_add_seconds(2, refresh)
+    GLib.timeout_add_seconds(10, sync_reports)
+    sync_reports()
     def startup():
         offer_recovery(True)
         # Recovery takes precedence; a check never blocks the GTK main loop.
@@ -2225,6 +2358,21 @@ def self_test():
                     privileged_update('v2.0.0', 'stable', '1', '2', '3')
                 protected.assert_not_called()
 
+        def test_report_watcher_drops_privileges(self):
+            with patch.object(Path, 'is_file', return_value=True),                     patch.object(subprocess, 'Popen') as popen:
+                report_watcher(self.root, {'uid': 1000, 'gid': 1000})
+                argv = popen.call_args.args[0]
+                self.assertEqual(argv[0], '/usr/bin/setpriv')
+                self.assertIn('--reuid=1000', argv)
+                self.assertIn('--regid=1000', argv)
+                self.assertIn('--no-new-privs', argv)
+                self.assertIn('--bounding-set=-all', argv)
+                self.assertIn('/opt/mahal/reports.py', argv)
+        def test_report_watcher_refuses_root_user(self):
+            with patch.object(Path, 'is_file', return_value=True),                     patch.object(subprocess, 'Popen') as popen:
+                self.assertIsNone(report_watcher(self.root, {'uid': 0, 'gid': 0}))
+                popen.assert_not_called()
+
         def test_benchmark_supervisor_drops_privileges_and_holds_lock(self):
             with patch.object(module, 'BASE', self.root), \
                     patch.object(module, 'auth_uid', return_value=1000), \
@@ -2286,7 +2434,8 @@ if __name__ == '__main__':
             update_result = load_updates().self_test()
             ports_result = load_ports().self_test()
             benchmark_result = load_benchmark().self_test()
-            sys.exit(1 if engine_result or diagnostic_result or update_result or ports_result or benchmark_result else 0)
+            reports_result = load_reports().self_test()
+            sys.exit(1 if engine_result or diagnostic_result or update_result or ports_result or benchmark_result or reports_result else 0)
         elif len(sys.argv) == 4 and sys.argv[1] == '--benchmark':
             sys.exit(privileged_benchmark(*sys.argv[2:]))
         elif len(sys.argv) == 5 and sys.argv[1] == '--benchmark-worker':
@@ -2304,7 +2453,7 @@ if __name__ == '__main__':
             entries = [e for e in module.discover() if e['identity']['path'] == sys.argv[2]]
             if len(entries) != 1:
                 fail('Selectionne un disque USB detecte par mahal --list-usb.')
-            print(json.dumps(module.diagnostic(entries[0]['identity']), ensure_ascii=False, indent=2))
+            print(json.dumps(module.record_diagnostic(entries[0]['identity'], load_reports()), ensure_ascii=False, indent=2))
         elif len(sys.argv) == 7 and sys.argv[1] == '--launch':
             launch(*sys.argv[2:])
         elif len(sys.argv) == 3 and sys.argv[1] == '--recover':

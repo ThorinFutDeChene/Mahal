@@ -1,0 +1,363 @@
+"""Mahal automatic user-facing operation records (GPL-3.0-only).
+Never run as root. The privileged creation engine remains authoritative in
+its protected system job store. Reports are derived, not recovery input.
+"""
+import contextlib
+import datetime as dt
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+import time
+import unicodedata
+import uuid
+
+TERMINAL = {'success', 'error', 'cancelled', 'interrupted'}
+ACTIVE = {'running', 'queued', 'paused'}
+LABEL = {'success': 'Réussie', 'error': 'Échouée', 'cancelled': 'Annulée',
+         'interrupted': 'Interrompue', 'running': 'En cours', 'queued': 'En attente', 'paused': 'En pause'}
+STORE = Path('/var/lib/thorinux-cle-usb-v2')
+
+
+def require_user():
+    if os.geteuid() == 0 or os.getuid() == 0:
+        raise RuntimeError('Les rapports utilisateur ne doivent jamais être écrits en root.')
+
+
+def documents_root():
+    home = Path.home()
+    try:
+        result = subprocess.run(['/usr/bin/xdg-user-dir', 'DOCUMENTS'], text=True,
+                                capture_output=True, check=True, timeout=3)
+        path = Path(result.stdout.strip())
+        if path.is_absolute() and path != home:
+            return path / 'Mahal'
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return home / 'Documents' / 'Mahal'
+
+
+def state_root():
+    return Path(os.environ.get('XDG_STATE_HOME') or Path.home() / '.local/state') / 'mahal' / 'reports'
+
+
+def ensure_folders(root=None):
+    require_user()
+    root = Path(root) if root is not None else documents_root()
+    for path in (root, root / 'Rapports', root / 'Journaux'):
+        path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    return root
+
+
+def safe(value, limit=48):
+    s = unicodedata.normalize('NFKC', str(value or 'inconnu'))
+    s = ''.join(c if c.isalnum() or c in '-_.' else '_' for c in s)
+    s = re.sub(r'_+', '_', s).strip('._-')
+    # Bound encoded length, not only character count, for multibyte names.
+    return (s.encode('utf-8')[:limit].decode('utf-8', 'ignore').strip('._-') or 'inconnu')
+
+
+def now():
+    return dt.datetime.now().astimezone().isoformat(timespec='seconds')
+
+
+def stem(started, kind, model, iso, ident):
+    stamp = dt.datetime.fromtimestamp(float(started)).strftime('%Y-%m-%d_%H-%M-%S')
+    return '_'.join((stamp, safe(kind, 25), safe(model), safe(Path(str(iso)).name if iso else 'sans-ISO', 65), safe(ident, 32)))
+
+
+def atomic_text(path, value):
+    fd, tmp = tempfile.mkstemp(prefix='.mahal-', dir=path.parent)
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
+            f.write(value)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+        dfd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(tmp)
+
+
+def read_json(path):
+    return json.loads(path.read_text(encoding='utf-8'))
+
+
+def process_token(pid):
+    try:
+        # /proc stat field 22, after the final ')' of comm.
+        fields = Path(f'/proc/{int(pid)}/stat').read_text().rsplit(')', 1)[1].split()
+        boot = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+        return boot + ':' + fields[19] if fields[0] != 'Z' else None
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+class Operation:
+    """One record with an append-only journal and atomic report snapshots."""
+    def __init__(self, kind, model=None, iso=None, *, ident=None, started=None, root=None, index=None):
+        self.root = ensure_folders(root)
+        self.index = Path(index) if index is not None else state_root()
+        self.index.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.ident = ident or uuid.uuid4().hex
+        if not re.fullmatch(r'[0-9a-f]{32}', self.ident):
+            raise ValueError('Identifiant de rapport invalide.')
+        self.started = float(started if started is not None else time.time())
+        self.record = self.index / (self.ident + '.json')
+        self.name = stem(self.started, kind, model or 'USB', iso, self.ident)
+        if self.record.exists():
+            name = read_json(self.record).get('name')
+            if isinstance(name, str) and name.endswith('_' + self.ident) and Path(name).name == name:
+                self.name = name
+        self.log = self.root / 'Journaux' / (self.name + '.log')
+        self.report = self.root / 'Rapports' / (self.name + '.txt')
+        self.json = self.root / 'Rapports' / (self.name + '.json')
+        self.lock = self.index / (self.ident + '.lock')
+        self.initial = dict(schema=1, id=self.ident, name=self.name, kind=kind, model=model or 'USB', iso=iso or None,
+                            started=self.started, status='queued', message='Opération préparée.',
+                            pid=os.getpid(), process_token=process_token(os.getpid()), engine=False)
+
+    def _locked(self):
+        fd = os.open(self.lock, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        return os.fdopen(fd, 'a')
+
+    def _load(self):
+        return read_json(self.record) if self.record.exists() else dict(self.initial)
+
+    def _write(self, record, detail=None):
+        # Internal record is not an authoritative privileged recovery checkpoint.
+        public = {k: v for k, v in record.items() if k not in ('pid', 'process_token', 'engine', 'last_engine_key', 'source_updated')}
+        atomic_text(self.json, json.dumps(public, ensure_ascii=False, indent=2) + '\n')
+        started = dt.datetime.fromtimestamp(record['started']).astimezone().isoformat(timespec='seconds')
+        lines = ['MAHAL — RAPPORT D’OPÉRATION', '', 'Type : ' + str(record['kind']),
+                 'Début : ' + started, 'Dernière activité : ' + str(record['updated']),
+                 'Support : ' + str(record['model']), 'ISO : ' + str(record['iso'] or 'Sans ISO'),
+                 'État : ' + LABEL.get(record['status'], str(record['status'])),
+                 'Message : ' + str(record['message']), 'Journal : ' + self.log.name]
+        if detail is not None:
+            lines += ['', 'DÉTAILS', detail if isinstance(detail, str) else json.dumps(detail, ensure_ascii=False, indent=2)]
+        elif record.get('detail') is not None:
+            lines += ['', 'DÉTAILS', str(record['detail'])]
+        atomic_text(self.report, '\n'.join(lines) + '\n')
+        if record.get('engine') and isinstance(detail, dict) and detail.get('source_journal'):
+            atomic_text(self.log.with_name(self.log.stem + '_service.log'), detail['source_journal'])
+        atomic_text(self.record, json.dumps(record, ensure_ascii=False, indent=2) + '\n')
+
+    def event(self, message, status='running', detail=None, *, engine=False, key=None, source_updated=None):
+        if status not in ACTIVE | TERMINAL:
+            raise ValueError('État de rapport invalide.')
+        with self._locked():
+            record = self._load()
+            if engine and source_updated is not None and record.get('source_updated', 0) > source_updated:
+                return self.report
+            if key is not None and record.get('last_engine_key') == key and all(p.exists() for p in (self.report, self.json, self.log)):
+                return self.report
+            if not engine and record['status'] in TERMINAL and self.record.exists():
+                return self.report
+            record.update(status=status, message=str(message), updated=now(), engine=engine)
+            if source_updated is not None:
+                record['source_updated'] = source_updated
+            if detail is not None:
+                record['detail'] = detail
+            if key is not None:
+                record['last_engine_key'] = key
+            fd = os.open(self.log, os.O_CREAT | os.O_APPEND | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+            with os.fdopen(fd, 'a', encoding='utf-8') as f:
+                f.write(f'{record["updated"]} [{status}] {message}\n')
+                f.flush()
+                os.fsync(f.fileno())
+            self._write(record, record.get('detail'))
+        return self.report
+
+
+def from_record(r, root=None, index=None):
+    return Operation(r['kind'], r['model'], r.get('iso'), ident=r['id'], started=r['started'], root=root, index=index)
+
+
+def reconcile_user(root=None, index=None, alive=process_token):
+    index = Path(index) if index is not None else state_root()
+    errors = []
+    for path in index.glob('*.json'):
+        try:
+            r = read_json(path)
+            if r.get('engine') or r['status'] in TERMINAL:
+                continue
+            if not r.get('process_token') or alive(r['pid']) != r['process_token']:
+                from_record(r, root, index).event('Processus arrêté avant la fin ; résultat non confirmé.', 'interrupted')
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
+            errors.append(f'{path.name}: {exc}')
+    return errors
+
+
+def engine_sync(job, *, root=None, index=None, unit_state=None):
+    require_user()
+    if not re.fullmatch(r'[0-9a-f]{32}', job.name):
+        raise ValueError('Identifiant de tâche invalide.')
+    s = read_json(job / 'state.json')
+    try:
+        cp = read_json(job / 'recovery.json')
+    except FileNotFoundError:
+        cp = {}
+    model = s.get('model') or (cp.get('disk') or {}).get('model') or s.get('disk') or 'USB'
+    started = cp.get('created', s['started'])
+    mode = {'create': 'creation', 'resume': 'reprise', 'verify': 'verification'}.get(s['mode'], s['mode'])
+    op = Operation(mode, model, s.get('iso'), ident=job.name, started=started, root=root, index=index)
+    status = s['status']
+    message = str(s['message'])
+    if (status not in TERMINAL and unit_state and
+            (status != 'queued' or time.time() - s['updated'] > 15) and
+            unit_state(s['unit']) in ('inactive', 'failed')):
+        status = 'interrupted'
+        message += ' | Service arrêté sans résultat final.'
+    # Copy original phase log, even for an older RC or a GUI which was closed.
+    try:
+        original = (job / 'operations.log').read_text(encoding='utf-8', errors='replace')
+    except FileNotFoundError:
+        original = ''
+    detail = dict(state=s, source_journal=original)
+    key = f'{s["updated"]}:{status}:{len(original)}'
+    path = op.event(message, status, detail, engine=True, key=key, source_updated=s['updated'])
+    return path, status
+
+
+def reconcile_engine(uid, unit_state, root=None, index=None, store=STORE):
+    errors = []
+    for job in (store / str(uid)).glob('*'):
+        if not re.fullmatch(r'[0-9a-f]{32}', job.name) or not job.is_dir():
+            continue
+        try:
+            engine_sync(job, root=root, index=index, unit_state=unit_state)
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
+            errors.append(f'{job.name}: {exc}')
+    return errors
+
+
+def watch_job(job):
+    require_user()
+    if job.parent != STORE / str(os.getuid()) or not re.fullmatch(r'[0-9a-f]{32}', job.name):
+        raise ValueError('Tâche hors du dossier de l’utilisateur.')
+    # The worker waits for this child after persisting its final state. A killed
+    # service may kill this child too; the GUI reconciles the authoritative state.
+    while True:
+        _, status = engine_sync(job)
+        if status in TERMINAL:
+            # State is written before the final service-log append.
+            time.sleep(.2)
+            engine_sync(job)
+            return 0
+        time.sleep(3)
+
+
+def self_test():
+    import unittest
+    from unittest.mock import patch
+    class Tests(unittest.TestCase):
+        def setUp(self):
+            self.temp = tempfile.TemporaryDirectory()
+            self.addCleanup(self.temp.cleanup)
+            self.root = Path(self.temp.name) / 'Documents' / 'Mahal'
+            self.index = Path(self.temp.name) / 'state'
+            p = patch.object(sys.modules[__name__], 'require_user')
+            p.start(); self.addCleanup(p.stop)
+        def op(self, kind='diagnostic', model='Clé / test', iso=None, **kw):
+            return Operation(kind, model, iso, root=self.root, index=self.index, **kw)
+        def test_paths_and_names(self):
+            op = self.op('creation', '../../Clé USB', '../Windows.iso')
+            op.event('début')
+            self.assertEqual(op.report.parent, self.root / 'Rapports')
+            self.assertEqual(op.log.parent, self.root / 'Journaux')
+            self.assertIn('Windows.iso', op.report.name)
+            self.assertNotIn('/', op.report.name)
+            self.assertLess(len(op.report.name.encode()), 255)
+        def test_live_and_terminal(self):
+            op = self.op()
+            op.event('début')
+            self.assertIn('En cours', op.report.read_text())
+            op.event('phase 2')
+            op.event('fini', 'success', {'value': 42})
+            self.assertIn('phase 2', op.log.read_text())
+            self.assertIn('Réussie', op.report.read_text())
+            op.event('échec tardif', 'error')
+            self.assertEqual(read_json(op.json)['status'], 'success')
+        def test_failed_cancelled(self):
+            for status in ('error', 'cancelled'):
+                op = self.op(); op.event('début'); op.event('fin', status)
+                self.assertEqual(read_json(op.json)['status'], status)
+        def test_interruption_recovery(self):
+            op = self.op(); op.event('début')
+            self.assertEqual(reconcile_user(self.root, self.index, alive=lambda pid: None), [])
+            self.assertEqual(read_json(op.json)['status'], 'interrupted')
+        def test_alive_not_interrupted(self):
+            op = self.op(); op.event('début')
+            reconcile_user(self.root, self.index)
+            self.assertEqual(read_json(op.json)['status'], 'running')
+        def test_engine_live_and_dead(self):
+            job = Path(self.temp.name) / ('a'*32); job.mkdir()
+            s = dict(mode='create', model='Test', iso='ref.iso', started=10, updated=11,
+                     status='running', message='Copie', unit='test.service')
+            atomic_text(job/'state.json', json.dumps(s)); atomic_text(job/'operations.log', 'Log historique\n')
+            a, status = engine_sync(job, root=self.root, index=self.index, unit_state=lambda u:'active')
+            self.assertEqual(status, 'running')
+            b, status = engine_sync(job, root=self.root, index=self.index, unit_state=lambda u:'failed')
+            self.assertEqual(a,b); self.assertEqual(status,'interrupted')
+            self.assertIn('Interrompue', b.read_text())
+            self.assertTrue(list((self.root/'Journaux').glob('*_service.log')))
+            reconcile_user(self.root, self.index, alive=lambda pid: None)
+            self.assertIn('Interrompue', b.read_text())
+        def test_no_duplicates_engine(self):
+            job = Path(self.temp.name) / ('b'*32); job.mkdir()
+            atomic_text(job/'state.json', json.dumps(dict(mode='verify', iso='a.iso', started=10,
+                updated=11, status='success', message='OK', unit='a')))
+            for i in range(2): engine_sync(job, root=self.root, index=self.index)
+            log = next((self.root/'Journaux').glob('*.log'))
+            self.assertEqual(len(log.read_text().splitlines()),1)
+        def test_sanitized_multibyte(self):
+            self.assertLessEqual(len(safe('é'*100,48).encode()),48)
+            self.assertEqual(safe('.../../'), 'inconnu')
+        def test_no_overwrite_same_second(self):
+            a=self.op(started=1); b=self.op(started=1)
+            a.event('a'); b.event('b'); self.assertNotEqual(a.report,b.report)
+        def test_stale_engine_update_not_overwriting_final(self):
+            op=self.op()
+            op.event('fini', 'success', engine=True, key='2', source_updated=2)
+            op.event('ancien', 'running', engine=True, key='1', source_updated=1)
+            self.assertEqual(read_json(op.json)['status'], 'success')
+        def test_watcher_exports_terminal_state(self):
+            store=Path(self.temp.name)/'store'
+            job=store/str(os.getuid())/('d'*32); job.mkdir(parents=True)
+            atomic_text(job/'state.json', json.dumps(dict(mode='create', model='USB', iso='ref.iso', started=10,
+                updated=11, status='success', message='OK', unit='a')))
+            with patch.object(sys.modules[__name__], 'STORE', store),                     patch.object(sys.modules[__name__], 'documents_root', return_value=self.root),                     patch.object(sys.modules[__name__], 'state_root', return_value=self.index),                     patch.object(time, 'sleep'):
+                self.assertEqual(watch_job(job), 0)
+            self.assertEqual(read_json(next((self.root/'Rapports').glob('*.json')))['status'],'success')
+        def test_watcher_refuses_other_user(self):
+            with self.assertRaisesRegex(ValueError, 'hors du dossier'):
+                watch_job(Path('/tmp')/('a'*32))
+        def test_root_refusal(self):
+            with patch.object(sys.modules[__name__], 'require_user', side_effect=RuntimeError('root')):
+                with self.assertRaises(RuntimeError): self.op()
+        def test_reconciliation_engine_terminal(self):
+            job = Path(self.temp.name)/'store'/'1000'/('c'*32); job.mkdir(parents=True)
+            atomic_text(job/'state.json', json.dumps(dict(mode='resume', iso='a.iso', started=10,
+                updated=11, status='error', message='Erreur', unit='a')))
+            self.assertEqual(reconcile_engine(1000, lambda u:'failed', self.root, self.index, job.parent.parent), [])
+            self.assertEqual(read_json(next((self.root/'Rapports').glob('*.json')))['status'],'error')
+    return 0 if unittest.TextTestRunner(verbosity=2).run(unittest.defaultTestLoader.loadTestsFromTestCase(Tests)).wasSuccessful() else 1
+
+
+if __name__ == '__main__':
+    if sys.argv[1:] == ['--self-test']:
+        sys.exit(self_test())
+    if len(sys.argv) == 3 and sys.argv[1] == '--watch-job':
+        sys.exit(watch_job(Path(sys.argv[2])))
+    sys.exit('Arguments invalides.')
