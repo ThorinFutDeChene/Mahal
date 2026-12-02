@@ -1,3 +1,11 @@
+## 2.0.0-rc3-dev1
+
+- Diagnostic USB en lecture seule, module indépendant du moteur RC2.
+- Vitesse négociée sysfs, topologie, partitions, montages, cache bloc, journal accessible.
+- Rapports JSON locaux et commandes de diagnostic.
+- 15 nouveaux tests unitaires ; 28 tests moteur conservés.
+- Benchmark et historique comparatif reportés au lot suivant du chantier RC3.
+
 # Historique des versions
 
 ## 2.0.0-rc2 — Première préversion Mahal

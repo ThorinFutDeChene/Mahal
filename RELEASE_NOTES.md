@@ -1,12 +1,12 @@
-# Mahal 2.0.0-rc2 (préversion DEV)
+# Mahal 2.0.0-rc3-dev1 (DEV)
 
-Première distribution Debian de Mahal par Thorinux Systems.
+Premier lot du chantier RC3 : diagnostic USB en lecture seule, sans ISO ni droits administrateur.
 
-- Création Windows/SCCM UEFI GPT/FAT32, reprise sans reformatage et contrôle SHA-256.
-- Journal persistant, détection des interruptions et service systemd indépendant.
-- Lanceur `mahal`, installation dans `/opt/mahal` et intégration au menu Ubuntu.
-- 28 tests unitaires intégrés exécutés lors de la construction.
+- Identité du support, vitesse de liaison négociée et avertissement USB 2.0 ou inférieur.
+- Topologie USB, contrôleur, systèmes de fichiers, montages, cache bloc et journal noyau accessible.
+- Rapports JSON locaux sur demande ; commandes `mahal --list-usb` et `mahal --diagnostic-json /dev/sdX`.
+- Moteur Windows/SCCM RC2 conservé et 43 tests unitaires (28 + 15).
 
-**Préversion :** validation matérielle et démarrage UEFI à effectuer. Le diagnostic USB général, les benchmarks et les mises à jour automatiques ne sont pas encore inclus. La création efface le support après confirmation. Utiliser une clé de test sauvegardée.
+**Limites :** préversion DEV. Aucun test de capacité réelle, aucun benchmark d'écriture, aucune comparaison historique automatique. La vitesse négociée n'est pas le débit mesuré. Le journal noyau peut être incomplet ou inaccessible. Validation sur Ubuntu MATE et clés physiques encore requise.
 
-Installation : télécharger le `.deb` et `SHA256SUMS.txt`, vérifier le SHA-256, puis exécuter `sudo apt install ./mahal_2.0.0-rc2_all.deb`. Démarrer `mahal` sans sudo.
+Installer après vérification de SHA256SUMS.txt : `sudo apt install ./mahal_2.0.0-rc3-dev1_all.deb`.

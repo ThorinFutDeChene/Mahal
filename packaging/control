@@ -1,5 +1,5 @@
 Package: mahal
-Version: 2.0.0~rc2
+Version: 2.0.0~rc3~dev1
 Section: utils
 Priority: optional
 Architecture: all
@@ -7,9 +7,11 @@ Maintainer: Thorinux Systems
 Depends: python3 (>= 3.8), python3-gi, gir1.2-gtk-3.0, pkexec | policykit-1, util-linux, mount, parted, udev, dosfstools, wimtools, systemd, coreutils
 Recommends: mate-polkit | policykit-1-gnome
 Homepage: https://github.com/ThorinFutDeChene/Mahal
-Description: Windows and SCCM bootable USB creator with recovery
+Description: Windows and SCCM USB creator with read-only USB diagnostics
  Mahal creates GPT/FAT32 UEFI bootable Windows and SCCM USB media,
  resumes interrupted operations without formatting, and verifies files
  using SHA-256. A separate systemd worker handles privileged operations.
  .
- This is a release candidate, not a general-purpose ISO writer.
+ Read-only USB diagnostics report negotiated link speed, topology, mount
+ options, block cache information and accessible kernel events.
+ This is a development preview, not a general-purpose ISO writer.

@@ -179,7 +179,7 @@ def volume_label(src, files, iso):
     return label or fallback
 
 
-VERSION = '2.0.0-rc2'
+VERSION = '2.0.0-rc3-dev1'
 # Keep the original root-owned job store and global lock for RC1/RC2 compatibility.
 # Changing it would hide earlier checkpoints and permit concurrent legacy workers.
 BASE = Path('/var/lib/thorinux-cle-usb-v2')
@@ -1188,6 +1188,21 @@ def control_locked(action, uid):
         report.finish(status, old['message'] + ' | Montages de cette tâche nettoyés. ' + reason)
 
 
+def load_diagnostics():
+    import importlib.util
+    name = 'mahal_usb_diagnostics'
+    if name not in sys.modules:
+        spec = importlib.util.spec_from_file_location(name, Path(__file__).with_name('usb_diagnostics.py'))
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[name] = module
+        try:
+            spec.loader.exec_module(module)
+        except BaseException:
+            sys.modules.pop(name, None)
+            raise
+    return sys.modules[name]
+
+
 def gui():
     if os.geteuid() == 0:
         fail('Lance l’interface sans sudo.')
@@ -1250,6 +1265,8 @@ def gui_main(abnormal, log_event):
         b = Gtk.Button(label=title)
         action_box.pack_start(b, True, True, 0)
         buttons[mode] = b
+    diagnostics_button = Gtk.Button(label='Diagnostic USB')
+    action_box.pack_start(diagnostics_button, True, True, 0)
     recovery_box = Gtk.Box(spacing=8)
     box.pack_start(recovery_box, False, False, 0)
     recover_button = Gtk.Button(label='Reprendre la dernière tâche')
@@ -1495,6 +1512,14 @@ def gui_main(abnormal, log_event):
         recover_button.set_sensitive(can_recover and not launching)
         journal_button.set_sensitive(has_job)
         return True
+
+    def open_diagnostics(*_):
+        try:
+            load_diagnostics().show_dialog(window)
+        except Exception as exc:
+            dialog('Diagnostic indisponible', str(exc), Gtk.MessageType.ERROR)
+
+    diagnostics_button.connect('clicked', open_diagnostics)
 
     for mode, b in buttons.items():
         b.connect('clicked', lambda _b, m=mode: start(m))
@@ -1862,7 +1887,17 @@ if __name__ == '__main__':
         elif sys.argv[1:] == ['--version']:
             print('Mahal ' + VERSION)
         elif sys.argv[1:] == ['--self-test']:
-            sys.exit(self_test())
+            engine_result = self_test()
+            diagnostic_result = load_diagnostics().self_test()
+            sys.exit(1 if engine_result or diagnostic_result else 0)
+        elif sys.argv[1:] == ['--list-usb']:
+            print(json.dumps(load_diagnostics().discover(), ensure_ascii=False, indent=2))
+        elif len(sys.argv) == 3 and sys.argv[1] == '--diagnostic-json':
+            module = load_diagnostics()
+            entries = [e for e in module.discover() if e['identity']['path'] == sys.argv[2]]
+            if len(entries) != 1:
+                fail('Selectionne un disque USB detecte par mahal --list-usb.')
+            print(json.dumps(module.diagnostic(entries[0]['identity']), ensure_ascii=False, indent=2))
         elif len(sys.argv) == 7 and sys.argv[1] == '--launch':
             launch(*sys.argv[2:])
         elif len(sys.argv) == 3 and sys.argv[1] == '--recover':
