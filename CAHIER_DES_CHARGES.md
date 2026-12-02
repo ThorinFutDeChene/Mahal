@@ -3,7 +3,7 @@
 **Éditeur :** Thorinux Systems  
 **Projet :** `ThorinFutDeChene/Mahal` (public, GPL-3.0-only)  
 **Révision :** 2 décembre 2026 — retour de recette n° 001 et exigences complémentaires  
-**Référence de développement :** `2.0.0-rc3-dev14` (lot préparé sur la base de la DEV13 publiée).
+**Référence de développement :** `2.0.0-rc3-dev15` (lot préparé sur la base de la DEV14 publiée).
 
 Ce document complète le cahier des charges existant et rassemble les chantiers de la conversation et du retour de recette n° 001. Les éléments marqués « à développer » ne sont pas inclus dans le lot DEV14. Les validations logicielles ne remplacent pas la recette matérielle.
 
@@ -220,9 +220,10 @@ Afficher dans l'interface et les rapports :
 | 2.0.0-rc3-dev11 | Créations simultanées, un onglet et un service par clé, ordonnanceur mémoire à priorités | Publiée — recette réelle requise |
 | 2.0.0-rc3-dev12 | Progression détaillée et graphique simple | Publiée — recette matérielle requise |
 | 2.0.0-rc3-dev13 | Cycle des onglets, refus de capacité visible et éjection ciblée | Publiée — recette matérielle requise |
-| 2.0.0-rc3-dev14 | Retrait sécurisé après annulation propre | Implémentation DEV — priorité 1 |
-| 2.0.0-rc3-dev15 | Petits fichiers, latences, test prolongé | À développer — priorité 2 |
-| 2.0.0-rc3-dev16 | Comparatif par clé/port/FS/méthode | À développer — priorité 2 |
+| 2.0.0-rc3-dev14 | Retrait sécurisé après annulation propre | Publiée — recette matérielle requise |
+| 2.0.0-rc3-dev15 | Fermeture des onglets annulés et reprise explicite | Implémentation DEV — priorité 1 |
+| 2.0.0-rc3-dev16 | Petits fichiers, latences, test prolongé | À développer — priorité 2 |
+| 2.0.0-rc3-dev17 | Comparatif par clé/port/FS/méthode | À développer — priorité 2 |
 | 2.0.0-rc3 | Recette consolidée des lots précédents | À valider |
 | 2.0.0-rc4 | F3 et historique avancé | À développer |
 | 2.0.0-rc5 | Refonte graphique, aide contextuelle ⓘ, logo, écran d'accueil, exports | À développer — priorité 2 |
@@ -253,7 +254,7 @@ La répartition des lots est une proposition et ne constitue pas un engagement d
 ## 14. Correction prioritaire issue de la recette — DEV13
 
 - Une fois la tâche terminée, fermer automatiquement son onglet lorsque le support n'est plus détecté de manière fiable, après un délai de lecture de six secondes. Une mise hors service par UDisks2 rend le périphérique logiquement absent ; la déconnexion physique ultérieure n'est pas nécessairement observable. Conserver un bandeau de résultat et, uniquement si confirmée et toujours valide, l'autorisation de retrait. Ne jamais fermer une tâche active ou dont l'état est indéterminé.
-- Au prochain démarrage ne pas rouvrir les tâches terminées. Exceptions : tâches interrompues/échouées/annulées avec point de reprise exploitable, montages résiduels ou nettoyage nécessaire. Aucun effacement de rapport, journal ou checkpoint. Les anciens refus de capacité ne sont pas rééjectés rétroactivement.
+- Au prochain démarrage ne pas rouvrir les tâches terminées. Exceptions : tâches interrompues/échouées avec point de reprise exploitable, montages résiduels ou nettoyage nécessaire. Depuis DEV15, une annulation volontaire n’est plus restaurée sur la seule présence d’un checkpoint. Aucun effacement de rapport, journal ou checkpoint. Les anciens refus de capacité ne sont pas rééjectés rétroactivement.
 - Refus de capacité avant formatage : alerte rouge et gras, capacité disponible, requise (marge comprise) et manque. Aucun partitionnement ni formatage. Les manques d'espace constatés plus tard sont également signalés, sans prétendre préserver le contenu antérieur si le formatage est déjà fait.
 - Dès le refus explicite de capacité, le service de la tâche tente le démontage normal puis l'éjection sécurisée de la seule clé concernée, sans attendre la fin d'une autre création. Respecter les protections d'identité, de topologie, de SWAP, de dépendances bloc et de remontage ; un marqueur d’annulation concurrent avec le refus ou un nettoyage incomplet interdit cette tentative spécifique. Depuis la DEV14, l’annulation volontaire acquittée dispose de sa propre finalisation. Pas de succès de retrait sans réponse UDisks2 positive et disparition vérifiée, pas d'éjection automatique sur erreur générique. Conserver séparément le statut d'échec et le résultat du retrait dans le journal et le rapport. Si retrait non confirmé, ne pas autoriser le débranchement.
 - Recette : déclencher un refus avec une clé sauvegardée trop petite pendant une autre création ; contrôler que la seconde tâche continue, que la première clé n'est pas formatée, que le message rouge et le résultat de l'éjection restent lisibles, que l'onglet se ferme et qu'il ne réapparaît pas au prochain lancement. Tester une éjection refusée, un rebranchement, un inventaire indisponible et une reprise après interruption.
@@ -266,3 +267,11 @@ La répartition des lots est une proposition et ne constitue pas un engagement d
 - Séparer l'annulation, la qualité de sa finalisation et le résultat de l'éjection. La création annulée ne devient pas réussie. Conserver les rapports, journaux, fichiers partiellement écrits et éventuels points de reprise. Une reprise n'implique pas que la clé annulée est déjà amorçable.
 - Ne pas déclencher cette procédure sur une interruption externe, un arrêt brutal, une erreur générique ou un échec de synchronisation/démontage. Si l'éjection est refusée, afficher le motif et ne pas autoriser le débranchement. En cas de succès intégral obtenu avant la réception tardive de l'annulation, conserver le résultat réussi et son éjection normale.
 - Recette : annuler une création en préparation, copie, pause et vérification, dont une pendant le traitement d'une autre clé. Contrôler le bandeau vert uniquement après confirmation de l'éjection, les checkpoints et le rapport. Tester également une déconnexion, une erreur de synchronisation, un montage occupé, un refus UDisks2 et un signal externe. La simulation ne remplace pas ces essais matériels.
+
+
+## 16. Correction prioritaire — DEV15 : cycle des onglets annulés
+
+- Une tâche volontairement annulée et terminale est traitée comme une tâche réussie pour le cycle de vie de son onglet, sans changer son statut métier d’annulation. Fermer automatiquement l’onglet après six secondes d’absence logique confirmée du support ; ne pas le restaurer au prochain démarrage même si un checkpoint existe.
+- Conserver les onglets actifs, les états indéterminés et les tâches avec montages résiduels ou nettoyage des montages en échec. Aucun débranchement n’est autorisé par la seule fermeture de l’onglet. Maintenir le bandeau et les règles d’éjection sûre de DEV13/DEV14.
+- Depuis Nouvelle tâche, proposer « Reprendre une annulation » pour sélectionner explicitement une ancienne tâche annulée dont le service est arrêté et le checkpoint exploitable. Le moteur privilégié existant revalide l’identité, la partition, l’ISO et les réservations ; aucun formatage automatique. Préserver tous les rapports, journaux et checkpoints. Les tâches interrompues sans annulation volontaire gardent les règles de restauration précédentes.
+- Recette : annuler une tâche disposant d’un checkpoint, contrôler la fermeture après retrait logique et l’absence de restauration au prochain lancement ; rebrancher la clé, retrouver le checkpoint et reprendre explicitement sans formatage. Simuler un montage résiduel et une observation USB indisponible : conserver l’onglet tant que la situation l’exige.

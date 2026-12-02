@@ -211,7 +211,7 @@ def volume_label(src, files, iso):
     return label or fallback
 
 
-VERSION = '2.0.0-rc3-dev14'
+VERSION = '2.0.0-rc3-dev15'
 # Keep the original root-owned job store and global lock for RC1/RC2 compatibility.
 # Changing it would hide earlier checkpoints and permit concurrent legacy workers.
 BASE = Path('/var/lib/thorinux-cle-usb-v2')
@@ -2146,10 +2146,37 @@ def capacity_problem_text(state):
 
 
 def tab_needs_attention(state, status, checkpoint, residual_mount=False):
-    # Keep recoverable interrupted jobs and any task that must be cleaned up.
-    # A mere historical failure is not a permanent tab.
+    # A voluntary cancellation is terminal just like success for the tab UI.
+    # Retain its checkpoint for explicit recovery, not automatic restoration.
+    # Always keep a task whose mounts still need attention.
     return (residual_mount or state.get('cleanup_unmount_ok') is False or
-            (status != 'success' and not capacity_problem_text(state) and bool(recovery_mode(checkpoint))))
+            (status not in ('success', 'cancelled') and not capacity_problem_text(state)
+             and bool(recovery_mode(checkpoint))))
+
+
+def archived_cancellations(uid):
+    """List this user's inactive, cancelled jobs with a recovery checkpoint.
+
+    This is only a UI inventory. The privileged --recover path revalidates the
+    exact job, its service, disk/partition identity and ISO before any writes.
+    Include older jobs outside the recent-tab window, without creating tabs.
+    """
+    result = []
+    for job in user_jobs(uid, recent=None):
+        try:
+            state = read_json(job / 'state.json')
+            if state.get('status') != 'cancelled':
+                continue
+            cp = load_checkpoint(job)
+            if not recovery_mode(cp) or not isinstance(cp.get('disk'), dict):
+                continue
+            if unit_state(state['unit']) not in INACTIVE_UNITS:
+                continue
+            result.append((job, state, cp))
+        except (OSError, ValueError, TypeError, KeyError, AttributeError):
+            # Unreadable records remain on disk; never offer an unvalidated one.
+            continue
+    return result
 
 
 def tab_visible(busy, status, *, initial, hidden, attention):
@@ -3269,9 +3296,45 @@ def gui_main(abnormal, log_event):
             Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD).set_text(text, -1)
         d.destroy()
 
+    def choose_archived_cancellation():
+        entries = archived_cancellations(uid)
+        if not entries:
+            dialog('Aucune annulation récupérable',
+                   'Aucune ancienne tâche annulée avec point de reprise exploitable et service arrêté. Les rapports et journaux restent disponibles.')
+            return None
+        d = Gtk.Dialog(title='Reprendre une tâche annulée', transient_for=window, modal=True)
+        d.add_buttons('Annuler', Gtk.ResponseType.CANCEL, 'Sélectionner', Gtk.ResponseType.OK)
+        d.set_default_response(Gtk.ResponseType.CANCEL)
+        d.set_default_size(700, 160)
+        content = d.get_content_area()
+        label = Gtk.Label(label='Rebranchez la clé concernée puis sélectionnez la tâche. Aucun formatage ne sera lancé par la reprise.', xalign=0)
+        label.set_line_wrap(True)
+        content.pack_start(label, False, False, 8)
+        combo = Gtk.ComboBoxText()
+        jobs = {}
+        for job, state, cp in entries:
+            try:
+                date = time.strftime('%d/%m/%Y %H:%M', time.localtime(state.get('updated', 0)))
+                model = cp['disk'].get('model') or 'USB'
+                image = Path(cp['iso']).name
+            except (TypeError, ValueError, OverflowError, OSError, KeyError):
+                continue
+            jobs[job.name] = job
+            combo.append(job.name, f'{date} | {model} | {image} | {job.name[:8]}')
+        content.pack_start(combo, False, False, 8)
+        combo.set_active(0)
+        d.set_response_sensitive(Gtk.ResponseType.OK, bool(jobs))
+        d.show_all()
+        response = d.run()
+        chosen = jobs.get(combo.get_active_id()) if response == Gtk.ResponseType.OK else None
+        d.destroy()
+        return chosen
+
     def offer_recovery(automatic=False):
         try:
             job = selected_job()
+            if not job and not automatic:
+                job = choose_archived_cancellation()
             if not job:
                 if abnormal and automatic:
                     dialog('Fermeture anormale détectée', 'Aucune tâche active ou récupérable à afficher. Les journaux et rapports précédents restent disponibles.')
@@ -3308,7 +3371,8 @@ def gui_main(abnormal, log_event):
                      'Après réussite ou annulation propre, Mahal tentera le retrait sécurisé.')
             while True:
                 d = Gtk.MessageDialog(transient_for=window, modal=True, message_type=Gtk.MessageType.WARNING,
-                                      buttons=Gtk.ButtonsType.NONE, text='Une tâche précédente doit être récupérée')
+                                      buttons=Gtk.ButtonsType.NONE,
+                                      text='Reprendre la tâche annulée ?' if status == 'cancelled' else 'Une tâche précédente doit être récupérée')
                 d.format_secondary_text(body)
                 d.add_button('Ignorer', Gtk.ResponseType.CANCEL)
                 d.add_button('Consulter le journal', 1)
@@ -3485,7 +3549,10 @@ def gui_main(abnormal, log_event):
             clean.set_sensitive(ready and has_job and not busy and not launching)
             eject_button.set_sensitive(ready and not global_busy and not launching)
             can_recover = has_job and not busy and status != 'success' and bool(recovery_mode(load_checkpoint(job)))
-            recover_button.set_sensitive(ready and can_start and can_recover and not launching)
+            # On the new-task page, recovery of a hidden cancelled task is an
+            # explicit user action; no archived tab is restored by this menu.
+            recover_button.set_label('Reprendre cette tâche' if has_job else 'Reprendre une annulation')
+            recover_button.set_sensitive(ready and can_start and (can_recover or current is None) and not launching)
             journal_button.set_sensitive(has_job and not launching and (ready or busy))
             summary_button.set_sensitive(has_job and not launching and (ready or busy))
             diagnostics_button.set_sensitive(ready and not launching)
@@ -5122,6 +5189,50 @@ def self_test():
             self.assertFalse(tab_needs_attention({'capacity_failure':{'stage':'preflight'}},'error',cp))
             self.assertTrue(tab_needs_attention({},'success',cp,True))
             self.assertTrue(tab_needs_attention({'cleanup_unmount_ok':False},'error',{}))
+
+        def test_cancelled_checkpoint_does_not_restore_tab(self):
+            cp={'target':{'uuid':'FAT','partuuid':'GPT'},'iso_sha256':'a'*64}
+            self.assertEqual(recovery_mode(cp), 'resume')
+            attention=tab_needs_attention({'cleanup_unmount_ok':True},'cancelled',cp)
+            self.assertFalse(attention)
+            self.assertFalse(tab_visible(False,'cancelled',initial=True,hidden=False,attention=attention))
+            self.assertTrue(tab_visible(True,'cancelled',initial=True,hidden=False,attention=attention))
+            self.assertEqual(recovery_mode(cp),'resume')
+
+        def test_cancelled_tab_closes_after_confirmed_absence(self):
+            cp={'target':{'uuid':'FAT','partuuid':'GPT'},'iso_sha256':'a'*64}
+            protected=tab_needs_attention({'cleanup_unmount_ok':True},'cancelled',cp)
+            self.assertEqual(tab_close_after_absence(False,'cancelled',False,None,10,protected=protected),(10,False))
+            self.assertEqual(tab_close_after_absence(False,'cancelled',False,10,16,protected=protected),(10,True))
+            self.assertEqual(tab_close_after_absence(False,'cancelled',None,10,20,protected=protected),(None,False))
+            self.assertEqual(tab_close_after_absence(False,'cancelled',True,10,20,protected=protected),(None,False))
+            self.assertFalse(tab_visible(False,'cancelled',initial=False,hidden=True,attention=False))
+
+        def test_cancelled_residual_mount_still_protects_tab(self):
+            cp={'target':{'uuid':'FAT','partuuid':'GPT'},'iso_sha256':'a'*64}
+            for state,residual in (({},True),({'cleanup_unmount_ok':False},False)):
+                attention=tab_needs_attention(state,'cancelled',cp,residual)
+                self.assertTrue(attention)
+                self.assertTrue(tab_visible(False,'cancelled',initial=True,hidden=False,attention=attention))
+                self.assertEqual(tab_close_after_absence(False,'cancelled',False,10,20,protected=attention),(None,False))
+
+        def test_archived_cancellations_include_old_jobs_and_refuse_busy(self):
+            jobs=[]
+            for i,(status,service,valid) in enumerate((('cancelled','inactive',True),('cancelled','failed',True),
+                    ('cancelled','active',True),('cancelled','unknown',True),('success','inactive',True),
+                    ('cancelled','inactive',False),('interrupted','inactive',True))):
+                job=self.root / f'{i:032x}'; job.mkdir(); jobs.append(job)
+                (job/'state.json').write_text(json.dumps({'status':status,'unit':str(i)}))
+                if valid:
+                    (job/'recovery.json').write_text(json.dumps({'target':{'uuid':'FAT','partuuid':'GPT'},'iso_sha256':'a'*64,'disk':{'model':'USB'}}))
+            corrupt=self.root/'corrupt'; corrupt.mkdir(); jobs.append(corrupt)
+            (corrupt/'state.json').write_text('invalid')
+            services={'0':'inactive','1':'failed','2':'active','3':'unknown'}
+            with patch.object(module,'user_jobs',return_value=jobs) as inventory, patch.object(module,'unit_state',side_effect=lambda u: services[u]):
+                found=archived_cancellations(1000)
+            inventory.assert_called_once_with(1000,recent=None)
+            self.assertEqual([x[0] for x in found],jobs[:2])
+            self.assertTrue((jobs[0]/'recovery.json').is_file())
 
         def test_tab_presence_requires_successful_inventory_and_identification(self):
             expected={'path':str(self.root/'gone-device'),'sysfs':str(self.root/'gone-sysfs'),

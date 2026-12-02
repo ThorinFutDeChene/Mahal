@@ -2,7 +2,7 @@
 
 Logiciel de Thorinux Systems pour Ubuntu, développé en Python 3 / GTK 3.
 
-**État : développement 2.0.0-rc3-dev14.** Retrait sécurisé automatique après annulation volontaire et propre. Fermeture automatique des onglets terminés, refus de capacité en rouge et gras, tentative de retrait sécurisé après refus de capacité. Suivi individuel et graphique des E/S bloc conservés. Les deux tâches simultanées, priorités et contrôles de la DEV11 restent intégrés. La branche `main` reste réservée aux versions stables après validation.
+**État : développement 2.0.0-rc3-dev15.** Les annulations volontaires suivent le cycle des onglets terminés ; reprise explicite depuis Nouvelle tâche. Retrait sécurisé automatique après annulation volontaire et propre. Fermeture automatique des onglets terminés, refus de capacité en rouge et gras, tentative de retrait sécurisé après refus de capacité. Suivi individuel et graphique des E/S bloc conservés. Les deux tâches simultanées, priorités et contrôles de la DEV11 restent intégrés. La branche `main` reste réservée aux versions stables après validation.
 
 ## Périmètre actuel
 
@@ -143,7 +143,7 @@ Le cahier des charges V2 est documenté dans `CAHIER_DES_CHARGES.md`. Mahal cré
 - Un refus de capacité avant partitionnement / formatage conserve le contenu préexistant (pas de formatage ni de copie par Mahal). Les contrôles après formatage et avant copie/reprise distinguent l'espace libre réellement disponible ; le rapport n'affirme pas que la clé est intacte si le formatage a déjà eu lieu. Le bandeau rouge et gras indique le manque de capacité, le disponible et le requis en Gio.
 - Après un refus explicite de capacité, le service de la clé concernée nettoie ses montages, puis tente lui-même le retrait sécurisé UDisks2, même si une autre tâche est active. Les volumes de la session sont démontés normalement ; identité de la clé, topologie, SWAP, dépendances, absence de remontage, réponse PowerOff et disparition du périphérique restent vérifiés. Un marqueur d’annulation concurrent avec le refus de capacité ou un démontage incomplet empêche cette tentative spécifique ; une annulation volontaire acquittée dispose de sa propre finalisation depuis la DEV14. Les autres erreurs (SHA-256, E/S, ENOSPC non qualifié) ne déclenchent pas cette éjection automatique. L'échec de création demeure un échec même si l'éjection réussit.
 - En cours de session, les onglets terminaux se ferment après au moins six secondes d'absence logique observée du support. Une tâche active, un service indéterminé ou un montage résiduel n'est jamais masqué par ce mécanisme. UDisks peut faire disparaître logiquement le disque avant son retrait physique : le bandeau des deux derniers onglets fermés conserve le résultat et l'autorisation de retrait, si elle reste valable. Une disparition seule ne vaut pas éjection confirmée. Un inventaire incomplet ou ambigu conserve l'onglet. Les graphiques associés se ferment avec l'onglet.
-- Au démarrage, seuls les onglets actifs et les tâches nécessitant réellement une reprise ou un nettoyage sont restaurés. Une tâche récupérable dont la clé est absente au démarrage reste accessible. Les résultats historiques (y compris les refus de capacité) restent consultables dans Documents/Mahal sans encombrer les onglets. Aucune suppression de rapport, journal, historique ou checkpoint. Les tâches antérieures ne sont pas rééjectées automatiquement.
+- Au démarrage, seuls les onglets actifs et les tâches nécessitant réellement une reprise ou un nettoyage sont restaurés. Une tâche interrompue ou échouée récupérable dont la clé est absente au démarrage reste accessible. Depuis DEV15, les annulations volontaires suivent les tâches terminées, sauf nettoyage de montage nécessaire. Les résultats historiques (y compris les refus de capacité) restent consultables dans Documents/Mahal sans encombrer les onglets. Aucune suppression de rapport, journal, historique ou checkpoint. Les tâches antérieures ne sont pas rééjectées automatiquement.
 - Les mises à jour et l'éjection manuelle restent exclusives. En cas d'échec de l'éjection automatique, attendre la fin des autres tâches avant une tentative manuelle. Aucune modification du moteur de copie, du dimensionnement ou de l'ordonnanceur. Recette réelle requise sur une clé de capacité insuffisante et une seconde clé en traitement.
 
 ## Annulation propre et retrait sécurisé (RC3-dev14)
@@ -153,13 +153,18 @@ Le cahier des charges V2 est documenté dans `CAHIER_DES_CHARGES.md`. Mahal cré
 - Une erreur de synchronisation ou de démontage, une interruption externe ou une erreur générique bloque cette éjection automatique. Si UDisks2 refuse, le retrait reste non confirmé : consulter le rapport, résoudre la cause et réessayer manuellement après les autres tâches. Une annulation reçue après une création déjà terminée et vérifiée ne fait pas perdre l'éjection normale de cette création.
 - Le bilan distingue la synchronisation d'annulation et le résultat du retrait. Le bandeau existant conserve l'information de retrait lors de la fermeture de l'onglet. Une reconnexion invalide l'autorisation précédente. Les tâches récupérables et leurs journaux restent accessibles. Aucun changement de formatage, de stratégie de reprise ou de seuil mémoire. Recette réelle requise sur des supports sauvegardés.
 
+## Cycle des onglets annulés (RC3-dev15)
+
+- Une annulation terminée n'est plus restaurée au lancement, même si un point de reprise existe. Pendant la session, l'onglet se ferme après six secondes d'absence logique confirmée du support ; le bandeau de résultat reste visible. Une absence ambiguë, un service actif ou indéterminé, ou des montages nécessitant un nettoyage empêchent la fermeture automatique. La fermeture d'un onglet n'autorise jamais à elle seule le retrait.
+- Depuis **+ Nouvelle tâche**, **Reprendre une annulation** permet de choisir une tâche annulée avec checkpoint exploitable, y compris au-delà des vingt dernières tâches. Rebrancher la clé puis sélectionner explicitement le checkpoint. Le moteur privilégié existant revalide le service arrêté, le support, les UUID et l'ISO ; aucun formatage automatique. Aucune suppression des journaux, rapports ou fichiers de reprise. Aucun changement de la finalisation ou du moteur d'éjection de DEV14.
+
 ## Installation sur Ubuntu MATE
 
 Télécharger le paquet et `SHA256SUMS.txt` depuis la publication GitHub, vérifier les empreintes des fichiers téléchargés puis :
 
 ```sh
 sha256sum --check SHA256SUMS.txt
-sudo apt install ./mahal_2.0.0-rc3-dev14_all.deb
+sudo apt install ./mahal_2.0.0-rc3-dev15_all.deb
 mahal --version
 mahal --self-test
 ```
@@ -172,7 +177,7 @@ Lancer ensuite **Mahal** depuis le menu des applications ou avec `mahal` (sans s
 bash build.sh
 ```
 
-La construction exécute les 265 tests unitaires sur fichiers temporaires et simulations (135 moteur, superviseurs, retrait, mesures, capacité, nettoyage, parallélisme et cycle des onglets, 15 diagnostic, 26 mise à jour et parcours de démarrage, 17 ports USB, 18 benchmark, 22 rapports, 16 surveillance bloc/noyau, 16 progression et graphiques) avant de générer le paquet dans `dist/`. Aucun disque USB n'est utilisé par ces tests. Le paquet est indépendant de l'architecture CPU, mais le média produit est destiné au démarrage UEFI x86-64.
+La construction exécute les 269 tests unitaires sur fichiers temporaires et simulations (139 moteur, superviseurs, retrait, mesures, capacité, nettoyage, parallélisme et cycle des onglets, 15 diagnostic, 26 mise à jour et parcours de démarrage, 17 ports USB, 18 benchmark, 22 rapports, 16 surveillance bloc/noyau, 16 progression et graphiques) avant de générer le paquet dans `dist/`. Aucun disque USB n'est utilisé par ces tests. Le paquet est indépendant de l'architecture CPU, mais le média produit est destiné au démarrage UEFI x86-64.
 
 ## Implantation
 

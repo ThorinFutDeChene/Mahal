@@ -1,3 +1,9 @@
+## 2.0.0-rc3-dev15
+
+- Les annulations volontaires suivent le cycle des onglets terminés : fermeture après absence confirmée du support, pas de restauration automatique au lancement, sauf montage résiduel ou nettoyage incomplet.
+- Reprise explicite d'une ancienne annulation depuis Nouvelle tâche, sans réaffichage automatique et sans changement des contrôles privilégiés. Rapports, journaux et checkpoints conservés.
+- 4 tests supplémentaires (269 au total). Recette GTK/USB requise.
+
 ## 2.0.0-rc3-dev14
 
 - Annulation volontaire : finalisation coopérative, synchronisation ciblée du montage en écriture de Mahal, démontage normal puis tentative de retrait sécurisé automatique du disque réservé, même pendant une autre création.

@@ -1,5 +1,5 @@
 Package: mahal
-Version: 2.0.0~rc3~dev14
+Version: 2.0.0~rc3~dev15
 Section: utils
 Priority: optional
 Architecture: all
@@ -32,4 +32,6 @@ Description: Windows and SCCM USB creator with read-only USB diagnostics
  refusals attempt safe ejection and display the shortage prominently.
  Clean voluntary cancellation attempts safe ejection after targeted sync
  and normal unmount, preserving partial files and recovery data.
+ Cancelled job tabs follow the completed-job lifecycle, with explicit
+ archived cancellation recovery and preserved cleanup warnings.
  This is a development preview, not a general-purpose ISO writer.
