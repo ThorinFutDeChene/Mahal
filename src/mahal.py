@@ -179,7 +179,7 @@ def volume_label(src, files, iso):
     return label or fallback
 
 
-VERSION = '2.0.0-rc3-dev3'
+VERSION = '2.0.0-rc3-dev4'
 # Keep the original root-owned job store and global lock for RC1/RC2 compatibility.
 # Changing it would hide earlier checkpoints and permit concurrent legacy workers.
 BASE = Path('/var/lib/thorinux-cle-usb-v2')
@@ -1218,6 +1218,21 @@ def load_ports():
     return sys.modules[name]
 
 
+def load_benchmark():
+    import importlib.util
+    name = 'mahal_usb_benchmark'
+    if name not in sys.modules:
+        spec = importlib.util.spec_from_file_location(name, Path(__file__).with_name('usb_benchmark.py'))
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[name] = module
+        try:
+            spec.loader.exec_module(module)
+        except BaseException:
+            sys.modules.pop(name, None)
+            raise
+    return sys.modules[name]
+
+
 def load_updates():
     import importlib.util
     name = 'mahal_updates'
@@ -1252,6 +1267,54 @@ def privileged_update(tag, channel, release_id, asset_id, sums_id):
             fail('Une opération ou une mise à jour est déjà en cours.')
         ensure_idle()
         load_updates().install_release(tag, channel, int(release_id), int(asset_id), int(sums_id))
+
+
+def privileged_benchmark(payload, size):
+    """Authorize and serialize the operation, then discard privileges before file I/O."""
+    uid = auth_uid()
+    if not installed_location():
+        fail('Benchmark réservé au paquet Debian installé.')
+    load_benchmark().test_size(int(size))
+    os.environ['PATH'] = '/usr/sbin:/usr/bin:/sbin:/bin'
+    protected_dir(BASE)
+    gid = pwd.getpwuid(uid).pw_gid
+    fd = os.open(BASE / 'launch.lock', os.O_RDONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        st = os.fstat(fd)
+        if st.st_uid != 0 or not stat.S_ISREG(st.st_mode) or st.st_mode & 0o022:
+            fail('Verrou système non sûr.')
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            fail('Une opération ou une mise à jour Mahal est déjà en cours.')
+        ensure_idle()
+        # Pass only the read-only lock fd: even if this supervisor exits, the worker
+        # retains the same locked file description until its cleanup has completed.
+        argv = ['/usr/bin/setpriv', '--reuid=' + str(uid), '--regid=' + str(gid),
+                '--init-groups', '--no-new-privs', '--inh-caps=-all', '--ambient-caps=-all',
+                '--bounding-set=-all', '--reset-env', '/usr/bin/python3', '-I', '-B',
+                str(Path(__file__).resolve()), '--benchmark-worker', payload, size, str(fd)]
+        return subprocess.run(argv, pass_fds=(fd,), check=False).returncode
+    finally:
+        os.close(fd)
+
+
+def benchmark_worker(payload, size, fd_text):
+    module = load_benchmark()
+    module.require_user()
+    if not installed_location():
+        fail('Worker réservé au paquet Debian installé.')
+    fd = int(fd_text)
+    st = os.fstat(fd)
+    expected = (BASE / 'launch.lock').stat()
+    if (st.st_uid != 0 or not stat.S_ISREG(st.st_mode) or
+            (st.st_dev, st.st_ino) != (expected.st_dev, expected.st_ino)):
+        fail('Verrou de benchmark absent ou invalide.')
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    try:
+        return module.worker(sys.modules[__name__], json.loads(payload), int(size))
+    finally:
+        os.close(fd)
 
 
 def gui():
@@ -1323,6 +1386,8 @@ def gui_main(abnormal, log_event):
     recovery_box = Gtk.Box(spacing=8)
     ports_button = Gtk.Button(label='Tester les ports USB')
     recovery_box.pack_start(ports_button, True, True, 0)
+    benchmark_button = Gtk.Button(label='Benchmark USB')
+    recovery_box.pack_start(benchmark_button, True, True, 0)
     box.pack_start(recovery_box, False, False, 0)
     recover_button = Gtk.Button(label='Reprendre la dernière tâche')
     journal_button = Gtk.Button(label='Consulter le journal')
@@ -1594,6 +1659,7 @@ def gui_main(abnormal, log_event):
         journal_button.set_sensitive(has_job and not launching)
         diagnostics_button.set_sensitive(not launching)
         ports_button.set_sensitive(not busy and not launching)
+        benchmark_button.set_sensitive(not busy and not launching)
         update_idle = not busy and not launching
         channel.set_sensitive(not checking_update and not launching)
         check_button.set_sensitive(not checking_update and not launching)
@@ -1719,6 +1785,35 @@ def gui_main(abnormal, log_event):
             dialog('Test des ports indisponible', str(exc), Gtk.MessageType.ERROR)
 
     ports_button.connect('clicked', open_ports)
+
+    def open_benchmark(*_):
+        nonlocal launching
+        refresh()
+        if not update_idle:
+            return
+        # Also prevent update prompts while the volume chooser or modal test is open.
+        launching = True
+        refresh()
+        try:
+            initial = Path('/run/media') / user
+            if not initial.is_dir():
+                initial = Path('/media') / user
+            folder = chooser('Sélectionne la racine du volume USB à tester',
+                             Gtk.FileChooserAction.SELECT_FOLDER, initial)
+            if not folder:
+                return
+            disk, node, path = selected_disk(folder, user)
+            payload = dict(path=path, disk=identity(disk), major_minor=node['maj:min'],
+                           uuid=node.get('uuid'), partuuid=node.get('partuuid'))
+            load_benchmark().show_dialog(window, payload, str(Path(__file__).resolve()))
+        except Exception as exc:
+            dialog('Benchmark indisponible', str(exc), Gtk.MessageType.ERROR)
+        finally:
+            launching = False
+            refresh()
+
+    benchmark_button.connect('clicked', open_benchmark)
+
 
     for mode, b in buttons.items():
         b.connect('clicked', lambda _b, m=mode: start(m))
@@ -2130,6 +2225,51 @@ def self_test():
                     privileged_update('v2.0.0', 'stable', '1', '2', '3')
                 protected.assert_not_called()
 
+        def test_benchmark_supervisor_drops_privileges_and_holds_lock(self):
+            with patch.object(module, 'BASE', self.root), \
+                    patch.object(module, 'auth_uid', return_value=1000), \
+                    patch.object(module, 'installed_location', return_value=True), \
+                    patch.object(module, 'protected_dir'), \
+                    patch.object(module, 'ensure_idle') as idle, \
+                    patch.object(module.pwd, 'getpwuid', return_value=Mock(pw_gid=1000)), \
+                    patch.object(os, 'fstat', return_value=Mock(st_uid=0, st_mode=stat.S_IFREG | 0o600)), \
+                    patch.object(subprocess, 'run', return_value=Mock(returncode=0)) as run:
+                self.assertEqual(privileged_benchmark('{}', '64'), 0)
+                idle.assert_called_once()
+                argv = run.call_args.args[0]
+                self.assertEqual(argv[0], '/usr/bin/setpriv')
+                self.assertIn('--reuid=1000', argv)
+                self.assertIn('--regid=1000', argv)
+                self.assertIn('--no-new-privs', argv)
+                self.assertIn('--bounding-set=-all', argv)
+                self.assertEqual(run.call_args.kwargs['pass_fds'], (int(argv[-1]),))
+
+        def test_benchmark_supervisor_refuses_active_task(self):
+            with patch.object(module, 'BASE', self.root), \
+                    patch.object(module, 'auth_uid', return_value=1000), \
+                    patch.object(module, 'installed_location', return_value=True), \
+                    patch.object(module, 'protected_dir'), \
+                    patch.object(module, 'ensure_idle', side_effect=RuntimeError('active')), \
+                    patch.object(module.pwd, 'getpwuid', return_value=Mock(pw_gid=1000)), \
+                    patch.object(os, 'fstat', return_value=Mock(st_uid=0, st_mode=stat.S_IFREG | 0o600)), \
+                    patch.object(subprocess, 'run') as run:
+                with self.assertRaisesRegex(RuntimeError, 'active'):
+                    privileged_benchmark('{}', '64')
+                run.assert_not_called()
+
+        def test_benchmark_supervisor_refuses_busy_lock(self):
+            with patch.object(module, 'BASE', self.root), \
+                    patch.object(module, 'auth_uid', return_value=1000), \
+                    patch.object(module, 'installed_location', return_value=True), \
+                    patch.object(module, 'protected_dir'), \
+                    patch.object(module.pwd, 'getpwuid', return_value=Mock(pw_gid=1000)), \
+                    patch.object(os, 'fstat', return_value=Mock(st_uid=0, st_mode=stat.S_IFREG | 0o600)), \
+                    patch.object(fcntl, 'flock', side_effect=BlockingIOError), \
+                    patch.object(subprocess, 'run') as run:
+                with self.assertRaisesRegex(RuntimeError, 'déjà en cours'):
+                    privileged_benchmark('{}', '64')
+                run.assert_not_called()
+
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(Tests)
     return 0 if unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful() else 1
 
@@ -2145,7 +2285,12 @@ if __name__ == '__main__':
             diagnostic_result = load_diagnostics().self_test()
             update_result = load_updates().self_test()
             ports_result = load_ports().self_test()
-            sys.exit(1 if engine_result or diagnostic_result or update_result or ports_result else 0)
+            benchmark_result = load_benchmark().self_test()
+            sys.exit(1 if engine_result or diagnostic_result or update_result or ports_result or benchmark_result else 0)
+        elif len(sys.argv) == 4 and sys.argv[1] == '--benchmark':
+            sys.exit(privileged_benchmark(*sys.argv[2:]))
+        elif len(sys.argv) == 5 and sys.argv[1] == '--benchmark-worker':
+            sys.exit(benchmark_worker(*sys.argv[2:]))
         elif len(sys.argv) == 3 and sys.argv[1] == '--check-update':
             print(json.dumps(load_updates().check(sys.argv[2]), ensure_ascii=False, indent=2))
         elif len(sys.argv) == 7 and sys.argv[1] == '--install-update':

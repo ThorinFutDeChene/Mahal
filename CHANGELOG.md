@@ -1,3 +1,10 @@
+## 2.0.0-rc3-dev4
+
+- Benchmark séquentiel : fichier temporaire exclusif de 64 Mio à 2 Gio, synchronisation par lots, relecture O_DIRECT si possible, comparaison SHA-256, nettoyage contrôlé.
+- Rapport JSON local, identification du support et de la liaison négociée, débit applicatif lecture/écriture et temps de synchronisation.
+- Superviseur Polkit sous verrou commun ; abandon des privilèges avant accès au volume ; annulation coopérative.
+- 21 nouveaux tests (3 superviseur, 18 benchmark) ; 81 tests historiques conservés. Recette sur USB physique à effectuer.
+
 ## 2.0.0-rc3-dev3
 
 - Bouton Tester les ports USB : détection guidée du prochain branchement, sélection manuelle et comparaison avec une clé de référence.

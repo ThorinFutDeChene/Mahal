@@ -1,0 +1,723 @@
+"""Mahal sequential USB benchmark, GPL-3.0-only.
+
+Only normal files, created exclusively on the selected mounted USB filesystem.
+The privileged supervisor in mahal.py holds the common operation lock; this
+module runs as the invoking user, never as root. No raw device writes.
+"""
+import contextlib
+import datetime as dt
+import errno
+import hashlib
+import json
+import mmap
+import os
+from pathlib import Path
+import re
+import select
+import signal
+import stat
+import subprocess
+import tempfile
+import threading
+import time
+import uuid
+
+MIB = 2 ** 20
+CHUNK = 4 * MIB
+SIZES = (64, 256, 1024, 2048)
+DEFAULT_SIZE = 256
+RESERVE = 64 * MIB
+SYNC_WINDOW = 64 * MIB
+UNSUPPORTED = {errno.EINVAL, errno.EOPNOTSUPP, errno.ENOSYS}
+
+
+class Cancelled(RuntimeError):
+    pass
+
+
+def require_user():
+    if os.getuid() == 0 or os.geteuid() == 0:
+        raise RuntimeError('Le benchmark ne doit jamais écrire en root.')
+
+
+def test_size(value):
+    if not isinstance(value, int) or isinstance(value, bool) or value not in SIZES:
+        raise ValueError('Taille de benchmark non autorisée.')
+    return value * MIB
+
+
+def unescape(value):
+    return re.sub(r'\\([0-7]{3})', lambda m: chr(int(m.group(1), 8)), value)
+
+
+def mount_records(text):
+    for line in text.splitlines():
+        left, sep, right = line.partition(' - ')
+        a, b = left.split(), right.split()
+        if sep and len(a) >= 6 and len(b) >= 3:
+            yield dict(id=a[0], major_minor=a[2], root=unescape(a[3]),
+                       path=unescape(a[4]), options=a[5], filesystem=b[0],
+                       source=unescape(b[1]), super_options=b[2])
+
+
+def fd_mount(fd):
+    info = Path(f'/proc/self/fdinfo/{fd}').read_text()
+    match = re.search(r'^mnt_id:\s*(\d+)\s*$', info, re.M)
+    if not match:
+        raise RuntimeError('Identifiant de montage indisponible.')
+    matches = [r for r in mount_records(Path('/proc/self/mountinfo').read_text())
+               if r['id'] == match.group(1)]
+    if len(matches) != 1:
+        raise RuntimeError('Montage du support disparu ou ambigu.')
+    return matches[0]
+
+
+def validate_mount(record, path, major_minor):
+    if (record['path'] != path or record['root'] != '/' or
+            record['major_minor'] != major_minor):
+        raise RuntimeError('Sélectionne la racine d’un volume USB monté (pas un bind mount ou un dossier). '
+                           'Les montages FUSE dont le périphérique ne peut pas être vérifié sont refusés.')
+    if 'rw' not in record['options'].split(',') or 'ro' in record['super_options'].split(','):
+        raise RuntimeError('Le volume est monté en lecture seule.')
+
+
+def same_inode(a, b):
+    return (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino)
+
+
+class MountGuard:
+    def __init__(self, path, fd, major_minor, disk):
+        self.path, self.fd, self.major_minor = path, fd, major_minor
+        self.record = fd_mount(fd)
+        validate_mount(self.record, path, major_minor)
+        self.st = os.fstat(fd)
+        if f'{os.major(self.st.st_dev)}:{os.minor(self.st.st_dev)}' != major_minor:
+            raise RuntimeError('Le montage ne correspond pas au périphérique sélectionné.')
+        self.sysfs = Path(disk['sysfs'])
+        self.diskseq = disk.get('diskseq')
+        self.sysstat = self.sysfs.stat()
+        self.last = 0.0
+        self.check(force=True)
+
+    def check(self, force=False):
+        now = time.monotonic()
+        if not force and now - self.last < 0.5:
+            return
+        self.last = now
+        if (not same_inode(self.st, os.stat(self.path, follow_symlinks=False)) or
+                not same_inode(self.sysstat, self.sysfs.stat())):
+            raise RuntimeError('Support ou montage modifié pendant le benchmark.')
+        if self.diskseq is not None and (self.sysfs / 'diskseq').read_text().strip() != self.diskseq:
+            raise RuntimeError('Identité du disque USB modifiée.')
+        record = fd_mount(self.fd)
+        validate_mount(record, self.path, self.major_minor)
+        if record['id'] != self.record['id']:
+            raise RuntimeError('Le volume a été remonté.')
+
+
+def space_check(fd, total):
+    v = os.fstatvfs(fd)
+    free = v.f_bavail * v.f_frsize
+    if free < total + RESERVE:
+        raise RuntimeError(f'Espace libre insuffisant : {free / MIB:.0f} Mio disponibles ; '
+                           f'{(total + RESERVE) / MIB:.0f} Mio requis, réserve comprise.')
+    return free
+
+
+def write_all(fd, data):
+    view = memoryview(data)
+    try:
+        while view:
+            count = os.write(fd, view)
+            if count <= 0:
+                raise OSError('Écriture incomplète.')
+            view = view[count:]
+    finally:
+        view.release()
+
+
+def fadvise_drop(fd, offset=0, length=0):
+    if not hasattr(os, 'posix_fadvise'):
+        return False
+    try:
+        os.posix_fadvise(fd, offset, length, os.POSIX_FADV_DONTNEED)
+        return True
+    except OSError:
+        return False
+
+
+def elapsed(start):
+    return max(time.monotonic() - start, 1e-9)
+
+
+def rate(total, seconds):
+    return round(total / MIB / max(seconds, 1e-9), 2)
+
+
+def open_same(dfd, name, original, flags):
+    fd = os.open(name, flags | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dfd)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or not same_inode(st, os.fstat(original)):
+            raise RuntimeError('Le fichier de test a été remplacé.')
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def remove_own(dfd, name, original):
+    try:
+        st = os.stat(name, dir_fd=dfd, follow_symlinks=False)
+    except FileNotFoundError:
+        return 'absent'
+    if not stat.S_ISREG(st.st_mode) or not same_inode(st, os.fstat(original)):
+        raise RuntimeError('Le fichier de test a changé ; aucune suppression automatique.')
+    os.unlink(name, dir_fd=dfd)
+    # Some filesystems reject directory fsync. File data was separately synced.
+    try:
+        os.fsync(dfd)
+    except OSError:
+        return 'deleted-directory-sync-unavailable'
+    return 'deleted'
+
+
+def read_file(dfd, name, original, total, check, emit, direct):
+    flags = os.O_RDONLY | (os.O_DIRECT if direct else 0)
+    fd = open_same(dfd, name, original, flags)
+    count, io_seconds, dropped = 0, 0.0, 0
+    digest = hashlib.sha256()
+    start = time.monotonic()
+    try:
+        with mmap.mmap(-1, CHUNK) as buf:
+            while count < total:
+                check()
+                t = time.monotonic()
+                n = os.readv(fd, [buf])
+                io_seconds += elapsed(t)
+                if n <= 0 or count + n > total:
+                    raise RuntimeError('Taille de relecture inattendue.')
+                view = memoryview(buf)[:n]
+                try:
+                    digest.update(view)
+                finally:
+                    view.release()
+                count += n
+                if not direct and count - dropped >= SYNC_WINDOW:
+                    fadvise_drop(fd, dropped, count - dropped)
+                    dropped = count
+                emit('read', count, total, rate(count, elapsed(start)),
+                     'Lecture directe + SHA-256' if direct else 'Lecture tamponnée + SHA-256')
+        if os.fstat(fd).st_size != total:
+            raise RuntimeError('Taille du fichier de test modifiée.')
+    finally:
+        os.close(fd)
+    seconds = elapsed(start)
+    return dict(seconds=round(seconds, 6), mib_s=rate(total, seconds),
+                read_syscalls_seconds=round(io_seconds, 6), sha256=digest.hexdigest(),
+                mode='direct' if direct else 'buffered')
+
+
+def run_io(dfd, total, guard, cancelled, emit, *, force_buffered=False, chunk=CHUNK):
+    """File-only core; guard and cancellation supplied by the production worker.
+    Small files in a temporary directory are used by unit tests, never a disk device.
+    """
+    report = dict(bytes=total, status='error', cleanup='not-created',
+                  write=None, read=None, integrity=None, error=None)
+    name = '.mahal-benchmark-' + uuid.uuid4().hex + '.tmp'
+    fd = None
+
+    def check(force=False):
+        if cancelled():
+            raise Cancelled('Annulation demandée.')
+        guard.check(force=force)
+
+    try:
+        check(True)
+        report['free_before_bytes'] = space_check(dfd, total)
+        fd = os.open(name, os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC,
+                     0o600, dir_fd=dfd)
+        report['temporary_file'] = name
+        report['cleanup'] = 'pending'
+        digest = hashlib.sha256()
+        done = 0
+        io_seconds = sync = 0.0
+        synced = sync_count = 0
+        cache_drop = True
+        start = time.monotonic()
+        while done < total:
+            check()
+            data = os.urandom(min(chunk, total - done))
+            digest.update(data)
+            t = time.monotonic()
+            write_all(fd, data)
+            io_seconds += elapsed(t)
+            done += len(data)
+            emit('write', done, total, rate(done, elapsed(start)), 'Écriture de données aléatoires')
+            # Limit dirty file cache. Include every sync in the measured workload.
+            if done - synced >= SYNC_WINDOW or done == total:
+                emit('sync', done, total, None, 'Synchronisation des écritures (fsync)')
+                t = time.monotonic()
+                os.fsync(fd)
+                sync += elapsed(t)
+                sync_count += 1
+                cache_drop = fadvise_drop(fd, synced, done - synced) and cache_drop
+                synced = done
+        seconds = elapsed(start)
+        report['write'] = dict(seconds=round(seconds, 6), mib_s=rate(total, seconds),
+                               write_syscalls_seconds=round(io_seconds, 6), sync_seconds=round(sync, 6),
+                               sync_count=sync_count, sync_window_bytes=SYNC_WINDOW,
+                               mode='buffered+fsync', sha256=digest.hexdigest())
+        check(True)
+        report['cache_drop_requested'] = fadvise_drop(fd) and cache_drop
+        direct = not force_buffered and hasattr(os, 'O_DIRECT')
+        if direct:
+            try:
+                report['read'] = read_file(dfd, name, fd, total, check, emit, True)
+            except OSError as exc:
+                if exc.errno not in UNSUPPORTED:
+                    raise
+                report['direct_fallback'] = str(exc)
+                fadvise_drop(fd)
+                emit('read', 0, total, None, 'O_DIRECT non pris en charge : relecture tamponnée depuis le début')
+        if report['read'] is None:
+            report['read'] = read_file(dfd, name, fd, total, check, emit, False)
+        check(True)
+        report['integrity'] = report['write']['sha256'] == report['read']['sha256']
+        if not report['integrity']:
+            raise RuntimeError('Empreintes SHA-256 différentes : erreur d’intégrité.')
+        report['status'] = 'success'
+    except Cancelled as exc:
+        report.update(status='cancelled', error=str(exc))
+    except Exception as exc:
+        report.update(status='error', error=str(exc))
+    finally:
+        if fd is not None:
+            try:
+                report['cleanup'] = remove_own(dfd, name, fd)
+            except Exception as exc:
+                report.update(cleanup='failed', cleanup_error=str(exc))
+                if report['status'] == 'success':
+                    report.update(status='error', error='Test réussi, nettoyage du fichier non confirmé.')
+            finally:
+                os.close(fd)
+    return report
+
+
+def emit_json(event):
+    print(json.dumps(event, ensure_ascii=False), flush=True)
+
+
+def worker(engine, payload, size_mib):
+    require_user()
+    total = test_size(size_mib)
+    # Revalidate the selection AFTER privilege drop, using the existing engine protections.
+    user = engine.pwd.getpwuid(os.getuid()).pw_name
+    disk, node, path = engine.selected_disk(payload['path'], user)
+    if (engine.identity(disk) != payload['disk'] or node['maj:min'] != payload['major_minor'] or
+            node.get('uuid') != payload['uuid'] or node.get('partuuid') != payload['partuuid']):
+        raise RuntimeError('La clé ou la partition a changé depuis la sélection.')
+    if node.get('ro'):
+        raise RuntimeError('Partition en lecture seule.')
+    # The descriptor pins the original directory; subsequent I/O cannot follow a new mount.
+    dfd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    stop = False
+    last = -1.0
+
+    def on_signal(*_):
+        nonlocal stop
+        stop = True
+
+    signal.signal(signal.SIGTERM, on_signal)
+    signal.signal(signal.SIGINT, on_signal)
+
+    def cancelled():
+        nonlocal stop
+        # GUI closes the pipe on crash; EOF is cancellation, too. Never poll a terminal.
+        if not stop and not os.isatty(0) and select.select([0], [], [], 0)[0]:
+            os.read(0, 128)
+            stop = True
+        return stop
+
+    def emit(phase, n, total, speed, message):
+        nonlocal last
+        now = time.monotonic()
+        if n == 0 or n == total or phase == 'sync' or now - last >= .25:
+            emit_json(dict(event='progress', phase=phase, bytes=n, total=total,
+                           mib_s=speed, message=message))
+            last = now
+
+    try:
+        guard = MountGuard(path, dfd, node['maj:min'], payload['disk'])
+        usb = engine.load_diagnostics().usb_details(engine.load_diagnostics().block_sysfs(disk['kname']))
+        report = run_io(dfd, total, guard, cancelled, emit)
+        report.update(schema=1, timestamp=dt.datetime.now(dt.timezone.utc).isoformat(),
+                      disk=payload['disk'], volume=dict(path=path, uuid=node.get('uuid'),
+                      partuuid=node.get('partuuid'), filesystem=guard.record['filesystem'],
+                      mount_options=guard.record['options'], super_options=guard.record['super_options']),
+                      usb=usb, limitations=['Débit applicatif : génération aléatoire et SHA-256 inclus.',
+                      'Fsync tous les 64 Mio et à la fin ; les caches internes du support restent actifs.',
+                      'O_DIRECT est demandé lorsque possible ; le mode tamponné ne garantit pas une lecture sans cache.',
+                      'Un test partiel ne certifie ni la capacité réelle ni la fiabilité de toute la mémoire.'])
+        emit_json(dict(event='result', report=report))
+        return 0 if report['status'] == 'success' else 1
+    finally:
+        os.close(dfd)
+
+
+def save_report(report, base=None):
+    if base is None:
+        base = Path(os.environ.get('XDG_DATA_HOME') or Path.home() / '.local/share') / 'mahal' / 'benchmarks'
+    base.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix='.benchmark-', dir=base)
+    path = base / (dt.datetime.now().strftime('%Y%m%d-%H%M%S') + '-' + uuid.uuid4().hex + '.json')
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
+            json.dump(report, f, ensure_ascii=False, indent=2)
+            f.write('\n')
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(tmp)
+    return path
+
+
+def summary(report):
+    lines = [f"Résultat : {dict(success='réussi', cancelled='annulé', error='échec').get(report['status'], report['status'])}",
+             f"Taille : {report['bytes']/MIB:g} Mio"]
+    if report.get('write'):
+        w = report['write']
+        lines.append(f"Écriture synchronisée : {w['mib_s']:.2f} Mio/s ({w['seconds']:.2f} s, fsync {w['sync_seconds']:.2f} s)")
+    if report.get('read'):
+        r = report['read']
+        mode = 'O_DIRECT accepté (contournement du cache demandé)' if r['mode'] == 'direct' else 'tamponnée (cache non garanti)'
+        lines.append(f"Lecture + SHA-256 : {r['mib_s']:.2f} Mio/s ({r['seconds']:.2f} s, {mode})")
+    if report.get('integrity') is not None:
+        lines.append('Intégrité SHA-256 : ' + ('identique' if report['integrity'] else 'DIFFÉRENTE'))
+    speed = (report.get('usb') or {}).get('speed', {})
+    lines.append('Liaison négociée : ' + (speed.get('label') or 'inconnue'))
+    if report.get('error'):
+        lines.append(report['error'])
+    if report['cleanup'] == 'failed':
+        lines.append('Nettoyage non confirmé : ' + report.get('temporary_file', '') + ' — ' + report.get('cleanup_error', ''))
+    elif report['cleanup'].startswith('deleted'):
+        lines.append('Fichier temporaire supprimé.' + (' Synchronisation du dossier non prise en charge.' if report['cleanup'] != 'deleted' else ''))
+    elif report['cleanup'] == 'absent':
+        lines.append('Fichier temporaire déjà absent.')
+    lines.append('Mesures applicatives, pas le débit théorique du bus. Test partiel, pas une certification de capacité.')
+    return '\n'.join(lines)
+
+
+def show_dialog(parent, payload, executable):
+    require_user()
+    import gi
+    gi.require_version('Gtk', '3.0')
+    from gi.repository import Gtk, GLib
+    dialog = Gtk.Dialog(title='Mahal — Benchmark séquentiel USB', transient_for=parent, modal=True)
+    dialog.set_default_size(710, 430)
+    dialog.add_button('Fermer', Gtk.ResponseType.CLOSE)
+    area = dialog.get_content_area()
+    area.set_spacing(12)
+    area.set_border_width(14)
+    desc = Gtk.Label(label=f"Volume : {payload['path']}\n{payload['disk'].get('model') or 'USB'} — {payload['disk']['path']}", xalign=0)
+    desc.set_line_wrap(True)
+    desc.set_selectable(True)
+    area.pack_start(desc, False, False, 0)
+    warning = Gtk.Label(label='Écriture et relecture d’un fichier temporaire. Aucun formatage. Sauvegarder la clé : un support défectueux ou contrefait peut corrompre ses données existantes.', xalign=0)
+    warning.set_line_wrap(True)
+    area.pack_start(warning, False, False, 0)
+    row = Gtk.Box(spacing=8)
+    size = Gtk.ComboBoxText()
+    for n in SIZES:
+        size.append(str(n), f'{n} Mio' if n < 1024 else f'{n//1024} Gio')
+    size.set_active_id(str(DEFAULT_SIZE))
+    start = Gtk.Button(label='Lancer le benchmark')
+    cancel = Gtk.Button(label='Annuler le test')
+    row.pack_start(Gtk.Label(label='Taille du fichier :'), False, False, 0)
+    for w in (size, start, cancel):
+        row.pack_start(w, False, False, 0)
+    area.pack_start(row, False, False, 0)
+    bars = {}
+    for phase, label in [('write', 'Écriture'), ('read', 'Lecture et vérification')]:
+        area.pack_start(Gtk.Label(label=label, xalign=0), False, False, 0)
+        bar = Gtk.ProgressBar(show_text=True)
+        bar.set_text('0 %')
+        area.pack_start(bar, False, False, 0)
+        bars[phase] = bar
+    info = Gtk.Label(label='Prêt. Autorisation Polkit nécessaire uniquement pour le verrou système.', xalign=0)
+    info.set_line_wrap(True)
+    info.set_selectable(True)
+    area.pack_start(info, True, True, 0)
+    state = dict(busy=False, proc=None, stop=False)
+    lock = threading.Lock()
+
+    def sensitivity():
+        start.set_sensitive(not state['busy'])
+        size.set_sensitive(not state['busy'])
+        cancel.set_sensitive(state['busy'] and not state['stop'])
+        dialog.set_response_sensitive(Gtk.ResponseType.CLOSE, not state['busy'])
+
+    def event(data):
+        phase = data['phase']
+        if phase == 'sync':
+            phase = 'write'
+        if phase in bars:
+            fraction = min(1.0, data['bytes'] / max(1, data['total']))
+            bars[phase].set_fraction(fraction)
+            bars[phase].set_text(f'{fraction*100:.0f} %')
+        info.set_text(data['message'] + (f" — {data['mib_s']:.1f} Mio/s" if data.get('mib_s') is not None else ''))
+        return False
+
+    def send_cancel():
+        with lock:
+            proc = state['proc']
+            if proc and proc.stdin:
+                with contextlib.suppress(OSError, ValueError):
+                    proc.stdin.write(b'cancel\n')
+                    proc.stdin.flush()
+                    proc.stdin.close()
+
+    def on_cancel(*_):
+        state['stop'] = True
+        info.set_text('Annulation demandée ; attente de la fin de l’E/S en cours…')
+        sensitivity()
+        send_cancel()
+
+    def done(report, error):
+        state['busy'] = False
+        state['stop'] = False
+        if report is None:
+            info.set_text('Benchmark indisponible : ' + (error or 'Aucun résultat ; vérifier le support.'))
+        else:
+            info.set_text(summary(report) + ('\n' + error if error else ''))
+        sensitivity()
+        return False
+
+    def run(*_):
+        if state['busy']:
+            return
+        mib = int(size.get_active_id())
+        confirm = Gtk.MessageDialog(transient_for=dialog, modal=True, message_type=Gtk.MessageType.WARNING,
+                                    buttons=Gtk.ButtonsType.OK_CANCEL, text='Confirmer le test d’écriture ?')
+        confirm.format_secondary_text(f'{mib} Mio seront écrits puis relus sur {payload["path"]}. Utiliser uniquement un support sauvegardé.')
+        confirm.set_default_response(Gtk.ResponseType.CANCEL)
+        accepted = confirm.run() == Gtk.ResponseType.OK
+        confirm.destroy()
+        if not accepted:
+            return
+        state.update(busy=True, proc=None, stop=False)
+        for bar in bars.values():
+            bar.set_fraction(0)
+            bar.set_text('0 %')
+        info.set_text('Autorisation Polkit et contrôle du volume…')
+        sensitivity()
+
+        def thread():
+            report, error = None, None
+            tail = []
+            try:
+                args = ['/usr/bin/pkexec', '/usr/bin/python3', '-I', '-B', executable,
+                        '--benchmark', json.dumps(payload, ensure_ascii=False), str(mib)]
+                with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                      stderr=subprocess.STDOUT) as proc:
+                    with lock:
+                        state['proc'] = proc
+                    if state['stop']:
+                        send_cancel()
+                    for raw in proc.stdout:
+                        text = raw.decode('utf-8', errors='replace').strip()
+                        try:
+                            data = json.loads(text)
+                            if data.get('event') == 'progress':
+                                GLib.idle_add(event, data)
+                            elif data.get('event') == 'result':
+                                report = data['report']
+                        except (ValueError, AttributeError, KeyError, TypeError):
+                            tail.append(text)
+                            tail = tail[-10:]
+                    proc.wait()
+                if report is not None:
+                    try:
+                        error = 'Historique : ' + str(save_report(report))
+                    except Exception as exc:
+                        error = 'Historique non enregistré : ' + str(exc)
+                else:
+                    error = '\n'.join(tail) or 'Service interrompu avant résultat.'
+            except Exception as exc:
+                error = str(exc)
+            finally:
+                with lock:
+                    state['proc'] = None
+                GLib.idle_add(done, report, error)
+        threading.Thread(target=thread, daemon=True).start()
+
+    start.connect('clicked', run)
+    cancel.connect('clicked', on_cancel)
+    dialog.connect('delete-event', lambda *_: state['busy'])
+    sensitivity()
+    dialog.show_all()
+    while True:
+        dialog.run()
+        if not state['busy']:
+            break
+    dialog.destroy()
+
+
+def self_test():
+    import unittest
+    from unittest.mock import Mock, patch
+    import sys
+    module = sys.modules[__name__]
+
+    class Tests(unittest.TestCase):
+        def setUp(self):
+            self.tmp = tempfile.TemporaryDirectory()
+            self.addCleanup(self.tmp.cleanup)
+            self.path = Path(self.tmp.name)
+            self.fd = os.open(self.path, os.O_RDONLY | os.O_DIRECTORY)
+            self.addCleanup(os.close, self.fd)
+            self.guard = Mock()
+            self.events = []
+
+        def run_small(self, cancelled=lambda: False, **kwargs):
+            return run_io(self.fd, 8192, self.guard, cancelled, lambda *e: self.events.append(e),
+                          chunk=4096, **kwargs)
+
+        def test_sizes(self):
+            self.assertEqual(test_size(256), 256*MIB)
+            for v in (0, 4096, '256', True):
+                with self.assertRaises(ValueError):
+                    test_size(v)
+
+        def test_mountinfo_escaped(self):
+            r = list(mount_records(r'44 22 8:17 / /media/u/USB\040KEY rw,nosuid - vfat /dev/sdb1 rw'))[0]
+            self.assertEqual(r['path'], '/media/u/USB KEY')
+            validate_mount(r, '/media/u/USB KEY', '8:17')
+            for field, value in [('major_minor', '8:1'), ('root', '/sub'), ('path', '/other'), ('options', 'ro')]:
+                with self.assertRaises(RuntimeError):
+                    validate_mount(dict(r, **{field:value}), r['path'], '8:17')
+
+        def test_success_and_cleanup(self):
+            report = self.run_small(force_buffered=True)
+            self.assertEqual(report['status'], 'success', report)
+            self.assertTrue(report['integrity'])
+            self.assertEqual(report['read']['mode'], 'buffered')
+            self.assertIn('sync_seconds', report['write'])
+            self.assertEqual(list(self.path.iterdir()), [])
+
+        def test_direct_or_fallback(self):
+            report = self.run_small()
+            self.assertEqual(report['status'], 'success', report)
+            self.assertIn(report['read']['mode'], ('direct','buffered'))
+            self.assertTrue(report['integrity'])
+
+        def test_direct_unsupported(self):
+            real = read_file
+            def fake(*args):
+                if args[-1]:
+                    raise OSError(errno.EINVAL, 'unsupported')
+                return real(*args)
+            with patch.object(module, 'read_file', side_effect=fake):
+                report = self.run_small()
+            self.assertEqual(report['status'], 'success', report)
+            self.assertEqual(report['read']['mode'], 'buffered')
+            self.assertIn('direct_fallback', report)
+
+        def test_direct_io_error_no_fallback(self):
+            with patch.object(module, 'read_file', side_effect=OSError(errno.EIO, 'device error')) as reader:
+                report = self.run_small()
+            self.assertEqual(report['status'], 'error')
+            reader.assert_called_once()
+            self.assertEqual(list(self.path.iterdir()), [])
+
+        def test_low_space_before_create(self):
+            with patch.object(os, 'fstatvfs', return_value=Mock(f_bavail=1, f_frsize=1)):
+                report = self.run_small(force_buffered=True)
+            self.assertEqual(report['cleanup'], 'not-created')
+            self.assertIn('Espace libre', report['error'])
+            self.assertEqual(list(self.path.iterdir()), [])
+
+        def test_cancel_before_create(self):
+            report = self.run_small(cancelled=lambda: True, force_buffered=True)
+            self.assertEqual(report['status'], 'cancelled')
+            self.assertEqual(report['cleanup'], 'not-created')
+
+        def test_cancel_during_write(self):
+            report = self.run_small(cancelled=lambda: len(self.events)>0, force_buffered=True)
+            self.assertEqual(report['status'], 'cancelled')
+            self.assertEqual(list(self.path.iterdir()), [])
+
+        def test_changed_mount(self):
+            self.guard.check.side_effect = [None, RuntimeError('mount changed')]
+            report = self.run_small(force_buffered=True)
+            self.assertEqual(report['status'], 'error')
+            self.assertEqual(list(self.path.iterdir()), [])
+
+        def test_integrity_failure(self):
+            fake = dict(seconds=1, mib_s=1, mode='buffered', sha256='0'*64)
+            with patch.object(module, 'read_file', return_value=fake):
+                report = self.run_small(force_buffered=True)
+            self.assertFalse(report['integrity'])
+            self.assertEqual(report['status'], 'error')
+            self.assertEqual(list(self.path.iterdir()), [])
+
+        def test_sync_failure(self):
+            with patch.object(os, 'fsync', side_effect=OSError(errno.EIO, 'sync failed')):
+                report = self.run_small(force_buffered=True)
+            self.assertEqual(report['status'], 'error')
+            self.assertIsNone(report['read'])
+            self.assertEqual(list(self.path.iterdir()), [])
+
+        def test_never_overwrite_existing(self):
+            ident = '0'*32
+            target = self.path / ('.mahal-benchmark-' + ident + '.tmp')
+            target.write_bytes(b'keep')
+            with patch.object(uuid, 'uuid4', return_value=Mock(hex=ident)):
+                report = self.run_small(force_buffered=True)
+            self.assertEqual(report['cleanup'], 'not-created')
+            self.assertEqual(target.read_bytes(), b'keep')
+
+        def test_never_delete_replaced_file(self):
+            p = self.path/'test'
+            p.write_bytes(b'original')
+            fd = os.open(p, os.O_RDONLY)
+            try:
+                p.rename(self.path/'saved')
+                p.write_bytes(b'replacement')
+                with self.assertRaises(RuntimeError):
+                    remove_own(self.fd, p.name, fd)
+                with self.assertRaises(RuntimeError):
+                    open_same(self.fd, p.name, fd, os.O_RDONLY)
+                self.assertEqual(p.read_bytes(), b'replacement')
+            finally:
+                os.close(fd)
+
+        def test_report_private(self):
+            report = self.run_small(force_buffered=True)
+            path = save_report(report, self.path/'history')
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+            self.assertTrue(json.loads(path.read_text())['integrity'])
+
+        def test_refuse_root(self):
+            with patch.object(os, 'getuid', return_value=0):
+                with self.assertRaises(RuntimeError):
+                    require_user()
+
+        def test_periodic_sync_bounds_dirty_cache(self):
+            with patch.object(module, 'SYNC_WINDOW', 4096):
+                report = self.run_small(force_buffered=True)
+            self.assertEqual(report['status'], 'success', report)
+            self.assertEqual(report['write']['sync_count'], 2)
+            self.assertEqual(report['write']['sync_window_bytes'], 4096)
+            self.assertEqual(sum(event[0] == 'sync' for event in self.events), 2)
+
+        def test_buffered_rate_and_cleanup_status(self):
+            report = self.run_small(force_buffered=True)
+            text = summary(report)
+            self.assertIn('cache non garanti', text)
+            self.assertIn('Fichier temporaire supprimé', text)
+
+    suite = unittest.defaultTestLoader.loadTestsFromTestCase(Tests)
+    return 0 if unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful() else 1

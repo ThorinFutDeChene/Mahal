@@ -2,7 +2,7 @@
 
 Logiciel de Thorinux Systems pour Ubuntu, développé en Python 3 / GTK 3.
 
-**État : développement 2.0.0-rc3-dev3.** Cette version ajoute le test rapide et la cartographie des ports USB au diagnostic RC3-dev1 et aux mises à jour RC3-dev2. La branche `main` est réservée aux versions stables après validation.
+**État : développement 2.0.0-rc3-dev4.** Cette version ajoute le benchmark séquentiel des gros fichiers au test des ports RC3-dev3, au diagnostic RC3-dev1 et aux mises à jour RC3-dev2. La branche `main` est réservée aux versions stables après validation.
 
 ## Périmètre actuel
 
@@ -63,13 +63,26 @@ La vue **Topologie Linux** affiche les ports logiques exposés, y compris les po
 
 Commande sans sudo : `mahal --usb-ports` (inventaire JSON en lecture seule).
 
+## Benchmark séquentiel (RC3-dev4)
+
+Le bouton **Benchmark USB** permet de mesurer l'écriture puis la lecture d'un fichier temporaire, indépendamment du moteur bootable. Choisir la racine d'un volume USB monté dans la session, puis 64 Mio, 256 Mio (défaut), 1 Gio ou 2 Gio. Aucune ISO, aucun formatage, aucune écriture directe sur `/dev/sdX`.
+
+- Sauvegarder impérativement le support avant tout test d'écriture. Une clé contrefaite ou défectueuse peut corrompre ses données existantes même si Mahal utilise seulement l'espace libre. Le test exige une réserve d'au moins 64 Mio en plus de la taille demandée. Il refuse les disques non USB, volumes en lecture seule, montages complexes ou non vérifiables, notamment certains montages FUSE (NTFS-3G, etc.).
+- Polkit autorise uniquement la supervision et la prise du verrou commun avec la création, la reprise et la mise à jour. Le worker perd les privilèges root avant de vérifier le disque, la partition, le montage et d'ouvrir le fichier de test. L'interface reste utilisable et l'annulation est coopérative, entre deux E/S ; une E/S bloquée peut retarder l'arrêt.
+- Écriture de données aléatoires en blocs de 4 Mio, synchronisation `fsync` tous les 64 Mio et à la fin, indication de libération des pages de cache (`posix_fadvise`, sans vider le cache global). La relecture tente `O_DIRECT` avec tampon aligné, puis recommence en mode tamponné si le système de fichiers refuse explicitement le mode direct. Une erreur matérielle d'E/S n'est pas masquée par un repli. La méthode de lecture et les limites du cache sont indiquées.
+- Les débits en Mio/s sont mesurés sur le temps applicatif complet : génération et SHA-256, E/S et synchronisations comprises. Le rapport contient également les temps cumulés des appels d'E/S et des synchronisations. La vitesse USB négociée est distincte du débit mesuré. Les caches internes du support ne sont pas désactivés ; un petit test ne reflète pas forcément les performances soutenues d'une clé.
+- Comparaison SHA-256 du contenu écrit et relu. Le fichier exclusif est supprimé à la fin, y compris en cas d'erreur ou d'annulation lorsque possible. En cas d'arrêt brutal, de coupure ou de retrait du support, un fichier caché `.mahal-benchmark-*.tmp` peut rester sur la clé : le vérifier manuellement, aucune suppression automatique d'un ancien fichier.
+- Résultats locaux JSON (même en cas d'échec après démarrage) dans `$XDG_DATA_HOME/mahal/benchmarks/`, par défaut `~/.local/share/mahal/benchmarks/`. Ils incluent identité du disque, système de fichiers, options de montage, vitesse USB et méthode de lecture, horodatage, volumes, durées et intégrité. Ces données peuvent être sensibles : ne pas les publier sans contrôle.
+
+Le test ne certifie pas la capacité physique ni la fiabilité de toute la mémoire ; F3, les petits fichiers, les latences et le comparatif graphique feront l'objet de versions ultérieures.
+
 ## Installation sur Ubuntu MATE
 
 Télécharger le paquet et `SHA256SUMS.txt` depuis la publication GitHub, vérifier les empreintes des fichiers téléchargés puis :
 
 ```sh
 sha256sum --check SHA256SUMS.txt
-sudo apt install ./mahal_2.0.0-rc3-dev3_all.deb
+sudo apt install ./mahal_2.0.0-rc3-dev4_all.deb
 mahal --version
 mahal --self-test
 ```
@@ -82,13 +95,14 @@ Lancer ensuite **Mahal** depuis le menu des applications ou avec `mahal` (sans s
 bash build.sh
 ```
 
-La construction exécute les 81 tests unitaires non destructifs (28 moteur historique, 4 verrou de mise à jour, 15 diagnostic, 17 mise à jour, 17 ports USB) avant de générer le paquet dans `dist/`. Aucun disque USB n'est utilisé par ces tests. Le paquet est indépendant de l'architecture CPU, mais le média produit est destiné au démarrage UEFI x86-64.
+La construction exécute les 102 tests unitaires sur fichiers temporaires et simulations (35 moteur et superviseurs, 15 diagnostic, 17 mise à jour, 17 ports USB, 18 benchmark) avant de générer le paquet dans `dist/`. Aucun disque USB n'est utilisé par ces tests. Le paquet est indépendant de l'architecture CPU, mais le média produit est destiné au démarrage UEFI x86-64.
 
 ## Implantation
 
 - `/opt/mahal/mahal.py` : code installé, appartenant à root.
 - `/opt/mahal/usb_diagnostics.py` : module de diagnostic en lecture seule.
 - `/opt/mahal/usb_ports.py` : test rapide et cartographie des ports.
+- `/opt/mahal/usb_benchmark.py` : benchmark séquentiel.
 - `/opt/mahal/updates.py` : vérification et installation des publications GitHub.
 - `$XDG_CONFIG_HOME/mahal/updates.json` (par défaut `~/.config/mahal/updates.json`) : canal de mises à jour.
 - `/usr/bin/mahal` : lanceur.
@@ -99,7 +113,7 @@ La construction exécute les 81 tests unitaires non destructifs (28 moteur histo
 
 ## Validation et feuille de route
 
-Les tests unitaires intégrés ne constituent pas une validation matérielle ou un audit de sécurité. Avant de promouvoir en stable : installer sur Ubuntu MATE, valider Polkit, tester création/reprise après arrêt/redémarrage sur une clé USB dédiée et confirmer l'amorçage UEFI. Tester aussi le diagnostic sur des ports USB 2 et USB 3, des supports montés et non montés, et un journal inaccessible. Le benchmark, le contrôle F3, l'historique comparatif des débits et l'écran d'accueil ne sont pas inclus dans cette version. La mise à jour doit encore être validée en conditions réelles (GTK, Polkit, APT et redémarrage).
+Les tests unitaires intégrés ne constituent pas une validation matérielle ou un audit de sécurité. Avant de promouvoir en stable : installer sur Ubuntu MATE, valider Polkit, tester création/reprise après arrêt/redémarrage sur une clé USB dédiée et confirmer l'amorçage UEFI. Tester aussi le diagnostic sur des ports USB 2 et USB 3, des supports montés et non montés, et un journal inaccessible. Le benchmark séquentiel doit être validé sur des supports physiques (lecture directe, repli tamponné, verrou Polkit, annulation et retrait). Les petits fichiers, les latences, le contrôle F3, le comparatif graphique des débits et l’écran d’accueil ne sont pas inclus. La mise à jour doit encore être validée en conditions réelles (GTK, Polkit, APT et redémarrage).
 
 ## Licence
 

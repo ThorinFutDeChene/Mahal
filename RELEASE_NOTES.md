@@ -1,11 +1,11 @@
-# Mahal 2.0.0-rc3-dev3 (préversion DEV)
+# Mahal 2.0.0-rc3-dev4 (préversion DEV)
 
-- Nouveau bouton **Tester les ports USB**, indépendant du moteur de création.
-- Détection du prochain branchement et mesure instantanée de la liaison négociée (sans benchmark).
-- Topologie logique Linux et liens USB 2/SuperSpeed disponibles ; une liaison USB 2 ne prouve pas que le connecteur est limité à USB 2.
-- Sélection d'une clé de référence et cartographie locale nommée par l'utilisateur, par machine.
-- 81 tests unitaires, dont 17 nouveaux ; moteur de création, diagnostic et mécanisme de mise à jour conservés.
+- Nouveau bouton **Benchmark USB**, indépendant de la création bootable.
+- Test séquentiel de 64 Mio, 256 Mio, 1 Gio ou 2 Gio sur un fichier temporaire exclusif, avec écriture synchronisée, relecture directe si disponible et contrôle SHA-256.
+- Débits applicatifs en Mio/s, indication de la vitesse USB négociée et de la méthode de lecture, rapport JSON local.
+- Supervision Polkit sous verrou commun, I/O avec les droits de l'utilisateur, confirmation et annulation.
+- 102 tests automatisés, dont 21 nouveaux ; moteur de création, diagnostic, ports et mises à jour conservés.
 
-**Préversion :** les essais réels USB et le cycle de mise à jour GTK/Polkit/APT doivent encore être validés sous Ubuntu MATE. Aucun test d'écriture sur les supports dans ce module. Le benchmark sera traité au lot suivant. Éjecter proprement les supports avant de les déplacer.
+**Préversion :** sauvegarder la clé avant un benchmark d'écriture. Une clé contrefaite peut corrompre ses données existantes ; ce test n'est pas une certification de capacité. Validation GTK/Polkit, périphériques physiques et performances à effectuer. Certains montages FUSE sont refusés si leur périphérique ne peut pas être vérifié. Après arrêt brutal, un fichier temporaire caché peut subsister.
 
-Depuis RC3-dev2, sélectionner le canal DEV, puis vérifier les mises à jour. Pour une première installation manuelle : télécharger le paquet et `SHA256SUMS.txt`, vérifier le SHA-256 et lancer `sudo apt install ./mahal_2.0.0-rc3-dev3_all.deb`.
+Depuis RC3-dev2 ou ultérieur, utiliser le canal DEV et vérifier les mises à jour. Pour une installation manuelle, télécharger le paquet et `SHA256SUMS.txt`, vérifier le SHA-256 puis `sudo apt install ./mahal_2.0.0-rc3-dev4_all.deb`.
