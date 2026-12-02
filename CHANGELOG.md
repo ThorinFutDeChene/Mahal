@@ -1,3 +1,9 @@
+## 2.0.0-rc3-dev16
+
+- Sélecteur direct de volumes pour création, reprise, vérification et benchmark ; actualisation, identification disque/partition et confirmation d’effacement du disque entier. Plus de sélecteur de dossier racine.
+- Volumes montés ou non et disques sans partition pour la création ; EFI FAT32 existante pour la reprise/vérification ; benchmark uniquement sur montage accessible en écriture. Revalidation de l’instance disque et de la partition, exclusion des supports réservés, contrôle SWAP privilégié. Compatibilité des anciens checkpoints.
+- 11 tests supplémentaires (280 au total). Recette GTK/USB requise.
+
 ## 2.0.0-rc3-dev15
 
 - Les annulations volontaires suivent le cycle des onglets terminés : fermeture après absence confirmée du support, pas de restauration automatique au lancement, sauf montage résiduel ou nettoyage incomplet.

@@ -1,5 +1,5 @@
 Package: mahal
-Version: 2.0.0~rc3~dev15
+Version: 2.0.0~rc3~dev16
 Section: utils
 Priority: optional
 Architecture: all
@@ -34,4 +34,6 @@ Description: Windows and SCCM USB creator with read-only USB diagnostics
  and normal unmount, preserving partial files and recovery data.
  Cancelled job tabs follow the completed-job lifecycle, with explicit
  archived cancellation recovery and preserved cleanup warnings.
+ Direct USB volume selection with mounted and unmounted creation targets,
+ and mounted writable benchmark targets.
  This is a development preview, not a general-purpose ISO writer.

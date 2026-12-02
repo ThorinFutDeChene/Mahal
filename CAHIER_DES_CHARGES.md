@@ -3,9 +3,9 @@
 **Éditeur :** Thorinux Systems  
 **Projet :** `ThorinFutDeChene/Mahal` (public, GPL-3.0-only)  
 **Révision :** 2 décembre 2026 — retour de recette n° 001 et exigences complémentaires  
-**Référence de développement :** `2.0.0-rc3-dev15` (lot préparé sur la base de la DEV14 publiée).
+**Référence de développement :** `2.0.0-rc3-dev16` (lot préparé sur la base de la DEV15 publiée).
 
-Ce document complète le cahier des charges existant et rassemble les chantiers de la conversation et du retour de recette n° 001. Les éléments marqués « à développer » ne sont pas inclus dans le lot DEV14. Les validations logicielles ne remplacent pas la recette matérielle.
+Ce document complète le cahier des charges existant et rassemble les chantiers de la conversation et du retour de recette n° 001. Les éléments marqués « à développer » ne sont pas inclus dans le lot DEV16. Les validations logicielles ne remplacent pas la recette matérielle.
 
 ## 1. Contraintes permanentes
 
@@ -221,9 +221,10 @@ Afficher dans l'interface et les rapports :
 | 2.0.0-rc3-dev12 | Progression détaillée et graphique simple | Publiée — recette matérielle requise |
 | 2.0.0-rc3-dev13 | Cycle des onglets, refus de capacité visible et éjection ciblée | Publiée — recette matérielle requise |
 | 2.0.0-rc3-dev14 | Retrait sécurisé après annulation propre | Publiée — recette matérielle requise |
-| 2.0.0-rc3-dev15 | Fermeture des onglets annulés et reprise explicite | Implémentation DEV — priorité 1 |
-| 2.0.0-rc3-dev16 | Petits fichiers, latences, test prolongé | À développer — priorité 2 |
-| 2.0.0-rc3-dev17 | Comparatif par clé/port/FS/méthode | À développer — priorité 2 |
+| 2.0.0-rc3-dev15 | Fermeture des onglets annulés et reprise explicite | Publiée — recette matérielle requise |
+| 2.0.0-rc3-dev16 | Sélection directe des volumes USB | Implémentation DEV — priorité 1 |
+| 2.0.0-rc3-dev17 | Petits fichiers, latences, test prolongé | À développer — priorité 2 |
+| 2.0.0-rc3-dev18 | Comparatif par clé/port/FS/méthode | À développer — priorité 2 |
 | 2.0.0-rc3 | Recette consolidée des lots précédents | À valider |
 | 2.0.0-rc4 | F3 et historique avancé | À développer |
 | 2.0.0-rc5 | Refonte graphique, aide contextuelle ⓘ, logo, écran d'accueil, exports | À développer — priorité 2 |
@@ -275,3 +276,11 @@ La répartition des lots est une proposition et ne constitue pas un engagement d
 - Conserver les onglets actifs, les états indéterminés et les tâches avec montages résiduels ou nettoyage des montages en échec. Aucun débranchement n’est autorisé par la seule fermeture de l’onglet. Maintenir le bandeau et les règles d’éjection sûre de DEV13/DEV14.
 - Depuis Nouvelle tâche, proposer « Reprendre une annulation » pour sélectionner explicitement une ancienne tâche annulée dont le service est arrêté et le checkpoint exploitable. Le moteur privilégié existant revalide l’identité, la partition, l’ISO et les réservations ; aucun formatage automatique. Préserver tous les rapports, journaux et checkpoints. Les tâches interrompues sans annulation volontaire gardent les règles de restauration précédentes.
 - Recette : annuler une tâche disposant d’un checkpoint, contrôler la fermeture après retrait logique et l’absence de restauration au prochain lancement ; rebrancher la clé, retrouver le checkpoint et reprendre explicitement sans formatage. Simuler un montage résiduel et une observation USB indisponible : conserver l’onglet tant que la situation l’exige.
+
+
+## 17. Correction prioritaire — DEV16 : sélecteur direct des volumes
+
+- Remplacer le choix d’un dossier racine par une liste des volumes USB, actualisable sans redémarrage, avec modèle/série, périphérique, capacités, étiquette, format et état du montage. Aucun choix automatique du support ni écriture par le sélecteur.
+- Création : volumes montés ou non et disque USB sans partition ; toujours confirmer l’effacement du disque entier. Reprise/vérification : partition EFI FAT32 identifiable, montée ou non. Benchmark : volume monté en écriture dans la session, montage vérifiable ; monter via Disques si nécessaire puis actualiser. Aucun montage automatique par Mahal pour le benchmark.
+- Exclure les supports système, non USB, en lecture seule, complexes, non identifiables et réservés. Conserver un instantané de l’identité du disque et du volume ; revalider au lancement privilégié et avant les opérations destructives. Conserver le contrôle SWAP, les réservations, la confirmation, les points de reprise et les protections du moteur.
+- Recette : sélectionner une clé montée, une non montée et une sans partition ; vérifier le filtrage des supports occupés, le refus après débranchement/rebranchement ou changement de partition, la confirmation explicite du disque entier, la reprise et le benchmark sans navigation dans les dossiers. Ne pas utiliser de support contenant des données non sauvegardées.

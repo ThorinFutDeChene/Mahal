@@ -2,7 +2,7 @@
 
 Logiciel de Thorinux Systems pour Ubuntu, développé en Python 3 / GTK 3.
 
-**État : développement 2.0.0-rc3-dev15.** Les annulations volontaires suivent le cycle des onglets terminés ; reprise explicite depuis Nouvelle tâche. Retrait sécurisé automatique après annulation volontaire et propre. Fermeture automatique des onglets terminés, refus de capacité en rouge et gras, tentative de retrait sécurisé après refus de capacité. Suivi individuel et graphique des E/S bloc conservés. Les deux tâches simultanées, priorités et contrôles de la DEV11 restent intégrés. La branche `main` reste réservée aux versions stables après validation.
+**État : développement 2.0.0-rc3-dev16.** Sélection directe des volumes USB, sans recherche du dossier racine. Les annulations volontaires suivent le cycle des onglets terminés ; reprise explicite depuis Nouvelle tâche. Retrait sécurisé automatique après annulation volontaire et propre. Fermeture automatique des onglets terminés, refus de capacité en rouge et gras, tentative de retrait sécurisé après refus de capacité. Suivi individuel et graphique des E/S bloc conservés. Les deux tâches simultanées, priorités et contrôles de la DEV11 restent intégrés. La branche `main` reste réservée aux versions stables après validation.
 
 ## Périmètre actuel
 
@@ -67,7 +67,7 @@ Commande sans sudo : `mahal --usb-ports` (inventaire JSON en lecture seule).
 
 ## Benchmark séquentiel (RC3-dev4)
 
-Le bouton **Benchmark USB** permet de mesurer l'écriture puis la lecture d'un fichier temporaire, indépendamment du moteur bootable. Choisir la racine d'un volume USB monté dans la session, puis 64 Mio, 256 Mio (défaut), 1 Gio ou 2 Gio. Aucune ISO, aucun formatage, aucune écriture directe sur `/dev/sdX`.
+Le bouton **Benchmark USB** permet de mesurer l'écriture puis la lecture d'un fichier temporaire, indépendamment du moteur bootable. Choisir directement un volume USB monté en écriture dans la liste, puis 64 Mio, 256 Mio (défaut), 1 Gio ou 2 Gio. Aucune ISO, aucun formatage, aucune écriture directe sur `/dev/sdX`.
 
 - Sauvegarder impérativement le support avant tout test d'écriture. Une clé contrefaite ou défectueuse peut corrompre ses données existantes même si Mahal utilise seulement l'espace libre. Le test exige une réserve d'au moins 64 Mio en plus de la taille demandée. Il refuse les disques non USB, volumes en lecture seule, montages complexes ou non vérifiables, notamment certains montages FUSE (NTFS-3G, etc.).
 - Polkit autorise uniquement la supervision et la prise du verrou commun avec la création, la reprise et la mise à jour. Le worker perd les privilèges root avant de vérifier le disque, la partition, le montage et d'ouvrir le fichier de test. L'interface reste utilisable et l'annulation est coopérative, entre deux E/S ; une E/S bloquée peut retarder l'arrêt.
@@ -158,13 +158,20 @@ Le cahier des charges V2 est documenté dans `CAHIER_DES_CHARGES.md`. Mahal cré
 - Une annulation terminée n'est plus restaurée au lancement, même si un point de reprise existe. Pendant la session, l'onglet se ferme après six secondes d'absence logique confirmée du support ; le bandeau de résultat reste visible. Une absence ambiguë, un service actif ou indéterminé, ou des montages nécessitant un nettoyage empêchent la fermeture automatique. La fermeture d'un onglet n'autorise jamais à elle seule le retrait.
 - Depuis **+ Nouvelle tâche**, **Reprendre une annulation** permet de choisir une tâche annulée avec checkpoint exploitable, y compris au-delà des vingt dernières tâches. Rebrancher la clé puis sélectionner explicitement le checkpoint. Le moteur privilégié existant revalide le service arrêté, le support, les UUID et l'ISO ; aucun formatage automatique. Aucune suppression des journaux, rapports ou fichiers de reprise. Aucun changement de la finalisation ou du moteur d'éjection de DEV14.
 
+## Sélection directe des volumes USB (RC3-dev16)
+
+- Pour Créer, Reprendre, Vérifier et Benchmark USB, une liste actualisable affiche modèle, numéro de série, périphérique bloc, capacité du volume et du disque, étiquette, système de fichiers et montage. Aucun dossier racine à chercher. Les supports non USB, en lecture seule, avec montage système ou hors session, identifiants insuffisants ou réservés par Mahal ne sont pas proposés.
+- Créer accepte les volumes USB montés ou non, ainsi que les disques USB sans partition. **La création efface toujours le disque entier**, même si une partition est sélectionnée ; confirmation explicite, contrôle ISO et capacité inchangés. Reprendre et Vérifier acceptent la partition EFI FAT32 existante montée ou non ; les contrôles du moteur (dont secteur d’amorçage FAT32 et étiquette) restent obligatoires.
+- Benchmark propose uniquement les volumes montés dans la session, accessibles en écriture et correspondant à un périphérique bloc vérifiable. Monter un volume non monté dans Disques puis actualiser la liste ; Mahal ne monte pas automatiquement les volumes pour le benchmark. Le worker non privilégié conserve ses vérifications de montage et de l'identité avant toute écriture.
+- Le choix retient l’identité du disque (y compris diskseq) et de la partition (chemin, major/minor, taille, UUID, PARTUUID et attributs de volume). Nouvelle validation après le choix de l’ISO, lors du lancement privilégié et avant partitionnement. Un changement impose une nouvelle sélection. La sélection seule ne monte, ne démonte, n’éjecte et ne formate rien. Les anciens checkpoints et la syntaxe CLI de lancement restent compatibles.
+
 ## Installation sur Ubuntu MATE
 
 Télécharger le paquet et `SHA256SUMS.txt` depuis la publication GitHub, vérifier les empreintes des fichiers téléchargés puis :
 
 ```sh
 sha256sum --check SHA256SUMS.txt
-sudo apt install ./mahal_2.0.0-rc3-dev15_all.deb
+sudo apt install ./mahal_2.0.0-rc3-dev16_all.deb
 mahal --version
 mahal --self-test
 ```
@@ -177,7 +184,7 @@ Lancer ensuite **Mahal** depuis le menu des applications ou avec `mahal` (sans s
 bash build.sh
 ```
 
-La construction exécute les 269 tests unitaires sur fichiers temporaires et simulations (139 moteur, superviseurs, retrait, mesures, capacité, nettoyage, parallélisme et cycle des onglets, 15 diagnostic, 26 mise à jour et parcours de démarrage, 17 ports USB, 18 benchmark, 22 rapports, 16 surveillance bloc/noyau, 16 progression et graphiques) avant de générer le paquet dans `dist/`. Aucun disque USB n'est utilisé par ces tests. Le paquet est indépendant de l'architecture CPU, mais le média produit est destiné au démarrage UEFI x86-64.
+La construction exécute les 280 tests unitaires sur fichiers temporaires et simulations (150 moteur, superviseurs, retrait, mesures, capacité, nettoyage, parallélisme et cycle des onglets, 15 diagnostic, 26 mise à jour et parcours de démarrage, 17 ports USB, 18 benchmark, 22 rapports, 16 surveillance bloc/noyau, 16 progression et graphiques) avant de générer le paquet dans `dist/`. Aucun disque USB n'est utilisé par ces tests. Le paquet est indépendant de l'architecture CPU, mais le média produit est destiné au démarrage UEFI x86-64.
 
 ## Implantation
 

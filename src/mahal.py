@@ -92,6 +92,83 @@ def selected_disk(folder, user):
     fail('Sélectionne la racine de la clé USB montée, pas un sous-dossier.')
 
 
+def volume_identity(node):
+    """Snapshot of a selectable block volume, never a pathname supplied by a chooser."""
+    return {key: node.get(key) for key in ('path', 'maj:min', 'type', 'size', 'uuid',
+                                           'partuuid', 'fstype', 'parttype', 'label')}
+
+
+def volume_mount(node, user):
+    paths = mounts(node)
+    if len(paths) != 1 or not user_mount(paths[0], user):
+        fail('Benchmark : le volume doit être monté une seule fois dans la session.')
+    path = paths[0]
+    if str(Path(path).resolve(strict=True)) != path or not Path(path).is_dir():
+        fail('Point de montage USB non vérifiable.')
+    st = os.stat(path)
+    if f'{os.major(st.st_dev)}:{os.minor(st.st_dev)}' != node['maj:min']:
+        fail('Le montage ne correspond pas au volume bloc (FUSE ou montage complexe).')
+    if not os.access(path, os.W_OK | os.X_OK):
+        fail('Le volume USB n’est pas accessible en écriture.')
+    return path
+
+
+def volume_for_mode(disk, node, user, mode):
+    if mode not in ('create', 'resume', 'verify', 'benchmark'):
+        fail('Mode de sélection invalide.')
+    if node.get('ro') or type(node.get('size')) is not int or node['size'] <= 0:
+        fail('Volume en lecture seule ou capacité inconnue.')
+    if node.get('type') not in ('disk', 'part'):
+        fail('Type de volume non pris en charge.')
+    if node['type'] == 'disk' and disk.get('children'):
+        fail('Sélectionnez une partition du disque.')
+    if mode in ('resume', 'verify'):
+        p = partition(disk, node['path'])
+        if p.get('fstype') != 'vfat' or not p.get('uuid') or not p.get('partuuid'):
+            fail('Reprise / vérification : partition EFI FAT32 identifiable requise.')
+    if mode == 'benchmark':
+        if not node.get('fstype'):
+            fail('Aucun système de fichiers détecté.')
+        return volume_mount(node, user)
+    return None
+
+
+def usb_volume_choices(user, mode, available=None, reserved=()):
+    """Read-only inventory; no mounting, formatting or privileged operation."""
+    result = []
+    for disk in disks() if available is None else available:
+        try:
+            check_disk(disk, user)
+            expected = identity(disk)
+            # Unmounted selections rely on a stable kernel instance as well as
+            # partition identity. Never accept a name/size-only disk match.
+            if not expected.get('diskseq') or any(disk_conflict(old, expected) for old in reserved):
+                continue
+        except (RuntimeError, OSError, ValueError, KeyError):
+            continue
+        nodes = [n for n in walk(disk) if n.get('type') == 'part'] or [disk]
+        for node in nodes:
+            try:
+                path = volume_for_mode(disk, node, user, mode)
+            except (RuntimeError, OSError, ValueError, KeyError):
+                continue
+            result.append(dict(disk=expected, volume=volume_identity(node), mount=path,
+                               mounts=mounts(node)))
+    return result
+
+
+def resolve_usb_volume(expected, volume, user, mode):
+    if not expected.get('diskseq'):
+        fail('Identifiant d’instance du disque indisponible.')
+    disk = current_disk(expected, user)
+    matches = [n for n in walk(disk) if volume_identity(n) == volume]
+    if len(matches) != 1:
+        fail('Le volume sélectionné a changé ou a disparu. Actualisez la liste.')
+    node = matches[0]
+    path = volume_for_mode(disk, node, user, mode)
+    return disk, node, path
+
+
 def current_disk(expected, user):
     for disk in disks():
         if disk['path'] == expected['path']:
@@ -211,7 +288,7 @@ def volume_label(src, files, iso):
     return label or fallback
 
 
-VERSION = '2.0.0-rc3-dev15'
+VERSION = '2.0.0-rc3-dev16'
 # Keep the original root-owned job store and global lock for RC1/RC2 compatibility.
 # Changing it would hide earlier checkpoints and permit concurrent legacy workers.
 BASE = Path('/var/lib/thorinux-cle-usb-v2')
@@ -1451,6 +1528,12 @@ def ensure_selected(config):
     source_not_on_target(iso, disk)
     if source_identity(iso) != config['iso_identity']:
         fail('Le fichier ISO a changé depuis sa sélection.')
+    if 'selected_volume' in config:
+        # New direct-volume flow: no arbitrary folder and no trust in a stale
+        # GUI inventory. The privileged service repeats this check before writing.
+        disk, node, _ = resolve_usb_volume(expected, config['selected_volume'], user, config['mode'])
+        no_active_swap(disk)
+        return disk, node, user
     selected = [n for n in walk(disk) if n['maj:min'] == config['selected_major']
                 and (n.get('uuid') or '') == config['selected_uuid']
                 and (mounts(n) or config.get('allow_unmounted'))
@@ -2514,7 +2597,7 @@ def launch_locked(config, previous_checkpoint=None):
     print(json.dumps({'job_id': ident}), flush=True)
 
 
-def launch(mode, iso_name, expected_json, selected_major, selected_uuid):
+def launch(mode, iso_name, expected_json, selected_major, selected_uuid, volume_json=None):
     uid = auth_uid()
     if mode not in ('create', 'resume', 'verify'):
         fail('Mode invalide.')
@@ -2532,6 +2615,13 @@ def launch(mode, iso_name, expected_json, selected_major, selected_uuid):
         config = {'uid': uid, 'gid': gid, 'mode': mode, 'iso': str(iso),
                   'iso_identity': source_identity(iso), 'disk': json.loads(expected_json),
                   'selected_major': selected_major, 'selected_uuid': selected_uuid}
+        if volume_json is not None:
+            volume = json.loads(volume_json)
+            if (not isinstance(volume, dict) or volume.get('maj:min') != selected_major or
+                    (volume.get('uuid') or '') != selected_uuid):
+                fail('Sélection de volume incohérente.')
+            config['selected_volume'] = volume
+            config['allow_unmounted'] = True
         launch_locked(config)
 
 
@@ -3120,6 +3210,90 @@ def gui_main(abnormal, log_event):
         d.destroy()
         return value
 
+    def choose_usb_volume(mode):
+        titles = {'create': 'Choisir la clé à créer', 'resume': 'Choisir le volume à reprendre',
+                  'verify': 'Choisir le volume à vérifier', 'benchmark': 'Choisir le volume à tester'}
+        d = Gtk.Dialog(title=titles[mode], transient_for=window, modal=True)
+        d.set_default_size(850, 380)
+        d.add_button('Annuler', Gtk.ResponseType.CANCEL)
+        d.add_button('Actualiser', 1)
+        accept = d.add_button('Sélectionner', Gtk.ResponseType.OK)
+        d.set_default_response(Gtk.ResponseType.CANCEL)
+        area = d.get_content_area()
+        intro = Gtk.Label(xalign=0, wrap=True)
+        if mode == 'create':
+            intro.set_text('Choisissez un volume ou un disque USB non partitionné. La création effacera le DISQUE ENTIER après confirmation et contrôles.')
+        elif mode == 'benchmark':
+            intro.set_text('Volumes USB montés en écriture et vérifiables uniquement. Si nécessaire, montez le volume dans Disques puis cliquez sur Actualiser.')
+        else:
+            intro.set_text('Choisissez une partition EFI FAT32 existante, montée ou non. Aucun formatage.')
+        area.pack_start(intro, False, False, 8)
+        model = Gtk.ListStore(str, str, str, str, str, str)
+        tree = Gtk.TreeView(model=model)
+        for index, title in enumerate(('Support (modèle / série)', 'Périphérique', 'Capacité', 'Étiquette', 'Format', 'Montage')):
+            column = Gtk.TreeViewColumn(title, Gtk.CellRendererText(), text=index)
+            column.set_resizable(True)
+            tree.append_column(column)
+        scroller = Gtk.ScrolledWindow()
+        scroller.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
+        scroller.add(tree)
+        area.pack_start(scroller, True, True, 6)
+        notice = Gtk.Label(xalign=0, wrap=True)
+        area.pack_start(notice, False, False, 8)
+        selection = tree.get_selection()
+        selection.set_mode(Gtk.SelectionMode.SINGLE)
+        def changed(*_):
+            _, it = selection.get_selected()
+            accept.set_sensitive(it is not None)
+        selection.connect('changed', changed)
+        def populate():
+            model.clear()
+            accept.set_sensitive(False)
+            reserved = []
+            for reservation in live_entries():
+                if reservation['uid'] != uid:
+                    fail('Une autre session utilise Mahal.')
+                cp = load_checkpoint(user_dir(uid)/reservation['id'])
+                if not cp or not cp.get('disk'):
+                    fail('Identité de la clé réservée indisponible.')
+                reserved.append(cp['disk'])
+            choices = usb_volume_choices(user, mode, reserved=reserved)
+            for row in choices:
+                expected, volume = row['disk'], row['volume']
+                model.append([f"{expected.get('model') or 'USB'} / {expected.get('serial') or 'série inconnue'}",
+                              f"{volume['path']} ({expected['path']})" if volume['type']=='part' else volume['path'],
+                              f"{gib(volume['size'])} / disque {gib(expected['size'])}",
+                              volume.get('label') or '—', volume.get('fstype') or 'Non formaté',
+                              ', '.join(row['mounts']) if row['mounts'] else 'Non monté'])
+            notice.set_text(f'{len(choices)} volume(s) disponible(s).' if choices else
+                            'Aucun volume USB compatible disponible. Vérifiez le branchement, les réservations et le montage, puis actualisez.')
+            return choices
+        try:
+            d.show_all()
+            choices = populate()
+            while True:
+                response = d.run()
+                if response == 1:
+                    choices = populate()
+                    continue
+                if response != Gtk.ResponseType.OK:
+                    return None
+                _, it = selection.get_selected()
+                if it is None:
+                    continue
+                row = choices[model.get_path(it).get_indices()[0]]
+                # Preserve the identity of the *displayed* selection, not a
+                # replacement device occupying the same /dev path.
+                try:
+                    resolve_usb_volume(row['disk'], row['volume'], user, mode)
+                except (RuntimeError, OSError, ValueError, KeyError) as exc:
+                    choices = populate()
+                    notice.set_text(str(exc) + ' — sélectionnez de nouveau.')
+                    continue
+                return row
+        finally:
+            d.destroy()
+
     def finished(error, new_id=None):
         nonlocal launching
         launching = False
@@ -3173,35 +3347,29 @@ def gui_main(abnormal, log_event):
         threading.Thread(target=thread, daemon=True).start()
 
     def start(mode):
+        nonlocal launching
         refresh()
         if update_flow.blocked or launching or task_count >= MAX_PARALLEL:
             return
+        args = None
+        launching = True
+        refresh()
         try:
             missing = [x for x in DEPS if not shutil.which(x)]
             if missing:
                 fail('Utilitaires manquants : ' + ', '.join(missing))
-            initial = Path('/media') / user
-            other = Path('/run/media') / user
-            if other.is_dir():
-                initial = other
-            folder = chooser('Sélectionne la racine de la clé USB montée', Gtk.FileChooserAction.SELECT_FOLDER, initial)
-            if not folder:
+            choice = choose_usb_volume(mode)
+            if not choice:
                 return
-            disk, node, _ = selected_disk(folder, user)
-            for reservation in live_entries():
-                if reservation['uid'] != uid:
-                    fail('Une autre session utilise Mahal.')
-                cp = load_checkpoint(user_dir(uid)/reservation['id'])
-                if not cp or not cp.get('disk'):
-                    fail('Identité de la clé réservée indisponible.')
-                if disk_conflict(cp['disk'],identity(disk)):
-                    fail('Cette clé USB est déjà utilisée par Mahal.')
+            expected, volume = choice['disk'], choice['volume']
+            disk, node, _ = resolve_usb_volume(expected, volume, user, mode)
             desktop = Path.home() / 'Bureau'
             filename = chooser('Sélectionne l’image ISO de référence', Gtk.FileChooserAction.OPEN,
                                desktop if desktop.is_dir() else Path.home(), True)
             if not filename:
                 return
             iso = Path(filename).resolve(strict=True)
+            disk, node, _ = resolve_usb_volume(expected, volume, user, mode)
             source_not_on_target(iso, disk)
             # The user document path must not be on the selected medium.
             destination = reports.documents_root()
@@ -3212,7 +3380,9 @@ def gui_main(abnormal, log_event):
             if any(n['maj:min'] == f'{os.major(st.st_dev)}:{os.minor(st.st_dev)}' for n in walk(disk)):
                 fail('Le dossier Mahal se trouve sur le support sélectionné. Aucun effacement ni écriture.')
             reports.ensure_folders(destination)
-            detail = f'{disk["path"]} — {disk.get("model") or "USB"} — {gib(disk["size"])}\nISO : {iso.name}\n'
+            detail = (f"Disque : {disk['path']} — {disk.get('model') or 'USB'} — {gib(disk['size'])}\n"
+                      f"Série : {expected.get('serial') or 'inconnue'}\n"
+                      f"Volume : {node['path']} — {node.get('label') or 'sans étiquette'} — {gib(node['size'])}\nISO : {iso.name}\n")
             if mode == 'create':
                 detail += '\nToutes les données de ce disque USB seront effacées après contrôle de l’ISO.'
                 title = 'Confirmer l’effacement intégral ?'
@@ -3227,10 +3397,15 @@ def gui_main(abnormal, log_event):
                 detail += '\n\nATTENTION : aucun SWAP actif. Recommandé pour une opération volumineuse.'
             detail += '\n\nAprès réussite, refus explicite de capacité ou annulation propre, Mahal tentera le retrait sécurisé du support. Attendez la confirmation explicite.'
             if dialog(title, detail, Gtk.MessageType.WARNING, True):
-                invoke(['--launch', mode, str(iso), json.dumps(identity(disk)),
-                        node['maj:min'], node.get('uuid') or ''])
+                args = ['--launch', mode, str(iso), json.dumps(expected),
+                        volume['maj:min'], volume.get('uuid') or '', json.dumps(volume)]
         except Exception as exc:
             dialog('Sélection invalide', str(exc), Gtk.MessageType.ERROR)
+        finally:
+            launching = False
+            refresh()
+        if args is not None:
+            invoke(args)
 
     def show_journal(job):
         d = Gtk.Dialog(title='Journal de la tâche', transient_for=window, modal=True)
@@ -3760,14 +3935,10 @@ def gui_main(abnormal, log_event):
         launching = True
         refresh()
         try:
-            initial = Path('/run/media') / user
-            if not initial.is_dir():
-                initial = Path('/media') / user
-            folder = chooser('Sélectionne la racine du volume USB à tester',
-                             Gtk.FileChooserAction.SELECT_FOLDER, initial)
-            if not folder:
+            choice = choose_usb_volume('benchmark')
+            if not choice:
                 return
-            disk, node, path = selected_disk(folder, user)
+            disk, node, path = resolve_usb_volume(choice['disk'], choice['volume'], user, 'benchmark')
             destination = reports.documents_root()
             existing = destination
             while not existing.exists() and existing != existing.parent:
@@ -3775,7 +3946,7 @@ def gui_main(abnormal, log_event):
             st = existing.stat()
             if any(n['maj:min'] == f'{os.major(st.st_dev)}:{os.minor(st.st_dev)}' for n in walk(disk)):
                 fail('Le dossier Mahal se trouve sur le support à tester.')
-            payload = dict(path=path, disk=identity(disk), major_minor=node['maj:min'],
+            payload = dict(path=path, disk=choice['disk'], major_minor=node['maj:min'],
                            uuid=node.get('uuid'), partuuid=node.get('partuuid'))
             request = load_benchmark().show_dialog(window, payload, str(Path(__file__).resolve()), reports)
         except Exception as exc:
@@ -4640,6 +4811,126 @@ def self_test():
                     'mountpoints': ['/tmp/cle-usb-active']}
             with self.assertRaisesRegex(RuntimeError, 'montage non autorisé'):
                 check_disk(node, 'test')
+
+        def volume_fixture(self):
+            part = {'type':'part', 'path':'/dev/mahal-test1', 'kname':'mahal-volume-test1',
+                    'maj:min':'8:17', 'size':8*2**30, 'uuid':'ABCD-1234', 'partuuid':'GPT-UUID',
+                    'parttype':ESP, 'fstype':'vfat', 'label':'TESTUSB', 'ro':False, 'mountpoints':[]}
+            disk = {'type':'disk', 'path':'/dev/mahal-test', 'kname':'mahal-volume-test',
+                    'maj:min':'8:16', 'size':9*2**30, 'model':'Test USB', 'serial':'serial-test',
+                    'tran':'usb','ro':False,'pttype':'gpt','children':[part],'mountpoints':[]}
+            expected = {'path':disk['path'],'major_minor':disk['maj:min'],'size':disk['size'],
+                        'serial':disk['serial'],'model':disk['model'],'sysfs':'/fake/usb','diskseq':'test-seq'}
+            return disk, part, expected
+
+        def test_volume_unmounted_create_resume_verify(self):
+            disk, part, expected = self.volume_fixture()
+            with patch.object(module, 'identity', return_value=expected):
+                for mode in ('create','resume','verify'):
+                    rows = usb_volume_choices('test',mode,[disk])
+                    self.assertEqual(len(rows),1)
+                    self.assertEqual(rows[0]['volume'],volume_identity(part))
+                    self.assertEqual(rows[0]['mounts'],[])
+            self.assertEqual(usb_volume_choices('test','create',[]),[])
+
+        def test_volume_blank_disk_only_create(self):
+            disk, part, expected = self.volume_fixture()
+            disk['children'] = []
+            disk['pttype'] = None
+            with patch.object(module, 'identity', return_value=expected):
+                self.assertEqual(usb_volume_choices('test','create',[disk])[0]['volume']['type'],'disk')
+                for mode in ('resume','verify','benchmark'):
+                    self.assertEqual(usb_volume_choices('test',mode,[disk]),[])
+
+        def test_volume_system_readonly_reserved_and_missing_sequence_excluded(self):
+            disk, part, expected = self.volume_fixture()
+            with patch.object(module, 'identity', return_value=expected):
+                self.assertEqual(usb_volume_choices('test','create',[dict(disk,tran='sata')]),[])
+                self.assertEqual(usb_volume_choices('test','create',[dict(disk,ro=True)]),[])
+                self.assertEqual(usb_volume_choices('test','create',[disk],reserved=[expected]),[])
+                self.assertEqual(usb_volume_choices('test','create',[dict(disk,mountpoints=['/'])]),[])
+                self.assertEqual(usb_volume_choices('test','create',[dict(disk,children=[dict(part,ro=True)])]),[])
+                part['mountpoints']=['/media/other/test']
+                self.assertEqual(usb_volume_choices('test','create',[disk]),[])
+            part['mountpoints']=[]
+            with patch.object(module, 'identity', return_value=dict(expected,diskseq=None)):
+                self.assertEqual(usb_volume_choices('test','create',[disk]),[])
+
+        def test_volume_multiple_partitions_only_create(self):
+            disk, part, expected = self.volume_fixture()
+            second = dict(part,path='/dev/mahal-test2',kname='mahal-volume-test2',**{'maj:min':'8:18'})
+            disk['children'].append(second)
+            with patch.object(module,'identity',return_value=expected):
+                self.assertEqual(len(usb_volume_choices('test','create',[disk])),2)
+                self.assertEqual(usb_volume_choices('test','resume',[disk]),[])
+                self.assertEqual(usb_volume_choices('test','verify',[disk]),[])
+
+        def test_volume_incompatible_resume_or_verify_refused(self):
+            disk, part, expected = self.volume_fixture()
+            for field,value in [('fstype','ext4'),('uuid',None),('partuuid',None),('parttype','wrong')]:
+                changed = dict(part,**{field:value})
+                with self.assertRaises(RuntimeError):
+                    volume_for_mode(dict(disk,children=[changed]),changed,'test','resume')
+
+        def test_volume_benchmark_mounted_only(self):
+            disk, part, expected = self.volume_fixture()
+            with patch.object(module,'identity',return_value=expected):
+                self.assertEqual(usb_volume_choices('test','benchmark',[disk]),[])
+                part['mountpoints']=['/media/test/TESTUSB']
+                with patch.object(module,'volume_mount',return_value=part['mountpoints'][0]) as mount:
+                    rows=usb_volume_choices('test','benchmark',[disk])
+                    self.assertEqual(rows[0]['mount'],part['mountpoints'][0])
+                    mount.assert_called_once_with(part,'test')
+
+        def test_volume_benchmark_mount_validates_device_and_single_path(self):
+            disk, part, expected = self.volume_fixture()
+            st=self.dst.stat()
+            part['mountpoints']=[str(self.dst)]
+            part['maj:min']=f'{os.major(st.st_dev)}:{os.minor(st.st_dev)}'
+            with patch.object(module,'user_mount',return_value=True):
+                self.assertEqual(volume_mount(part,'test'),str(self.dst))
+                with self.assertRaisesRegex(RuntimeError,'ne correspond pas'):
+                    volume_mount(dict(part,**{'maj:min':'999:999'}),'test')
+                with self.assertRaisesRegex(RuntimeError,'une seule fois'):
+                    volume_mount(dict(part,mountpoints=[str(self.dst),str(self.src)]),'test')
+                with patch.object(os,'access',return_value=False):
+                    with self.assertRaisesRegex(RuntimeError,'écriture'):
+                        volume_mount(part,'test')
+
+        def test_volume_stale_partition_rejected(self):
+            disk, part, expected = self.volume_fixture()
+            snapshot=volume_identity(part)
+            with patch.object(module,'current_disk',return_value=disk):
+                self.assertEqual(resolve_usb_volume(expected,snapshot,'test','create'),(disk,part,None))
+                part['partuuid']='changed'
+                with self.assertRaisesRegex(RuntimeError,'changé'):
+                    resolve_usb_volume(expected,snapshot,'test','create')
+
+        def test_volume_replug_same_path_rejected(self):
+            disk, part, expected = self.volume_fixture()
+            with patch.object(module,'disks',return_value=[disk]),patch.object(module,'identity',return_value=dict(expected,diskseq='new')):
+                with self.assertRaisesRegex(RuntimeError,'changé'):
+                    resolve_usb_volume(expected,volume_identity(part),'test','create')
+
+        def test_volume_raw_disk_with_new_partitions_rejected(self):
+            disk, part, expected = self.volume_fixture()
+            token=volume_identity(dict(disk,children=[]))
+            with patch.object(module,'current_disk',return_value=disk):
+                with self.assertRaisesRegex(RuntimeError,'partition'):
+                    resolve_usb_volume(expected,token,'test','create')
+
+        def test_volume_privileged_unmounted_and_swap_control(self):
+            disk,part,expected=self.volume_fixture()
+            config=dict(uid=1000,disk=expected,iso=str(self.src/'test.iso'),iso_identity=['source'],
+                        selected_volume=volume_identity(part),mode='create')
+            with patch.object(module,'current_disk',return_value=disk),patch.object(module,'source_not_on_target'), \
+                    patch.object(module,'source_identity',return_value=['source']),patch.object(pwd,'getpwuid',return_value=Mock(pw_name='test')), \
+                    patch.object(module,'no_active_swap') as swap:
+                self.assertEqual(ensure_selected(config),(disk,part,'test'))
+                swap.assert_called_once_with(disk)
+                swap.side_effect=RuntimeError('SWAP actif')
+                with self.assertRaisesRegex(RuntimeError,'SWAP'):
+                    ensure_selected(config)
 
         def test_gpt_efi_requis(self):
             with self.assertRaisesRegex(RuntimeError, 'GPT'):
@@ -5508,7 +5799,7 @@ if __name__ == '__main__':
             if len(entries) != 1:
                 fail('Selectionne un disque USB detecte par mahal --list-usb.')
             print(json.dumps(module.record_diagnostic(entries[0]['identity'], load_reports()), ensure_ascii=False, indent=2))
-        elif len(sys.argv) == 7 and sys.argv[1] == '--launch':
+        elif len(sys.argv) in (7, 8) and sys.argv[1] == '--launch':
             launch(*sys.argv[2:])
         elif len(sys.argv) == 3 and sys.argv[1] == '--eject':
             privileged_eject(sys.argv[2])
