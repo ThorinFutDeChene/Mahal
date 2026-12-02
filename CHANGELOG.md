@@ -1,3 +1,9 @@
+## 2.0.0-rc3-dev19
+
+- Protection batterie indépendante de GTK : arrêt préventif sous 10 % hors secteur, y compris les tâches en pause ; contrôle avant nouvelle tâche et préparation destructive, préparation GPT/FAT32 engagée menée jusqu'au checkpoint durable.
+- Synchronisation et démontage ciblés, état interrompu persistant, avertissement dans l'onglet et bilan, reprise explicite sans formatage si checkpoint valide. Pas d'éjection automatique pour faciliter la reprise. Seuil et alimentation visibles ; commande --power-status.
+- Arrêt ciblé des benchmarks, blocage du lancement APT sous le seuil. 22 tests supplémentaires (330 au total), recette matérielle requise.
+
 ## 2.0.0-rc3-dev18
 
 - Suppression du dialogue automatique de reprise au démarrage ; chaque interruption est présentée dans son onglet, même sans checkpoint exploitable.

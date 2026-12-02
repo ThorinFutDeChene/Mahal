@@ -1,5 +1,5 @@
 Package: mahal
-Version: 2.0.0~rc3~dev18
+Version: 2.0.0~rc3~dev19
 Section: utils
 Priority: optional
 Architecture: all
@@ -39,4 +39,6 @@ Description: Windows and SCCM USB creator with read-only USB diagnostics
  Small-file benchmark verifies 2000 individually synced files, records
  application latencies, and supports a prolonged 3 GiB sequential profile.
  Explicit per-tab recovery with linked attempts sharing one UI tab.
+ Battery-aware cooperative stop below 10 percent on battery power,
+ with synchronized writes, normal unmount and persistent recovery state.
  This is a development preview, not a general-purpose ISO writer.

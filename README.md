@@ -2,7 +2,7 @@
 
 Logiciel de Thorinux Systems pour Ubuntu, développé en Python 3 / GTK 3.
 
-**État : développement 2.0.0-rc3-dev18.** Reprise explicite depuis chaque onglet interrompu, sans proposition automatique au lancement ; une reprise réutilise le même onglet et archive la tentative précédente. Benchmark de 2 000 petits fichiers, latences applicatives et profil prolongé de 3 Gio. Sélection directe des volumes USB, sans recherche du dossier racine. Les annulations volontaires suivent le cycle des onglets terminés ; reprise explicite depuis Nouvelle tâche. Retrait sécurisé automatique après annulation volontaire et propre. Fermeture automatique des onglets terminés, refus de capacité en rouge et gras, tentative de retrait sécurisé après refus de capacité. Suivi individuel et graphique des E/S bloc conservés. Les deux tâches simultanées, priorités et contrôles de la DEV11 restent intégrés. La branche `main` reste réservée aux versions stables après validation.
+**État : développement 2.0.0-rc3-dev19.** Protection batterie : arrêt préventif sous 10 % hors secteur, synchronisation ciblée, démontage normal, conservation des points de reprise. Reprise explicite depuis chaque onglet interrompu, sans proposition automatique au lancement ; une reprise réutilise le même onglet et archive la tentative précédente. Benchmark de 2 000 petits fichiers, latences applicatives et profil prolongé de 3 Gio. Sélection directe des volumes USB, sans recherche du dossier racine. Les annulations volontaires suivent le cycle des onglets terminés ; reprise explicite depuis Nouvelle tâche. Retrait sécurisé automatique après annulation volontaire et propre. Fermeture automatique des onglets terminés, refus de capacité en rouge et gras, tentative de retrait sécurisé après refus de capacité. Suivi individuel et graphique des E/S bloc conservés. Les deux tâches simultanées, priorités et contrôles de la DEV11 restent intégrés. La branche `main` reste réservée aux versions stables après validation.
 
 ## Périmètre actuel
 
@@ -183,13 +183,20 @@ Les rapports, journaux et index sont enregistrés automatiquement dans `Document
 - Les tentatives précédentes sont regroupées uniquement à partir des liens explicites `previous_job` des enregistrements privilégiés, si le successeur possède un checkpoint exploitable ou a réussi. Ne jamais associer deux tâches indépendantes sur le modèle, le chemin du disque ou le nom de l'ISO. En cas de liens ambigus ou cycliques, conserver les onglets ; conserver également les anciens services actifs/indéterminés et les montages restant à nettoyer. Les anciennes annulations déjà reprises ne sont plus proposées dans le sélecteur d'annulations. Aucun effacement de données historiques, aucune modification du moteur de reprise ou de ses contrôles d'identité.
 - Recette : deux supports sauvegardés, deux créations interrompues, redémarrage sans dialogue de reprise ; reprendre chaque tâche explicitement, dans son onglet, et vérifier que les rapports de toutes les tentatives sont conservés. Répéter une interruption et vérifier que seule la tentative courante reste affichée. Tester également une reprise refusée, un checkpoint absent, une annulation, un ancien montage résiduel et la fermeture du graphique de la tentative précédente. Les tests unitaires ne remplacent pas cette recette GTK/USB.
 
+## Protection batterie (RC3-dev19)
+
+- Sous secteur détecté, le niveau de batterie ne bloque pas la création. Sur batterie, une charge strictement inférieure à 10 % bloque les nouveaux traitements et déclenche un arrêt coopératif de chaque création, reprise ou vérification, même en pause ou interface fermée. Les lectures proviennent de `/sys/class/power_supply` ; agrégation par énergie, à défaut charge, ou niveau déclaré le plus faible des batteries système détectées. Les mesures inconnues ne sont pas assimilées à zéro. Commande de contrôle sans sudo : `mahal --power-status`.
+- Chaque service contrôle l'alimentation à ses points de contrôle, avec un intervalle de lecture nominal d'une seconde. Une E/S bloquante ou une phase critique peut retarder l'arrêt. Avant partitionnement, vérifier immédiatement le seuil ; si la préparation GPT/FAT32 a déjà commencé, finir la préparation et la synchronisation de la partition et du disque identifié avant d'enregistrer le checkpoint et de traiter l'arrêt. Ne jamais reformater automatiquement une clé lors d'une reprise.
+- L'arrêt batterie est un état interrompu, distinct d'une annulation volontaire. Synchroniser les écritures du montage validé lorsque nécessaire, démonter normalement, préserver le checkpoint et les fichiers partiels, tracer la cause et le résultat dans le journal et le bilan. Laisser le support branché pour la reprise ; aucune autorisation de retrait sans éjection confirmée. Un échec de synchronisation ou démontage n'est pas annoncé comme propre. L'onglet reste disponible, même sans clé connectée ; après retour du secteur ou batterie redevenue suffisante, reprendre explicitement depuis l'onglet. Sans checkpoint sûr (par exemple arrêt avant la préparation), aucun formatage automatique ; relancer manuellement la préparation avec la confirmation habituelle. Les benchmarks s'interrompent avec leur nettoyage ciblé et doivent être relancés. Pas de nouvelle installation APT en dessous du seuil sur batterie ; ne pas interrompre APT en cours.
+- Mahal ne change pas les réglages d'énergie du système et ne demande pas l'extinction du PC. Une batterie défaillante, une mesure indisponible ou une coupure immédiate peut empêcher la finalisation. Les services lancés avant l'installation de la DEV19 utilisent leur ancienne version figée. Recette sur secteur/batterie et deux supports sauvegardés nécessaire ; ne pas provoquer de coupure réelle en pleine écriture sur un support important.
+
 ## Installation sur Ubuntu MATE
 
 Télécharger le paquet et `SHA256SUMS.txt` depuis la publication GitHub, vérifier les empreintes des fichiers téléchargés puis :
 
 ```sh
 sha256sum --check SHA256SUMS.txt
-sudo apt install ./mahal_2.0.0-rc3-dev18_all.deb
+sudo apt install ./mahal_2.0.0-rc3-dev19_all.deb
 mahal --version
 mahal --self-test
 ```
@@ -202,7 +209,7 @@ Lancer ensuite **Mahal** depuis le menu des applications ou avec `mahal` (sans s
 bash build.sh
 ```
 
-La construction exécute les 308 tests unitaires sur fichiers temporaires et simulations (161 moteur, superviseurs, retrait, mesures, capacité, nettoyage, parallélisme et cycle des onglets, 15 diagnostic, 26 mise à jour et parcours de démarrage, 17 ports USB, 35 benchmark, 22 rapports, 16 surveillance bloc/noyau, 16 progression et graphiques) avant de générer le paquet dans `dist/`. Aucun disque USB n'est utilisé par ces tests. Le paquet est indépendant de l'architecture CPU, mais le média produit est destiné au démarrage UEFI x86-64.
+La construction exécute les 330 tests unitaires sur fichiers temporaires et simulations (181 moteur, superviseurs, retrait, mesures, capacité, nettoyage, parallélisme et cycle des onglets, 15 diagnostic, 26 mise à jour et parcours de démarrage, 17 ports USB, 37 benchmark, 22 rapports, 16 surveillance bloc/noyau, 16 progression et graphiques) avant de générer le paquet dans `dist/`. Aucun disque USB n'est utilisé par ces tests. Le paquet est indépendant de l'architecture CPU, mais le média produit est destiné au démarrage UEFI x86-64.
 
 ## Implantation
 

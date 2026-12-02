@@ -519,6 +519,15 @@ def run_io(dfd, total, guard, cancelled, emit, *, force_buffered=False, chunk=CH
     return report
 
 
+def apply_battery_stop(report, reading):
+    if reading is None:
+        return
+    report['battery_stop'] = reading
+    if report['status'] == 'cancelled':
+        report['status'] = 'interrupted'
+        report['error'] = 'Batterie critique : benchmark arrêté sous 10 % hors secteur. Relancer le test sur secteur ; aucune reprise de benchmark.'
+
+
 def emit_json(event):
     print(json.dumps(event, ensure_ascii=False), flush=True)
 
@@ -538,6 +547,8 @@ def worker(engine, payload, selection):
     dfd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
     stop = False
     last = -1.0
+    power_monitor = engine.BatteryMonitor()
+    power_stop = None
 
     def on_signal(*_):
         nonlocal stop
@@ -547,7 +558,13 @@ def worker(engine, payload, selection):
     signal.signal(signal.SIGINT, on_signal)
 
     def cancelled():
-        nonlocal stop
+        nonlocal stop, power_stop
+        if not stop:
+            power_stop = power_monitor.poll()
+            if power_stop is not None:
+                stop = True
+                emit_json(dict(event='progress',phase='sync',bytes=0,total=total,mib_s=None,
+                               message='Batterie critique : arrêt du benchmark et nettoyage ciblé.'))
         # GUI closes the pipe on crash; EOF is cancellation, too. Never poll a terminal.
         if not stop and not os.isatty(0) and select.select([0], [], [], 0)[0]:
             os.read(0, 128)
@@ -567,6 +584,7 @@ def worker(engine, payload, selection):
         usb = engine.load_diagnostics().usb_details(engine.load_diagnostics().block_sysfs(disk['kname']))
         report = (run_small_files(dfd, guard, cancelled, emit) if kind == "small-files"
                   else run_io(dfd, total, guard, cancelled, emit))
+        apply_battery_stop(report, power_stop)
         report.update(schema=2, profile=kind, mahal_version=engine.VERSION, timestamp=dt.datetime.now(dt.timezone.utc).isoformat(),
                       disk=payload['disk'], volume=dict(path=path, uuid=node.get('uuid'),
                       partuuid=node.get('partuuid'), filesystem=guard.record['filesystem'],
@@ -601,7 +619,7 @@ def save_report(report, base=None):
 
 
 def summary(report):
-    lines = [f"Résultat : {dict(success='réussi', cancelled='annulé', error='échec').get(report['status'], report['status'])}",
+    lines = [f"Résultat : {dict(success='réussi', cancelled='annulé', interrupted='interrompu', error='échec').get(report['status'], report['status'])}",
              f"Taille : {report['bytes']/MIB:g} Mio"]
     if report.get('profile') == 'small-files':
         lines.append(f"Petits fichiers : {report['files_written']}/{report['files']} écrits ; {report['files_verified']}/{report['files']} vérifiés.")
@@ -843,6 +861,25 @@ def self_test():
         def run_small(self, cancelled=lambda: False, **kwargs):
             return run_io(self.fd, 8192, self.guard, cancelled, lambda *e: self.events.append(e),
                           chunk=4096, **kwargs)
+
+        def test_battery_benchmark_stop_records_reason_preserves_cleanup(self):
+            report=self.run_small(cancelled=lambda:True,force_buffered=True)
+            self.assertEqual(report['status'],'cancelled')
+            reading={'source':'battery','percent':9}
+            apply_battery_stop(report,reading)
+            self.assertEqual(report['status'],'interrupted')
+            self.assertEqual(report['battery_stop'],reading)
+            self.assertEqual(report['cleanup'],'not-created')
+            self.assertEqual(list(self.path.iterdir()),[])
+
+        def test_battery_benchmark_stop_during_writes(self):
+            # After the first completed write, stop and remove only the test file.
+            report=self.run_small(cancelled=lambda:bool(self.events),force_buffered=True)
+            self.assertEqual(report['status'],'cancelled')
+            apply_battery_stop(report,{'source':'battery','percent':9})
+            self.assertEqual(report['status'],'interrupted')
+            self.assertIn(report['cleanup'],('deleted','deleted-directory-sync-unavailable'))
+            self.assertEqual(list(self.path.iterdir()),[])
 
         def test_sizes(self):
             self.assertEqual(test_size(256), 256*MIB)

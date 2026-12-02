@@ -3,9 +3,9 @@
 **Éditeur :** Thorinux Systems  
 **Projet :** `ThorinFutDeChene/Mahal` (public, GPL-3.0-only)  
 **Révision :** 2 décembre 2026 — retour de recette n° 001 et exigences complémentaires  
-**Référence de développement :** `2.0.0-rc3-dev18` (lot préparé sur la base de la DEV17 publiée).
+**Référence de développement :** `2.0.0-rc3-dev19` (lot préparé sur la base de la DEV18 publiée).
 
-Ce document complète le cahier des charges existant et rassemble les chantiers de la conversation et du retour de recette n° 001. Les éléments marqués « à développer » ne sont pas inclus dans le lot DEV18. Les validations logicielles ne remplacent pas la recette matérielle.
+Ce document complète le cahier des charges existant et rassemble les chantiers de la conversation et du retour de recette n° 001. Les éléments marqués « à développer » ne sont pas inclus dans le lot DEV19. Les validations logicielles ne remplacent pas la recette matérielle.
 
 ## 1. Contraintes permanentes
 
@@ -224,8 +224,9 @@ Afficher dans l'interface et les rapports :
 | 2.0.0-rc3-dev15 | Fermeture des onglets annulés et reprise explicite | Publiée — recette matérielle requise |
 | 2.0.0-rc3-dev16 | Sélection directe des volumes USB | Publiée — recette matérielle requise |
 | 2.0.0-rc3-dev17 | Petits fichiers, latences, test prolongé | Publiée — recette matérielle requise |
-| 2.0.0-rc3-dev18 | Reprise individuelle sans dialogue de démarrage, regroupement des tentatives | Implémentation DEV — priorité 1 |
-| 2.0.0-rc3-dev19 | Comparatif par clé/port/FS/méthode | À développer — priorité 2 |
+| 2.0.0-rc3-dev18 | Reprise individuelle sans dialogue de démarrage, regroupement des tentatives | Publiée — recette matérielle requise |
+| 2.0.0-rc3-dev19 | Protection batterie et arrêt préventif persistant | Implémentation DEV — priorité 1 |
+| 2.0.0-rc3-dev20 | Comparatif par clé/port/FS/méthode | À développer — priorité 2 |
 | 2.0.0-rc3 | Recette consolidée des lots précédents | À valider |
 | 2.0.0-rc4 | F3 et historique avancé | À développer |
 | 2.0.0-rc5 | Refonte graphique, aide contextuelle ⓘ, logo, écran d'accueil, exports | À développer — priorité 2 |
@@ -292,7 +293,7 @@ La répartition des lots est une proposition et ne constitue pas un engagement d
 - Profil fixe de 2 000 fichiers : 500 par taille (4, 16, 64, 256 Kio). Données aléatoires, création exclusive dans un dossier dédié, fsync individuel et contrôle SHA-256. Débit, fichiers/s, latences applicatives de création/écriture/synchronisation, synchronisation seule et lecture/vérification (moyenne, P50, P95, P99, maximum et nombre de mesures). Les latences ne sont pas des latences matérielles pures. Lecture directe si possible, repli tamponné identifié, aucune erreur E/S masquée.
 - Profil facultatif 3 Gio, méthode séquentielle existante, sans dépasser la limite de taille d'un fichier FAT32. Contrôle d'espace avec réserve ; profil petits fichiers avec arrondi et marge estimés. Les tests ne certifient pas la capacité physique.
 - Préserver le sélecteur DEV16, le verrou exclusif, les contrôles d'identité du disque et du montage, la confirmation et la perte des privilèges avant écriture. Nettoyage d'un inventaire explicite de fichiers créés par le test, jamais récursif ni d'anciens résidus ; refus si montage/dossier/fichier modifié. En cas d'interruption brutale, conserver et signaler les résidus éventuels pour intervention manuelle.
-- Rapport automatique par profil dans Benchmarks, journal dans Journaux, index dans Historique, méthode et version Mahal, aucune sélection de destination. Comparatif graphique dans DEV19.
+- Rapport automatique par profil dans Benchmarks, journal dans Journaux, index dans Historique, méthode et version Mahal, aucune sélection de destination. Comparatif graphique dans DEV20.
 - Recette : profils séquentiels, petits fichiers et 3 Gio sur clé USB sauvegardée ; relever le mode de lecture, les latences et les débits, vérifier l'intégrité, le nettoyage et l'archivage ; simuler manque d'espace, annulation et déconnexion. Les 297 tests unitaires ne remplacent pas cette recette.
 
 
@@ -302,3 +303,11 @@ La répartition des lots est une proposition et ne constitue pas un engagement d
 - L'utilisateur sélectionne la tâche concernée puis « Reprendre cette tâche ». La confirmation explicite reste associée à ce clic, jamais imposée au démarrage. Maintenir les contrôles d'ISO, d'identité disque/partition, de mémoire et de réservation par disque. Une reprise conserve l'identifiant propre du nouveau service, mais réutilise l'onglet existant ; toutes les commandes doivent cibler cette nouvelle tentative. Fermer le graphique de l'ancienne tentative, réinitialiser les estimateurs, ne pas modifier les autres onglets.
 - Regrouper seulement les tentatives liées par `previous_job` dans les données privilégiées et dont le successeur a réussi ou possède un checkpoint valide. Les historiques, journaux et rapports restent distincts et conservés. Ne pas fusionner des tâches sur le seul modèle, le numéro de périphérique ou l'ISO. Si les liens sont ambigus, ou si un service est actif/indéterminé ou un montage résiduel nécessite un nettoyage, ne pas masquer l'onglet concerné. Ne plus proposer une ancienne annulation déjà reprise dans le sélecteur d'annulations.
 - Recette : interrompre deux créations sur des supports sauvegardés, relancer le programme sans proposition de reprise, retrouver les deux onglets puis reprendre chaque tâche indépendamment. Interrompre et reprendre de nouveau une tâche : une seule tentative de la chaîne doit rester affichée, sauf nettoyage nécessaire. Vérifier les commandes et le graphique du nouvel identifiant, l'archivage des anciennes tentatives, les refus de reprise et les états sans checkpoint. Les 308 tests automatisés ne constituent pas une recette GTK/USB réelle.
+
+
+## 20. Correction prioritaire — DEV19 : protection batterie
+
+- Secteur détecté : aucune restriction liée au pourcentage de batterie. Sur batterie, seuil strictement inférieur à 10 % : arrêt préventif de toutes les créations, reprises et vérifications ; blocage des nouveaux traitements. Surveillance autonome dans chaque service, également pendant les pauses manuelles ou mémoire et après fermeture de l'interface. Lecture sysfs environ une fois par seconde aux points sûrs ; mesure inconnue explicitement distincte de 0 %. Prise en compte de batteries multiples et exclusion des batteries périphériques identifiées.
+- Finir une préparation GPT/FAT32 déjà engagée, synchroniser la partition et le disque validés, enregistrer le checkpoint avant de traiter l'arrêt batterie. Avant toute préparation destructive, contrôle immédiat du seuil. Arrêt coopératif sans tuer le processus d'écriture. Synchroniser le montage en écriture de la tâche si applicable, démonter normalement, conserver les fichiers partiels et tous les rapports, journaux et checkpoints. Enregistrer cause, charge, heure, succès ou échec de la finalisation. Ne pas éjecter automatiquement lors d'un arrêt batterie : permettre la reprise sur la clé laissée branchée. Aucune autorisation de retrait sans confirmation UDisks2. Pas de vidage global des caches, de modification des paramètres d'énergie ni d'extinction forcée.
+- Après retour du secteur ou charge redevenue suffisante : reprise explicite depuis chaque onglet conservé, y compris après un arrêt complet de la machine. Pas de reformatage quand le checkpoint est valide ; les fichiers conformes sont conservés et les fichiers incomplets contrôlés puis réparés par le moteur de reprise. Si aucune préparation n'a été validée, ne jamais créer de faux checkpoint ; relancer manuellement avec confirmation explicite si nécessaire. L'interruption batterie est distincte d'une annulation volontaire. Une erreur de synchronisation ou démontage est signalée sans déclaration de réussite. Benchmark : arrêt et nettoyage ciblé, relance manuelle du test. Mise à jour : bloquer le démarrage de l'installation sous le seuil hors secteur ; ne pas interrompre APT déjà en cours.
+- Recette : seuil 10/9 %, secteur à 1 %, branchement du secteur pendant finalisation, arrêt d'une copie et d'une tâche mise en pause, deux clés en cours, fermeture de l'interface, arrêt du PC après finalisation et reprise des deux onglets. Tester mesures manquantes, défaillance de synchronisation ou démontage ; préserver les clés importantes. Une extinction brutale ou une E/S bloquée peut empêcher l'arrêt propre. Les 330 tests automatisés ne constituent pas une recette matérielle. Les services démarrés sur une version précédente restent inchangés.

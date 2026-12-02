@@ -1,7 +1,7 @@
-# Mahal 2.0.0-rc3-dev18 (préversion DEV)
+# Mahal 2.0.0-rc3-dev19 (préversion DEV)
 
-- Reprise uniquement à la demande dans l'onglet concerné : plus de dialogue de reprise au lancement, y compris après interruption de plusieurs clés.
-- Une reprise réutilise l'onglet précédent et réaffecte les commandes au nouveau service. Anciens rapports, journaux, checkpoints et identifiants conservés. Les montages résiduels et les chaînes ambiguës restent visibles.
-- 308 tests automatisés ; recette GTK/USB nécessaire. Aucun changement de copie, reprise privilégiée, éjection ou ordonnanceur.
+- Sur secteur, aucun blocage lié au niveau de batterie. Sur batterie sous 10 %, chaque service arrête proprement son traitement, synchronise et démonte le support ; points de reprise et rapports conservés. Une préparation GPT/FAT32 engagée est finalisée avant checkpoint et arrêt.
+- Chaque onglet interrompu reste accessible après extinction/redémarrage ; reprise explicite sans formatage si checkpoint valide. Pas d'éjection automatique pour l'arrêt batterie ; aucun retrait autorisé sans éjection confirmée. Les benchmarks s'arrêtent avec nettoyage ciblé.
+- 330 tests automatisés ; recette réelle batterie/GTK/USB requise. Une coupure immédiate ou une E/S bloquée peut empêcher la finalisation.
 
-Mettre à jour uniquement une fois toutes les tâches arrêtées. Ne pas rétrograder pendant une opération.
+Mettre à jour uniquement une fois toutes les tâches arrêtées. Les anciens services ne bénéficient pas de la protection jusqu'au lancement d'une nouvelle tentative DEV19.

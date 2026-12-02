@@ -288,7 +288,7 @@ def volume_label(src, files, iso):
     return label or fallback
 
 
-VERSION = '2.0.0-rc3-dev18'
+VERSION = '2.0.0-rc3-dev19'
 # Keep the original root-owned job store and global lock for RC1/RC2 compatibility.
 # Changing it would hide earlier checkpoints and permit concurrent legacy workers.
 BASE = Path('/var/lib/thorinux-cle-usb-v2')
@@ -312,6 +312,124 @@ stop_requested = False
 
 class Cancelled(RuntimeError):
     pass
+
+
+BATTERY_STOP_PERCENT = 10
+POWER_SUPPLY = Path('/sys/class/power_supply')
+
+
+def power_snapshot(root=None):
+    """Kernel system batteries only. Unknown readings never fabricate 0%.
+
+    Positive external online is authoritative; otherwise a known offline
+    source or discharging system battery indicates operation on battery.
+    Prefer combined energy, then charge; fall back to the lowest reported
+    capacity when packs cannot be aggregated in common units.
+    """
+    root = POWER_SUPPLY if root is None else Path(root)
+    def read(path, name):
+        return optional_text(path / name)
+    def number(path, name):
+        try:
+            value = int(read(path, name))
+            return value if value >= 0 else None
+        except (ValueError, TypeError):
+            return None
+    result = dict(source='unknown', percent=None, method=None, batteries=[],
+                  threshold_percent=BATTERY_STOP_PERCENT)
+    try:
+        supplies = sorted(root.iterdir())
+    except OSError:
+        return result
+    external = []
+    packs = []
+    for path in supplies:
+        kind, scope = read(path, 'type'), read(path, 'scope')
+        if scope == 'Device':
+            continue
+        if kind == 'Battery':
+            if read(path, 'present') == '0':
+                continue
+            # Some wireless peripherals expose a Battery with no scope.
+            if scope != 'System' and path.name.lower().startswith(('hid-', 'hid_', 'bluez', 'ps-controller')):
+                continue
+            cap = number(path, 'capacity')
+            cap = cap if cap is not None and cap <= 100 else None
+            packs.append(dict(name=path.name, status=read(path, 'status'), capacity=cap,
+                              energy_now=number(path, 'energy_now'), energy_full=number(path, 'energy_full'),
+                              charge_now=number(path, 'charge_now'), charge_full=number(path, 'charge_full')))
+        elif kind in ('Mains', 'USB', 'USB_DCP', 'USB_CDP', 'USB_ACA', 'USB_C',
+                      'USB_PD', 'USB_PD_DRP', 'USB_PD_PPS', 'Wireless', 'UPS', 'BrickID', 'Apple_Brick_ID'):
+            online = read(path, 'online')
+            if online in ('0','1'):
+                external.append(online == '1')
+    result['batteries'] = [dict(name=b['name'], status=b['status'], percent=b['capacity']) for b in packs]
+    if packs:
+        for prefix in ('energy','charge'):
+            if all(b[prefix+'_full'] is not None and b[prefix+'_full'] > 0 and
+                   b[prefix+'_now'] is not None and b[prefix+'_now'] <= b[prefix+'_full'] for b in packs):
+                result['percent'] = 100 * sum(b[prefix+'_now'] for b in packs) / sum(b[prefix+'_full'] for b in packs)
+                result['method'] = prefix
+                break
+        if result['percent'] is None:
+            known = [b['capacity'] for b in packs if b['capacity'] is not None]
+            if known:
+                result['percent'] = min(known)
+                result['method'] = 'lowest-reported-capacity'
+    if any(external):
+        result['source'] = 'ac'
+    elif not packs:
+        result['source'] = 'no-battery' if supplies else 'unknown'
+    elif any(b['status'] == 'Charging' for b in packs):
+        result['source'] = 'ac' if not external else 'unknown'
+    elif external or any(b['status'] == 'Discharging' for b in packs):
+        result['source'] = 'battery'
+    return result
+
+
+def battery_low(power):
+    return power.get('source') == 'battery' and power.get('percent') is not None and power['percent'] < BATTERY_STOP_PERCENT
+
+
+def power_text(power):
+    source = {'ac':'secteur', 'battery':'batterie', 'no-battery':'aucune batterie détectée',
+              'unknown':'alimentation indéterminée'}.get(power.get('source'),'alimentation indéterminée')
+    percent = power.get('percent')
+    return 'Alimentation : ' + source + (f' — {percent:.1f} %' if percent is not None else '')
+
+
+def require_safe_power():
+    reading = power_snapshot()
+    if battery_low(reading):
+        fail(power_text(reading) + ' : batterie sous 10 %. Branche le secteur avant de lancer ou reprendre une tâche.')
+    return reading
+
+
+class BatteryMonitor:
+    def __init__(self, sample=None, clock=None):
+        self.sample = sample or power_snapshot
+        self.clock = clock or time.monotonic
+        self.last = None
+        self.reading = None
+        self.triggered = None
+
+    def poll(self, force=False):
+        # Latch the stop, even if AC comes back while a safe stop is underway.
+        if self.triggered is not None:
+            return self.triggered
+        now = self.clock()
+        if force or self.last is None or now - self.last >= 1:
+            self.last = now
+            self.reading = self.sample()
+            if battery_low(self.reading):
+                self.triggered = dict(self.reading, detected_at=time.time())
+        return self.triggered
+
+
+class BatteryStop(RuntimeError):
+    def __init__(self, reading):
+        self.reading = reading
+        super().__init__('Batterie critique : arrêt préventif sous 10 %, hors secteur.')
 
 
 class CapacityInsufficient(RuntimeError):
@@ -792,6 +910,16 @@ def task_summary(state):
                   'Finalisation propre : ' + ('Confirmée' if cancellation.get('clean') is True else
                                              'Non confirmée' if cancellation.get('clean') is False else 'En cours'),
                   'Éventuels fichiers partiels et point de reprise conservés ; la création n’est pas déclarée réussie.']
+    battery_stop = state.get('battery_stop')
+    if battery_stop:
+        lines += ['', 'ARRÊT PRÉVENTIF BATTERIE', power_text(battery_stop),
+                  'Seuil : moins de 10 % hors secteur.',
+                  'Détection : ' + date(battery_stop.get('detected_at')),
+                  'Synchronisation de la destination : ' + val(battery_stop.get('sync_message')),
+                  'Durée de cette synchronisation : ' + duration(battery_stop.get('sync_seconds')),
+                  'Finalisation propre : ' + ('Confirmée' if battery_stop.get('clean') is True else
+                                             'Non confirmée' if battery_stop.get('clean') is False else 'En cours'),
+                  'Point de reprise et fichiers partiels conservés si disponibles ; aucun redémarrage automatique.']
     refusal = capacity_problem_text(state)
     if refusal:
         lines += ['', 'REFUS DE CAPACITÉ', refusal]
@@ -912,10 +1040,15 @@ class Guard:
         self.mount_check = None
         self.coordinated = False
         self.pause_flush = None
+        self.power_monitor = None
 
-    def cancel(self):
+    def cancel(self, *, check_power=True, force_power=False):
         if stop_requested or (self.job / 'cancel').exists():
             raise Cancelled('Annulation demandée ; les fichiers déjà écrits sont conservés.')
+        if check_power and self.power_monitor is not None:
+            reading = self.power_monitor.poll(force=force_power)
+            if reading is not None:
+                raise BatteryStop(reading)
 
     def check(self, flush=None, force=False):
         self.cancel()
@@ -1632,6 +1765,7 @@ def perform(job, config, report, guard):
         disk = current_disk(expected, user)
         if any(mounts(n) for n in walk(disk)):
             fail('Un volume USB a été remonté avant partitionnement.')
+        guard.cancel(force_power=True)  # last safe battery stop before the GPT/FAT32 transaction
         cmd('parted', '--script', '--align', 'optimal', dev, 'mklabel', 'gpt',
             'mkpart', 'ESP', 'fat32', '1MiB', '100%', 'set', '1', 'esp', 'on')
         cmd('partprobe', dev)
@@ -1652,7 +1786,9 @@ def perform(job, config, report, guard):
         if any(mounts(n) for n in walk(disk)):
             fail('Remontage automatique de la partition.')
         part = partition(disk)['path']
-        guard.cancel()
+        # Battery stop is deferred until the minimal GPT/FAT32 preparation and
+        # checkpoint are complete. Manual cancellation and SIGTERM still apply.
+        guard.cancel(check_power=False)
         metrics.switch('format')
         report.emit(1, 75, 'Formatage FAT32.', force=True)
         disk = current_disk(expected, user)
@@ -1690,6 +1826,19 @@ def perform(job, config, report, guard):
     if (p.get('label') or '').upper() != label.upper():
         fail('Étiquette inattendue après préparation de la clé.')
     metrics.metadata['filesystem'] = 'FAT32'
+    if mode == 'create':
+        # Complete minimal preparation durably before accepting a deferred
+        # battery stop. Never flush a device identified only by its path.
+        fresh_disk = current_disk(expected, user)
+        fresh_part = partition(fresh_disk, part)
+        if fresh_part.get('uuid') != part_uuid or fresh_part.get('partuuid') != p.get('partuuid') or any(mounts(n) for n in walk(fresh_disk)):
+            fail('Partition modifiée ou remontée avant synchronisation de la préparation.')
+        cmd('blockdev', '--flushbufs', part)
+        fresh_disk = current_disk(expected, user)
+        if any(mounts(n) for n in walk(fresh_disk)) or partition(fresh_disk, part).get('partuuid') != p.get('partuuid'):
+            fail('Partition modifiée ou remontée avant synchronisation GPT.')
+        cmd('blockdev', '--flushbufs', fresh_disk['path'])
+        device_check()
     cp['target'] = {'uuid': part_uuid, 'partuuid': p['partuuid'],
                     'label': label, 'path': part}
     checkpoint_save(job, cp, config['gid'])
@@ -1701,7 +1850,7 @@ def perform(job, config, report, guard):
         if not Path(part).exists() or os.stat(part).st_rdev != part_device:
             fail('La destination USB a été déconnectée.')
 
-    guard.cancel()
+    guard.cancel(force_power=True)
     if mode == 'verify':
         cmd('blockdev', '--flushbufs', part)
         disk = current_disk(expected, user)
@@ -2004,6 +2153,7 @@ def service_worker(job):
     report.begin_session(config)
     guard = Guard(job, report)
     guard.coordinated = bool(config.get('coordinated'))
+    guard.power_monitor = BatteryMonitor()
     global stop_requested
 
     def terminate(*_):
@@ -2015,6 +2165,7 @@ def service_worker(job):
     exporter = report_watcher(job, config)
     capacity_failure = None
     user_cancelled = False
+    battery_stop = None
     try:
         report.start_monitor(config)
         perform(job, config, report, guard)
@@ -2025,6 +2176,10 @@ def service_worker(job):
         user_cancelled = (job / 'cancel').exists() and not stop_requested
         status = 'cancelled' if user_cancelled else 'interrupted'
         message = str(exc) if user_cancelled else 'Service arrêté par un signal ; reprise possible si le point de contrôle existe.'
+    except BatteryStop as exc:
+        battery_stop = dict(exc.reading, clean=None, sync_status='pending')
+        report.state['battery_stop'] = battery_stop
+        status, message = 'interrupted', str(exc)
     except CapacityInsufficient as exc:
         capacity_failure = exc.detail
         report.state['capacity_failure'] = capacity_failure
@@ -2033,19 +2188,24 @@ def service_worker(job):
         status, message = 'error', str(exc)
     finally:
         if report.metrics:
-            if user_cancelled:
+            if user_cancelled or battery_stop is not None:
                 report.metrics.mark_pause()  # a paused writer is now finalizing
             report.metrics.switch('cleanup')
         sync_error = None
-        if user_cancelled:
+        if user_cancelled or battery_stop is not None:
             # perform() has unwound; file descriptors and WinPE child are closed.
             # The callback exists only while a validated RW target mount may be
             # present. Do not sync a guessed device, a stale path or the host FS.
             cancellation = {'clean': None, 'sync_status': 'pending',
                             'sync_seconds': None, 'sync_message': 'En cours.'}
-            report.state['cancellation'] = cancellation
+            if battery_stop is not None:
+                cancellation = battery_stop
+                cancellation.update(sync_seconds=None, sync_message='En cours.')
+            else:
+                report.state['cancellation'] = cancellation
             phase, percent = report.state.get('phase', 1), report.state.get('percent', 0)
-            report.emit(phase, percent, 'Annulation demandée : synchronisation et démontage en cours — ne retirez pas la clé USB.',
+            reason = ('BATTERIE CRITIQUE — ' + power_text(battery_stop) if battery_stop is not None else 'Annulation demandée')
+            report.emit(phase, percent, reason + ' : synchronisation et démontage en cours — ne retirez pas la clé USB.',
                         force=True, removal={'status': 'running'})
             if guard.pause_flush is not None:
                 started = time.monotonic()
@@ -2058,7 +2218,7 @@ def service_worker(job):
                 finally:
                     cancellation['sync_seconds'] = max(0.0, time.monotonic() - started)
             else:
-                cancellation.update(sync_status='not_needed', sync_message='Pas de montage en écriture de Mahal à synchroniser explicitement ; démontage et UDisks2 requis.')
+                cancellation.update(sync_status='not_needed', sync_message='Pas de montage en écriture de Mahal à synchroniser explicitement ; démontage normal requis.' + (' UDisks2 requis avant retrait.' if user_cancelled else ''))
             report.emit(phase, percent, cancellation['sync_message'], force=True, removal={'status': 'running'})
         errors = unmount_owned(job)
         report.state['cleanup_unmount_ok'] = not errors
@@ -2067,7 +2227,7 @@ def service_worker(job):
             message += ' Démontage incomplet : ' + '; '.join(errors)
         if sync_error is not None:
             status = 'error'
-            message += ' Synchronisation de l’annulation échouée : ' + sync_error
+            message += ' Synchronisation de l’arrêt échouée : ' + sync_error
         if user_cancelled:
             cancellation['clean'] = not errors and sync_error is None and not stop_requested
             if stop_requested and status == 'cancelled':
@@ -2075,7 +2235,16 @@ def service_worker(job):
                 message += ' Finalisation interrompue par un signal externe.'
             if cancellation['clean']:
                 message = 'Annulation propre terminée ; éventuels fichiers partiels et point de reprise conservés. Création non validée.'
+        if battery_stop is not None:
+            battery_stop['clean'] = not errors and sync_error is None and not stop_requested
+            battery_stop['finished_at'] = time.time()
+            if battery_stop['clean']:
+                message = 'Arrêt préventif batterie terminé ; clé démontée, données et checkpoint éventuel conservés. Branche le secteur puis reprends depuis cet onglet si un point de reprise est disponible.'
+            else:
+                message += ' Arrêt batterie non confirmé comme propre ; vérifier le journal avant reprise.'
         removal = {'status': 'not_confirmed', 'message': 'Finalisation non validée pour le retrait automatique ; utilisez le bouton d’éjection après contrôle.'}
+        if battery_stop is not None:
+            removal['message'] = 'Arrêt batterie : pas de mise hors service automatique. Laisse la clé branchée pour la reprise ou utilise l’éjection sécurisée après contrôle.'
         # Success (including a late cancel marker after all checks), explicit
         # capacity refusal, or clean voluntary cancellation. Generic failures,
         # sync failures and external interruptions must not route to PowerOff.
@@ -2317,6 +2486,7 @@ def tab_needs_attention(state, status, checkpoint, residual_mount=False):
     # Always keep a task whose mounts still need attention.
     return (residual_mount or state.get('cleanup_unmount_ok') is False or
             status == 'interrupted' or
+            (status == 'error' and bool(state.get('battery_stop'))) or
             (status == 'error' and not capacity_problem_text(state)
              and bool(recovery_mode(checkpoint))))
 
@@ -2641,6 +2811,7 @@ def launch_locked(config, previous_checkpoint=None):
     ident = uuid.uuid4().hex
     unit = 'thorinux-cle-usb-v2-' + ident + '.service'
     config['unit'] = unit
+    require_safe_power()
     disk, _, _ = ensure_selected(config)
     reservations = admit_task(config, disk)
     config['coordinated'] = True
@@ -2717,6 +2888,7 @@ def recover_latest(ident):
     gid = prepare_launch(uid)
     with (BASE / 'launch.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
+        require_safe_power()
         job = job_by_id(uid, ident)
         old = read_json(job / 'config.json')
         state = read_json(job / 'state.json')
@@ -2938,6 +3110,7 @@ def privileged_update(tag, channel, release_id, asset_id, sums_id):
         except BlockingIOError:
             fail('Une opération ou une mise à jour est déjà en cours.')
         ensure_idle()
+        require_safe_power()
         load_updates().install_release(tag, channel, int(release_id), int(asset_id), int(sums_id))
 
 
@@ -2960,6 +3133,7 @@ def privileged_benchmark(payload, size):
         except BlockingIOError:
             fail('Une opération ou une mise à jour Mahal est déjà en cours.')
         ensure_idle()
+        require_safe_power()
         # Pass only the read-only lock fd: even if this supervisor exits, the worker
         # retains the same locked file description until its cleanup has completed.
         argv = ['/usr/bin/setpriv', '--reuid=' + str(uid), '--regid=' + str(gid),
@@ -3662,6 +3836,8 @@ def gui_main(abnormal, log_event):
         error = None
         try:
             m = meminfo()
+            power = power_snapshot()
+            low_power = battery_low(power)
             psi = memory_pressure()
             psi_text = f'{psi:.2f} %' if psi is not None else 'non disponible'
             active = active_entries()
@@ -3688,7 +3864,8 @@ def gui_main(abnormal, log_event):
                 needs_cleanup = (state.get('cleanup_unmount_ok') is False or
                                  any(mount_entries(job/name, mount_table) for name in ('iso','usb')))
                 if needs_cleanup or (ident not in successors and
-                        (state.get('status') not in TERMINAL or state.get('status') == 'interrupted')):
+                        (state.get('status') not in TERMINAL or state.get('status') == 'interrupted' or
+                         (state.get('status') == 'error' and state.get('battery_stop')))):
                     jobs[ident] = job
             for ident in tuple(jobs):
                 if ident in successors:
@@ -3756,7 +3933,9 @@ def gui_main(abnormal, log_event):
                     # An interrupted task restored for recovery with no key
                     # connected remains available. A mount needing cleanup
                     # must not disappear, even if the device has gone away.
-                    protected = residual or s.get('cleanup_unmount_ok') is False or (data['restored'] and attention)
+                    protected = (residual or s.get('cleanup_unmount_ok') is False or
+                                 (data['restored'] and attention) or
+                                 (status in ('interrupted','error') and bool(s.get('battery_stop')) and job.name not in successors))
                     data['absence_since'], due = tab_close_after_absence(busy, status, present, data['absence_since'], time.monotonic(), protected=protected)
                     if due and not (manual_ejecting and manual_ejecting_for == job.name):
                         close_task_tab(job.name, s, status, removal)
@@ -3773,7 +3952,7 @@ def gui_main(abnormal, log_event):
                 data['tab'].set_text(f'{name} {gib(cap) if cap else ""} · {job.name[:6]} · {tag}' + (' ★' if pref==job.name and busy else ''))
                 text = s['message']
                 if status == 'interrupted':
-                    text += '\nService arrêté sans résultat final. ' + ('Reprise disponible dans cet onglet.' if recovery_mode(cp) else 'Aucun point de reprise sûr ; aucun formatage automatique.')
+                    text += ('\nArrêt préventif batterie. ' if s.get('battery_stop') else '\nService arrêté sans résultat final. ') + ('Reprise disponible dans cet onglet.' if recovery_mode(cp) else 'Aucun point de reprise sûr ; aucun formatage automatique.')
                 if job.name in successors:
                     text += '\nTentative remplacée ; cet onglet est conservé uniquement pour contrôle ou nettoyage.'
                 elif s.get('previous_job'):
@@ -3800,6 +3979,8 @@ def gui_main(abnormal, log_event):
                     b.set_fraction(value/100); b.set_text(f'{value} %')
                 data['info'].set_text(f'{s["iso"]} — {s["disk"]}\nÉtat : {status} / service {u}\n{text}\nJournal : {job / "operations.log"}')
                 warning = capacity_problem_text(s)
+                if s.get('battery_stop'):
+                    warning += ('\n' if warning else '') + 'BATTERIE CRITIQUE — arrêt préventif. ' + power_text(s['battery_stop'])
                 data['capacity_label'].set_markup(bold(warning, '#b00020') if warning else '')
                 data['capacity_label'].set_visible(bool(warning))
                 removal = manual_results.get(job.name)
@@ -3822,8 +4003,9 @@ def gui_main(abnormal, log_event):
             refresh_notices()
             mem.set_text(f'RAM disponible : {gib(m.get("MemAvailable", 0))} / {gib(m.get("MemTotal", 0))}  |  '
                          f'SWAP libre : {gib(m.get("SwapFree", 0))} / {gib(m.get("SwapTotal", 0))}\n'
-                         f'PSI (full avg10) : {psi_text} — tâches actives : {task_count}/{MAX_PARALLEL}')
-            can_start = task_count < MAX_PARALLEL and all_known and own_tasks and (not live or (psi is not None and psi < PSI_LIMIT and m.get('MemAvailable',0) >= MIN_RECOVER))
+                         f'PSI (full avg10) : {psi_text} — tâches actives : {task_count}/{MAX_PARALLEL}\n'
+                         + power_text(power) + (' — protection batterie active, branche le secteur.' if low_power else ''))
+            can_start = not low_power and task_count < MAX_PARALLEL and all_known and own_tasks and (not live or (psi is not None and psi < PSI_LIMIT and m.get('MemAvailable',0) >= MIN_RECOVER))
         except Exception as exc:
             error = str(exc)
             global_busy = True
@@ -3860,11 +4042,11 @@ def gui_main(abnormal, log_event):
             summary_button.set_sensitive(has_job and not launching and (ready or busy))
             diagnostics_button.set_sensitive(ready and not launching)
             ports_button.set_sensitive(ready and not global_busy and not launching)
-            benchmark_button.set_sensitive(ready and not global_busy and not launching)
+            benchmark_button.set_sensitive(ready and not global_busy and not launching and not low_power)
             update_idle = not global_busy and not launching and not error
             channel.set_sensitive(ready and not update_flow.checking and not launching)
             check_button.set_sensitive(ready and not update_flow.checking and not launching)
-            install_button.set_sensitive(ready and bool(update_candidate) and update_idle and not update_flow.checking)
+            install_button.set_sensitive(ready and bool(update_candidate) and update_idle and not update_flow.checking and not low_power)
         except Exception as exc:
             update_idle = False
             for b in (*buttons.values(), pause,cancel,clean,priority,eject_button,recover_button,install_button,benchmark_button,ports_button):
@@ -3909,7 +4091,7 @@ def gui_main(abnormal, log_event):
     def install_update(*_):
         nonlocal launching
         refresh()
-        if not update_idle or update_flow.checking or not update_candidate:
+        if not update_idle or update_flow.checking or not update_candidate or battery_low(power_snapshot()):
             update_flow.defer()
             refresh()
             return
@@ -3937,9 +4119,9 @@ def gui_main(abnormal, log_event):
             refresh()
             return
         refresh()
-        if not update_idle:
+        if not update_idle or battery_low(power_snapshot()):
             update_flow.decide(False)
-            update_info.set_text('Mise à jour disponible ; terminer la tâche USB avant installation.')
+            update_info.set_text('Mise à jour disponible ; terminer les tâches USB et vérifier l’alimentation avant installation.')
             refresh()
             return
         if not update_flow.decide(True):
@@ -4281,6 +4463,11 @@ def self_test():
             self.temp = tempfile.TemporaryDirectory(prefix='thorinux-v2-test-')
             self.addCleanup(self.temp.cleanup)
             self.root = Path(self.temp.name)
+            self.power_root = self.root / 'power-supply'
+            self.power_root.mkdir()
+            power_patch = patch.object(module, 'POWER_SUPPLY', self.power_root)
+            power_patch.start()
+            self.addCleanup(power_patch.stop)
             self.src = self.root / 'src'
             self.dst = self.root / 'dst'
             self.src.mkdir()
@@ -5817,6 +6004,8 @@ def self_test():
             def operation(job, cfg, report, guard):
                 self.assertTrue(guard.coordinated)
                 guard.pause_flush = flush if writable else None
+                if outcome == 'battery':
+                    raise BatteryStop(dict(source='battery', percent=9, detected_at=1234, threshold_percent=10))
                 if outcome == 'cancel':
                     raise Cancelled('Annulation demandée.')
                 if outcome == 'error':
@@ -5845,6 +6034,221 @@ def self_test():
                 code = service_worker(job)
             self.assertEqual(cp.read_text(), 'checkpoint preserved')
             return code, fake, remove, order
+
+        def power_supply(self, name, **values):
+            path = self.power_root / name
+            path.mkdir(exist_ok=True)
+            for k, v in values.items():
+                (path/k).write_text(str(v))
+            return path
+
+        def test_battery_on_ac_never_stops_even_at_one_percent(self):
+            self.power_supply('AC', type='Mains', online=1)
+            self.power_supply('BAT0', type='Battery', capacity=1, status='Charging')
+            result = power_snapshot()
+            self.assertEqual(result['source'], 'ac')
+            self.assertEqual(result['percent'], 1)
+            self.assertFalse(battery_low(result))
+            require_safe_power()
+
+        def test_battery_strict_threshold_and_admission(self):
+            self.power_supply('AC', type='Mains', online=0)
+            b = self.power_supply('BAT0', type='Battery', capacity=10, status='Discharging')
+            self.assertFalse(battery_low(power_snapshot()))
+            require_safe_power()
+            (b/'capacity').write_text('9')
+            self.assertTrue(battery_low(power_snapshot()))
+            with self.assertRaisesRegex(RuntimeError,'sous 10'):
+                require_safe_power()
+            (self.power_root/'AC'/'online').write_text('1')
+            self.assertFalse(battery_low(require_safe_power()))
+
+        def test_battery_usb_pd_is_external_power(self):
+            self.power_supply('USB-C', type='USB_PD', online=1, scope='System')
+            self.power_supply('BAT0', type='Battery', capacity=5, status='Discharging')
+            self.assertFalse(battery_low(power_snapshot()))
+            self.assertEqual(power_snapshot()['source'],'ac')
+
+        def test_battery_absent_desktop_and_unknown_not_zero(self):
+            self.assertIsNone(power_snapshot()['percent'])
+            self.assertFalse(battery_low(power_snapshot()))
+            self.power_supply('AC', type='Mains', online=1)
+            self.power_supply('BAT0', type='Battery', present=0, capacity=0)
+            self.assertIsNone(power_snapshot()['percent'])
+            self.assertFalse(battery_low(power_snapshot()))
+
+        def test_battery_ignores_peripheral_and_invalid_capacity(self):
+            self.power_supply('AC', type='Mains', online=0)
+            self.power_supply('hid-keyboard', type='Battery', capacity=1, status='Discharging')
+            self.power_supply('mouse', type='Battery', scope='Device', capacity=1)
+            self.power_supply('BAT0', type='Battery', capacity='malformed', status='Discharging')
+            result = power_snapshot()
+            self.assertEqual(result['source'],'battery')
+            self.assertIsNone(result['percent'])
+            self.assertFalse(battery_low(result))
+            self.assertEqual(len(result['batteries']),1)
+
+        def test_battery_aggregate_energy_not_average_percentages(self):
+            self.power_supply('AC', type='Mains', online=0)
+            self.power_supply('BAT0', type='Battery', capacity=2, energy_now=2, energy_full=100)
+            self.power_supply('BAT1', type='Battery', capacity=50, energy_now=50, energy_full=100)
+            result = power_snapshot()
+            self.assertEqual(result['percent'],26)
+            self.assertEqual(result['method'],'energy')
+            self.assertFalse(battery_low(result))
+            (self.power_root/'BAT1'/'energy_now').write_text('5')
+            self.assertEqual(power_snapshot()['percent'],3.5)
+            self.assertTrue(battery_low(power_snapshot()))
+
+        def test_battery_discharge_without_ac_attribute(self):
+            self.power_supply('BAT0', type='Battery', capacity=9, status='Discharging')
+            self.assertTrue(battery_low(power_snapshot()))
+            (self.power_root/'BAT0'/'status').write_text('Unknown')
+            self.assertFalse(battery_low(power_snapshot()))
+            (self.power_root/'BAT0'/'status').write_text('Charging')
+            self.assertEqual(power_snapshot()['source'],'ac')
+
+        def test_battery_conflicting_charge_signal_not_assumed_offline(self):
+            self.power_supply('AC', type='Mains', online=0)
+            self.power_supply('BAT0', type='Battery', capacity=9, status='Charging')
+            self.assertEqual(power_snapshot()['source'],'unknown')
+            self.assertFalse(battery_low(power_snapshot()))
+
+        def test_battery_monitor_polls_and_latches_after_ac_returns(self):
+            reading = {'source':'battery','percent':11}
+            now=[0.0]
+            sample=Mock(side_effect=lambda: dict(reading))
+            monitor=BatteryMonitor(sample, lambda: now[0])
+            self.assertIsNone(monitor.poll())
+            reading['percent']=9
+            now[0]=.5
+            self.assertIsNone(monitor.poll())
+            self.assertEqual(sample.call_count,1)
+            now[0]=1
+            self.assertEqual(monitor.poll()['percent'],9)
+            reading['source']='ac'
+            now[0]=2
+            self.assertEqual(monitor.poll()['source'],'battery')
+            self.assertEqual(sample.call_count,2)
+
+        def test_battery_each_worker_protected_including_memory_pause(self):
+            for name in ('first','second'):
+                job=self.root/name; job.mkdir()
+                guard=Guard(job, self.report)
+                guard.power_monitor=BatteryMonitor(lambda:{'source':'battery','percent':9})
+                with self.assertRaises(BatteryStop):
+                    guard.cancel()
+                # Pause loop calls cancel at each iteration, too.
+                guard.coordinated=True
+                with patch.object(module,'coordinated_reason',return_value='critical'):
+                    with self.assertRaises(BatteryStop):
+                        guard.check_coordinated(None)
+
+        def test_battery_transition_during_cooperative_memory_pause(self):
+            job=self.root/'paused'; job.mkdir()
+            now=[0.0]
+            guard=Guard(job,self.report)
+            guard.coordinated=True
+            guard.power_monitor=BatteryMonitor(lambda:{'source':'battery','percent':11 if now[0]==0 else 9},lambda:now[0])
+            flush=Mock()
+            with patch.object(module,'coordinated_reason',return_value='priority'), \
+                    patch.object(module,'acknowledge_pause'), patch.object(module,'current_cgroup_memory',return_value={}), \
+                    patch.object(module,'meminfo',return_value={'MemAvailable':2**30}), patch.object(module,'memory_pressure',return_value=0), \
+                    patch.object(time,'sleep',side_effect=lambda n:now.__setitem__(0,now[0]+n)):
+                with self.assertRaises(BatteryStop):
+                    guard.check_coordinated(flush)
+            flush.assert_called_once()
+            self.assertEqual(self.report.state['status'],'paused')
+            self.assertEqual(self.report.state['pause_reason'],'priority')
+
+        def test_battery_partial_copy_is_repaired_by_existing_resume(self):
+            job=self.root/'copy'; job.mkdir()
+            valid=self.put(self.dst,'SMS/valid.dat',b'valid')
+            mtime=valid.stat().st_mtime_ns
+            source=self.src/'SMS/partial.dat'
+            target=self.dst/'SMS/partial.dat'
+            guard=Guard(job,self.report)
+            guard.power_monitor=BatteryMonitor(lambda:{'source':'battery','percent':9})
+            with patch.object(module,'CHUNK',4):
+                with self.assertRaises(BatteryStop):
+                    copy_file(source,target,source.stat().st_size,guard,self.batch,lambda n:None)
+            self.assertEqual(target.read_bytes(),b'part')
+            self.copy(True)
+            self.verify()
+            self.assertEqual(target.read_bytes(),source.read_bytes())
+            self.assertEqual(valid.stat().st_mtime_ns,mtime)
+
+        def test_battery_critical_preparation_defers_only_battery_not_cancel(self):
+            job=self.root/'critical'; job.mkdir()
+            guard=Guard(job,self.report)
+            guard.power_monitor=BatteryMonitor(lambda:{'source':'battery','percent':9})
+            guard.cancel(check_power=False)
+            with self.assertRaises(BatteryStop):
+                guard.cancel()
+            (job/'cancel').touch()
+            with self.assertRaises(Cancelled):
+                guard.cancel(check_power=False)
+
+        def test_battery_service_flush_then_unmount_keeps_recovery_not_eject(self):
+            code,report,eject,order=self.cancellation_worker_fixture(outcome='battery',marker=False)
+            self.assertEqual(order,['sync','unmount'])
+            self.assertEqual(code,1)
+            eject.assert_not_called()
+            self.assertEqual(report.finish.call_args.args[0],'interrupted')
+            self.assertTrue(report.state['battery_stop']['clean'])
+            self.assertEqual(report.state['battery_stop']['sync_status'],'confirmed')
+            self.assertEqual(report.state['removal']['status'],'not_confirmed')
+            self.assertNotIn('cancellation',report.state)
+
+        def test_battery_stop_paused_worker_and_read_only_worker(self):
+            _,report,eject,order=self.cancellation_worker_fixture(outcome='battery',marker=False,paused=True,writable=False,phase=3)
+            self.assertEqual(order,['unmount'])
+            report.metrics.mark_pause.assert_called_once()
+            eject.assert_not_called()
+            self.assertTrue(report.state['battery_stop']['clean'])
+            self.assertEqual(report.state['battery_stop']['sync_status'],'not_needed')
+            self.assertEqual(report.finish.call_args.args[0],'interrupted')
+
+        def test_battery_failed_sync_not_clean(self):
+            _,report,eject,order=self.cancellation_worker_fixture(outcome='battery',marker=False,sync_error='E/S')
+            self.assertEqual(order,['sync','unmount'])
+            self.assertFalse(report.state['battery_stop']['clean'])
+            self.assertEqual(report.state['battery_stop']['sync_status'],'failed')
+            self.assertEqual(report.finish.call_args.args[0],'error')
+            eject.assert_not_called()
+
+        def test_battery_failed_unmount_not_clean(self):
+            _,report,eject,order=self.cancellation_worker_fixture(outcome='battery',marker=False,unmount_error='montage occupé')
+            self.assertEqual(order,['sync','unmount'])
+            self.assertFalse(report.state['battery_stop']['clean'])
+            self.assertEqual(report.finish.call_args.args[0],'error')
+            eject.assert_not_called()
+
+        def test_battery_sigterm_during_finalization_not_confirmed(self):
+            _,report,eject,order=self.cancellation_worker_fixture(outcome='battery',marker=False,signal_during_sync=True)
+            self.assertEqual(order,['sync','unmount'])
+            self.assertFalse(report.state['battery_stop']['clean'])
+            self.assertEqual(report.finish.call_args.args[0],'interrupted')
+            eject.assert_not_called()
+
+        def test_battery_summary_records_clean_stop_and_no_success(self):
+            m=SessionMetrics()
+            state={'status':'interrupted','metrics':m.snapshot(),'battery_stop':{
+                'source':'battery','percent':9,'detected_at':1234,'clean':True,'sync_message':'Synchronisation réussie.'}}
+            text=task_summary(state)
+            self.assertIn('ARRÊT PRÉVENTIF BATTERIE',text)
+            self.assertIn('9.0 %',text)
+            self.assertIn('Finalisation propre : Confirmée',text)
+            self.assertIn('État : interrupted',text)
+
+        def test_battery_tab_restored_after_power_cut(self):
+            state={'status':'interrupted','battery_stop':{'clean':True},'cleanup_unmount_ok':True}
+            cp={'target':{'uuid':'FAT','partuuid':'GPT'},'iso_sha256':'a'*64}
+            self.assertTrue(tab_needs_attention(state,'interrupted',cp))
+            self.assertEqual(recovery_mode(cp),'resume')
+            self.assertTrue(tab_visible(False,'interrupted',initial=True,hidden=False,attention=True))
+            self.assertTrue(tab_needs_attention(state,'interrupted',{}))
+            self.assertIsNone(recovery_mode({}))
 
         def test_cancel_clean_sync_unmount_eject_only_selected_disk(self):
             code, report, eject, order = self.cancellation_worker_fixture()
@@ -6033,6 +6437,8 @@ if __name__ == '__main__':
             privileged_update(*sys.argv[2:])
         elif sys.argv[1:] == ['--usb-ports']:
             print(json.dumps(load_ports().snapshot(), ensure_ascii=False, indent=2))
+        elif sys.argv[1:] == ['--power-status']:
+            print(json.dumps(power_snapshot(), ensure_ascii=False, indent=2))
         elif sys.argv[1:] == ['--list-usb']:
             print(json.dumps(load_diagnostics().discover(), ensure_ascii=False, indent=2))
         elif len(sys.argv) == 3 and sys.argv[1] == '--diagnostic-json':
