@@ -126,6 +126,7 @@ class Operation:
         self.report = folder / (self.name + '.txt')
         self.json = folder / (self.name + '.json')
         self.history = self.root / 'Historique' / (self.name + '.json')
+        self.io_log = self.root / 'Journaux' / (self.name + '_io.jsonl')
         self.lock = self.index / (self.ident + '.lock')
         self.initial = dict(schema=1, id=self.ident, name=self.name, kind=kind, model=model or 'USB', iso=iso or None,
                             started=self.started, status='queued', message='Opération préparée.',
@@ -159,6 +160,13 @@ class Operation:
             lines += ['', 'DÉTAILS', detail if isinstance(detail, str) else json.dumps(detail, ensure_ascii=False, indent=2)]
         elif record.get('detail') is not None:
             lines += ['', 'DÉTAILS', str(record['detail'])]
+        if record.get('engine') and isinstance(detail, dict):
+            if detail.get('io_monitor'):
+                lines += ['', detail['io_monitor']['text']]
+            if detail.get('io_error'):
+                lines += ['', 'Surveillance / export E/S : ' + str(detail['io_error'])]
+            if detail.get('io_journal'):
+                lines += ['Journal chronologique E/S : ' + detail['io_journal']]
         atomic_text(self.report, '\n'.join(lines) + '\n')
         if record.get('engine') and isinstance(detail, dict) and detail.get('source_journal'):
             atomic_text(self.log.with_name(self.log.stem + '_service.log'), detail['source_journal'])
@@ -166,6 +174,8 @@ class Operation:
         index_entry = {k: public.get(k) for k in ('id', 'kind', 'model', 'iso', 'started', 'updated', 'status', 'message')}
         index_entry.update(report=str(self.report.relative_to(self.root)), data=str(self.json.relative_to(self.root)),
                            journal=str(self.log.relative_to(self.root)))
+        if record.get('engine') and isinstance(detail,dict) and detail.get('io_journal'):
+            index_entry['io_journal'] = str(self.io_log.relative_to(self.root))
         atomic_text(self.history, json.dumps(index_entry, ensure_ascii=False, indent=2) + '\n')
         atomic_text(self.record, json.dumps(record, ensure_ascii=False, indent=2) + '\n')
 
@@ -223,6 +233,52 @@ def reconcile_user(root=None, index=None, alive=process_token):
     return errors
 
 
+def append_io_journal(source, op):
+    """Export only new complete lines of the protected append-only series.
+
+    Never root; serialize concurrent GUI and service exports. A partial write
+    after a crash can be repaired only if its bytes match the source. Never
+    truncate a longer or independently modified archive.
+    """
+    with op._locked(), source.open('rb') as src:
+        limit = os.fstat(src.fileno()).st_size
+        fd = os.open(op.io_log, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, 'r+b') as dst:
+            end = dst.seek(0, os.SEEK_END)
+            if end > limit:
+                raise ValueError('Journal E/S archivé plus long que la source ; conservé sans modification.')
+            if end:
+                start = max(0,end-65536)
+                dst.seek(start); src.seek(start)
+                tail = dst.read(end-start)
+                if tail != src.read(end-start):
+                    raise ValueError('Journal E/S archivé différent de la source ; conservé sans modification.')
+                if not tail.endswith(b'\n'):
+                    line_end = tail.rfind(b'\n')
+                    if line_end < 0 and start:
+                        raise ValueError('Fin du journal E/S non réparable automatiquement.')
+                    end = start + line_end + 1
+                    dst.truncate(end)
+            src.seek(end); dst.seek(end)
+            remaining = limit-end
+            pending = b''
+            while remaining:
+                chunk = src.read(min(65536,remaining))
+                if not chunk:
+                    break
+                remaining -= len(chunk)
+                data = pending + chunk
+                last = data.rfind(b'\n')
+                if last >= 0:
+                    dst.write(data[:last+1]); pending = data[last+1:]
+                else:
+                    pending = data
+                if len(pending)>65536:
+                    raise ValueError('Ligne E/S source excessivement longue.')
+            dst.flush(); os.fsync(dst.fileno())
+            return dst.tell()
+
+
 def engine_sync(job, *, root=None, index=None, unit_state=None):
     require_user()
     if not re.fullmatch(r'[0-9a-f]{32}', job.name):
@@ -249,7 +305,25 @@ def engine_sync(job, *, root=None, index=None, unit_state=None):
     except FileNotFoundError:
         original = ''
     detail = dict(state=s, source_journal=original)
-    key = f'{s["updated"]}:{status}:{len(original)}'
+    io_updated, io_size = None, None
+    try:
+        io = read_json(job / 'io-summary.json')
+        if io.get('schema') == 1 and isinstance(io.get('text'),str):
+            detail['io_monitor'] = io
+            io_updated = io.get('updated')
+    except FileNotFoundError:
+        pass
+    except (OSError,ValueError,TypeError,AttributeError) as exc:
+        detail['io_error'] = str(exc)
+    try:
+        if (job/'io-samples.jsonl').is_file():
+            io_size = append_io_journal(job/'io-samples.jsonl',op)
+            detail['io_journal'] = op.io_log.name
+    except (OSError,ValueError) as exc:
+        detail['io_error'] = str(exc)
+    if s.get('io_monitor_error'):
+        detail['io_error'] = str(s['io_monitor_error']) + (' ; '+detail['io_error'] if detail.get('io_error') else '')
+    key = f'{s["updated"]}:{status}:{len(original)}:{io_updated}:{io_size}:{detail.get("io_error")}'
     path = op.event(message, status, detail, engine=True, key=key, source_updated=s['updated'])
     return path, status
 
@@ -375,6 +449,41 @@ def self_test():
             raw = read_json(path.with_suffix('.json'))
             self.assertEqual(raw['detail']['state']['metrics']['elapsed_seconds'],12)
             self.assertEqual(raw['detail']['source_journal'],'historique\n')
+
+        def test_live_io_sidecar_and_archive(self):
+            job = Path(self.temp.name) / ('f'*32); job.mkdir()
+            atomic_text(job/'state.json',json.dumps(dict(mode='create',iso='ref.iso',started=10,updated=11,
+                status='running',message='Copie',unit='a',bilan='Bilan existant')))
+            atomic_text(job/'io-summary.json',json.dumps(dict(schema=1,updated=12,text='Mesure bloc 1')))
+            atomic_text(job/'io-samples.jsonl','{"sample":1}\n{"incomplete":')
+            path,_ = engine_sync(job,root=self.root,index=self.index)
+            io = next((self.root/'Journaux').glob('*_io.jsonl'))
+            self.assertEqual(io.read_text(),'{"sample":1}\n')
+            self.assertIn('Mesure bloc 1',path.read_text())
+            with (job/'io-samples.jsonl').open('a') as f: f.write('2}\n')
+            atomic_text(job/'io-summary.json',json.dumps(dict(schema=1,updated=13,text='Mesure bloc 2')))
+            engine_sync(job,root=self.root,index=self.index)
+            engine_sync(job,root=self.root,index=self.index)
+            self.assertEqual(io.read_text(),'{"sample":1}\n{"incomplete":2}\n')
+            self.assertIn('Mesure bloc 2',path.read_text())
+            self.assertEqual(read_json(path.with_suffix('.json'))['detail']['io_monitor']['updated'],13)
+
+        def test_io_export_partial_crash_repaired(self):
+            op=self.op()
+            source=Path(self.temp.name)/'source.jsonl'
+            atomic_text(source,'one\ntwo\n')
+            atomic_text(op.io_log,'one\ntw')
+            self.assertEqual(append_io_journal(source,op),8)
+            self.assertEqual(op.io_log.read_text(),'one\ntwo\n')
+
+        def test_io_export_modified_archive_not_overwritten(self):
+            op=self.op()
+            source=Path(self.temp.name)/'source.jsonl'
+            atomic_text(source,'one\ntwo\n')
+            atomic_text(op.io_log,'bad\n')
+            with self.assertRaisesRegex(ValueError,'différent'):
+                append_io_journal(source,op)
+            self.assertEqual(op.io_log.read_text(),'bad\n')
 
         def test_no_duplicates_engine(self):
             job = Path(self.temp.name) / ('b'*32); job.mkdir()

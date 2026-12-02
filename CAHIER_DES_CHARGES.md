@@ -100,6 +100,11 @@ Afficher dans l'interface et les rapports :
 - Résultat explicite, avertissements, erreurs, état de démontage et d'éjection, « Démarrage UEFI à tester » jusqu'à validation réelle. Une donnée indisponible ne doit pas être remplacée par une valeur zéro fictive.
 - Ne pas déduire les mesures officielles des seules valeurs arrondies dans les journaux.
 
+### Contrôle de capacité avant écriture (obligatoire)
+
+- Contrôler le contenu exact de l'ISO montée en lecture seule, pas uniquement la taille du conteneur ISO. Calculer et enregistrer capacité annoncée, taille ISO, volume logique, marge FAT/GPT et capacité requise estimée. Refuser avant partitionnement/formatage si insuffisante, puis contrôler l'espace libre réellement disponible après formatage et avant copie. Aucune certification de la capacité physique avant F3 ; une estimation conservatrice peut refuser un support très proche de sa limite.
+- RC3-dev9 : contrôle journalisé et enregistré dans le bilan, marge historique conservée et augmentée pour les grandes capacités ; test de non-régression simulant le refus avant toute commande destructive.
+
 ## 6. Surveillance USB intégrée — priorité 1
 
 Étendre le diagnostic existant à la création, à la reprise et à la vérification, indépendamment de la fenêtre graphique.
@@ -110,6 +115,7 @@ Afficher dans l'interface et les rapports :
 - Journaliser les événements noyau pertinents pour la période et le support : erreurs E/S, resets, déconnexions, événements xHCI et FAT32. Signaler les limites d'association et d'accès aux journaux.
 - Détecter l'inactivité prolongée et distinguer calcul, cache, pause, attente et synchronisation. Alerter sans tuer automatiquement une tâche pour un débit nul.
 - En l'absence de mesure fiable, afficher « mesure indisponible ». Ne modifier ni les paramètres natifs du noyau ni le SWAP.
+- RC3-dev9 : relevés bloc du disque entier à environ 1 s dans le service, contrôle `diskseq` avant/après, suivi journalctl filtré, séries JSONL exportées automatiquement et résumé dans le bilan. Sans identité démontrable ou après discontinuité, mesure indisponible ; couverture explicite. Les synchronisations et les pauses sont isolées lorsqu’elles sont échantillonnées ; les intervalles traversant les changements de phase ne sont pas attribués arbitrairement. Les graphiques et la validation physique restent à réaliser.
 
 ## 7. Intégrité — priorité 1
 
@@ -155,8 +161,8 @@ Afficher dans l'interface et les rapports :
 | 2.0.0-rc3-dev5 | Archivage automatique | Publiée (code constaté sur `dev`) |
 | 2.0.0-rc3-dev6 | Retrait sécurisé, intégrité documentée, archivage complémentaire | Publiée (code constaté sur `dev`) — recette matérielle requise |
 | 2.0.0-rc3-dev7 | Parcours de mise à jour au démarrage | Publiée — recette réelle requise |
-| 2.0.0-rc3-dev8 | Bilan final et chronométrage | Développé — priorité 1, recette réelle requise |
-| 2.0.0-rc3-dev9 | Surveillance bloc et noyau intégrée | À développer — priorité 1 |
+| 2.0.0-rc3-dev8 | Bilan final et chronométrage | Publiée — recette réelle requise |
+| 2.0.0-rc3-dev9 | Surveillance bloc et noyau intégrée, contrôle de capacité explicite | Développée — priorité 1, recette réelle requise |
 | 2.0.0-rc3-dev10 | Progression détaillée et graphique simple | À développer — priorité 2 |
 | 2.0.0-rc3-dev11 | Petits fichiers, latences, test prolongé | À développer — priorité 2 |
 | 2.0.0-rc3-dev12 | Comparatif par clé/port/FS/méthode | À développer — priorité 2 |

@@ -1,3 +1,10 @@
+## 2.0.0-rc3-dev9
+
+- Contrôle explicite de la capacité avant écriture : volume logique, marge FAT/GPT renforcée, refus avant formatage et espace libre réel après formatage.
+- Surveillance du disque USB entier dans le service indépendant : mesures bloc par seconde, débit, requêtes/s, latences, occupation, phases et pauses ; revalidation de l'identité et couverture explicite.
+- Suivi filtré du journal noyau, alertes informatives d'inactivité ; mesures et événements archivés automatiquement en JSONL, résumé TXT/JSON et accès au bilan.
+- 24 tests supplémentaires (187 au total). Aucun changement du moteur de copie, du cache global ou des paramètres noyau. Recette matérielle/GTK requise.
+
 ## 2.0.0-rc3-dev8
 
 - Bilan de création/reprise/vérification : identité, empreinte ISO, volumes exacts, chronométrage monotone par phase et temps des synchronisations inclus dans la copie.

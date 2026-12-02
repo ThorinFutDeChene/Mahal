@@ -161,6 +161,37 @@ def inventory(root, guard=None, tick=None):
     return directories, files
 
 
+def capacity_estimate(disk_bytes, dirs, files, iso_bytes):
+    """Conservative estimate, not a physical-capacity certification.
+
+    Keep the established 64 KiB per entry / 64 MiB allowance, and allow
+    for larger FAT tables and GPT on large disks. Actual allocation depends
+    on mkfs geometry; stage_copy also checks the mounted free space.
+    """
+    logical = sum(size for _, size in files)
+    # Worst case for two 32-bit FAT tables with 512-byte allocation units.
+    structures = max(64 * 2**20, ((disk_bytes + 511) // 512) * 8 + 4 * 2**20)
+    margin = (len(files) + len(dirs)) * 65536 + structures
+    required = logical + margin
+    return dict(iso_bytes=iso_bytes, logical_bytes=logical, disk_bytes=disk_bytes,
+                margin_bytes=margin, required_bytes=required, spare_bytes=disk_bytes-required,
+                sufficient=required <= disk_bytes,
+                method='Estimation prudente avant écriture : volume logique + 64 Kio par entrée + structures FAT/GPT ; capacité annoncée, non test F3.')
+
+
+def capacity_preflight(disk, dirs, files, iso_bytes, report):
+    c = capacity_estimate(disk['size'], dirs, files, iso_bytes)
+    report.metrics.metadata['capacity_preflight'] = c
+    report.emit(1, 21, f"Contrôle de capacité avant écriture : support {gib(c['disk_bytes'])} ; "
+                f"ISO {gib(c['iso_bytes'])} ; contenu {gib(c['logical_bytes'])} ; "
+                f"requis estimé {gib(c['required_bytes'])} (marge FAT/GPT {gib(c['margin_bytes'])}) ; "
+                + ('capacité suffisante selon estimation.' if c['sufficient'] else 'REFUS : capacité insuffisante, aucune écriture USB.'),
+                force=True)
+    if not c['sufficient']:
+        fail('Capacité USB insuffisante avant partitionnement / formatage (marge FAT/GPT comprise).')
+    return c
+
+
 def volume_label(src, files, iso):
     # ConfigMgr utilise les 11 premiers caractères de l'étiquette du média.
     label = None
@@ -179,7 +210,7 @@ def volume_label(src, files, iso):
     return label or fallback
 
 
-VERSION = '2.0.0-rc3-dev8'
+VERSION = '2.0.0-rc3-dev9'
 # Keep the original root-owned job store and global lock for RC1/RC2 compatibility.
 # Changing it would hide earlier checkpoints and permit concurrent legacy workers.
 BASE = Path('/var/lib/thorinux-cle-usb-v2')
@@ -423,6 +454,8 @@ class SessionMetrics:
                            divergent_files_observed=0, extra_entries_observed=0,
                            resume_missing_files=0, resume_divergent_files=0)
         self.sync_seconds = 0.0
+        self.sync_active = 0
+        self.final_sync_active = False
         self.final_sync_seconds = None
         self.final_sync_success = None
         self.sync_calls = self.sync_failures = 0
@@ -443,6 +476,7 @@ class SessionMetrics:
     def sync(self):
         start = self.clock()
         self.sync_calls += 1
+        self.sync_active += 1
         try:
             yield
         except BaseException:
@@ -450,6 +484,7 @@ class SessionMetrics:
             raise
         finally:
             self.sync_seconds += max(0.0, self.clock() - start)
+            self.sync_active -= 1
 
     def finish(self):
         if self.ended is None:
@@ -604,6 +639,16 @@ def task_summary(state):
              'Éjection : ' + val((state.get('removal') or {}).get('status')),
              'Méthode : ' + val(state.get('verification_method')), 'Démarrage UEFI / Secure Boot : à tester sur la cible.',
              'Dernier état : ' + val(state.get('message'))]
+    capacity = meta.get('capacity_preflight')
+    if capacity:
+        lines += ['', 'CONTRÔLE DE CAPACITÉ AVANT ÉCRITURE',
+                  'Capacité annoncée : ' + volume(capacity['disk_bytes']),
+                  'Contenu logique : ' + volume(capacity['logical_bytes']),
+                  'Marge FAT/GPT estimée : ' + volume(capacity['margin_bytes']),
+                  'Capacité requise estimée : ' + volume(capacity['required_bytes']),
+                  'Résultat : ' + ('Suffisante selon estimation' if capacity['sufficient'] else 'Insuffisante — refus avant écriture USB'),
+                  'Espace libre réel après formatage : ' + volume(meta.get('capacity_free_after_format_bytes')),
+                  capacity['method']]
     p = m['previous_attempts']
     if p['attempts']:
         lines += ['', 'REPRISE — CUMUL DES TENTATIVES MESURÉES (hors intervalle entre tentatives)',
@@ -630,6 +675,32 @@ class Reporter:
         self.last = 0.0
         self.last_log = None
         self.metrics = None
+        self.io_monitor = None
+
+    def start_monitor(self, config):
+        try:
+            self.io_monitor = load_io_monitor().Monitor(self.job, config['disk'], self.gid,
+                self.monitor_phase, self.metrics.started).start()
+        except Exception as exc:
+            self.state['io_monitor_error'] = str(exc)
+            print('Surveillance E/S indisponible : ' + str(exc), flush=True)
+
+    def monitor_phase(self):
+        phase = self.metrics.phase
+        if phase == 'copy':
+            if self.metrics.final_sync_active:
+                phase = 'sync_final'
+            elif self.metrics.sync_active:
+                phase = 'sync_periodic'
+        return phase, self.state.get('status') == 'paused'
+
+    def stop_monitor(self):
+        if self.io_monitor is not None:
+            try:
+                if not self.io_monitor.stop():
+                    self.state['io_monitor_error'] = 'Arrêt de la surveillance non confirmé ; derniers relevés disponibles.'
+            except Exception as exc:
+                self.state['io_monitor_error'] = str(exc)
 
     def begin_session(self, config):
         self.metrics = SessionMetrics()
@@ -961,6 +1032,7 @@ def stage_copy(src, dst, dirs, files, guard, report, batch, resume):
         show()
     report.emit(2, 99, 'Synchronisation finale des écritures…', force=True)
     before_sync = metrics.sync_seconds
+    metrics.final_sync_active = True
     try:
         batch.flush()
     except BaseException:
@@ -970,6 +1042,7 @@ def stage_copy(src, dst, dirs, files, guard, report, batch, resume):
         metrics.final_sync_success = True
     finally:
         metrics.final_sync_seconds = max(0.0, metrics.sync_seconds - before_sync)
+        metrics.final_sync_active = False
     metrics.switch('verification_prepare')
     report.emit(2, 100, f'Copie terminée : {copied} copiés, {retained} conservés ; {gib(written)} écrits.',
                 force=True, total=total, done=total, written=written, copied=copied, retained=retained)
@@ -1144,8 +1217,7 @@ def perform(job, config, report, guard):
     memory = meminfo()
     report.emit(1, 20, f'{len(files)} fichiers ; {gib(total)} de données ; SWAP total {gib(memory.get("SwapTotal", 0))}.',
                 force=True, total=total, files=len(files))
-    if total + (len(files)+len(dirs))*65536 + 64*2**20 > disk['size']:
-        fail('Capacité USB insuffisante (marge FAT32 comprise).')
+    capacity_preflight(disk, dirs, files, iso_size, report)
     label = volume_label(src, files, iso)
     boot = next(src / rel for rel, _ in files if rel.as_posix().casefold() == 'sources/boot.wim')
     metrics.switch('winpe')
@@ -1252,8 +1324,11 @@ def perform(job, config, report, guard):
     cmd('mount', '-o', ('ro' if mode == 'verify' else 'rw') + ',nosuid,nodev,noexec,umask=077', part, dst)
     mount_check()
     guard.mount_check = mount_check
-    if mode == 'create' and shutil.disk_usage(dst).free < total:
-        fail('Capacité FAT32 insuffisante après formatage.')
+    if mode == 'create':
+        free = shutil.disk_usage(dst).free
+        metrics.metadata['capacity_free_after_format_bytes'] = free
+        if free < total:
+            fail('Capacité FAT32 insuffisante après formatage.')
     report.emit(1, 100, f'Partition GPT / FAT32 prête ({label}).', force=True)
     if mode != 'verify':
         stage_copy(src, dst, dirs, files, guard, report, FlushBatch(dst, mount_check, metrics), mode == 'resume')
@@ -1544,6 +1619,7 @@ def service_worker(job):
     status, message = 'error', 'Traitement interrompu.'
     exporter = report_watcher(job, config)
     try:
+        report.start_monitor(config)
         perform(job, config, report, guard)
         status, message = 'success', 'Fichiers identiques à l’ISO ; clé démontée. Démarrage UEFI à tester sur la cible.'
     except Cancelled as exc:
@@ -1574,6 +1650,7 @@ def service_worker(job):
         report.state['removal'] = removal
         message += ' | ' + ('Éjection confirmée à la fin de cette tâche.' if removal['status'] == 'confirmed' else UNSAFE_REMOVE + ' ' + removal['message'])
         try:
+            report.stop_monitor()
             report.finish(status, message)
         finally:
             finish_report_watcher(exporter)
@@ -1624,6 +1701,9 @@ def launch_locked(config, previous_checkpoint=None):
     snapshot = job / 'worker.py'
     shutil.copyfile(Path(__file__).resolve(), snapshot)
     os.chmod(snapshot, 0o700)
+    # Telemetry belongs to the immutable task version, not a future installed module.
+    shutil.copyfile(Path(__file__).with_name('io_monitor.py'), job / 'io_monitor.py')
+    os.chmod(job / 'io_monitor.py', 0o600)
     report = Reporter(job, config)
     message = 'Demande de reprise de ' + config['previous_job'] if config.get('previous_job') else 'Demande de démarrage du service.'
     report.emit(1, 0, message, status='queued', force=True)
@@ -1758,6 +1838,21 @@ def control_locked(action, uid):
         status = recovery_status(old, state)
         reason = failure_detail(config['unit'], load_checkpoint(job)) if status == 'interrupted' else ''
         report.finish(status, old['message'] + ' | Montages de cette tâche nettoyés. ' + reason)
+
+
+def load_io_monitor():
+    import importlib.util
+    name = 'mahal_io_monitor'
+    if name not in sys.modules:
+        spec = importlib.util.spec_from_file_location(name, Path(__file__).with_name('io_monitor.py'))
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[name] = module
+        try:
+            spec.loader.exec_module(module)
+        except BaseException:
+            sys.modules.pop(name, None)
+            raise
+    return sys.modules[name]
 
 
 def load_reports():
@@ -2253,6 +2348,11 @@ def gui_main(abnormal, log_event):
             state = read_json(job / 'state.json')
             state['status'] = recovery_status(state, unit_state(state['unit']))
             text = task_summary(state)
+            io = load_io_monitor().read_summary(job)
+            if io:
+                text += '\n\n' + io['text']
+            elif state.get('io_monitor_error'):
+                text += '\n\nSurveillance E/S indisponible : ' + state['io_monitor_error']
         except Exception as exc:
             dialog('Bilan indisponible', str(exc), Gtk.MessageType.WARNING)
             return
@@ -2369,6 +2469,12 @@ def gui_main(abnormal, log_event):
                              f"vérification logique : {short_rate(m['verified_logical_bytes_per_second'])}.")
                     if m.get('ended') is None:
                         text += ' Mesures partielles (dernier état enregistré).'
+                if busy:
+                    io = load_io_monitor().read_summary(job)
+                    if io and not io.get('finished') and time.time() - io['updated'] < 8:
+                        text += '\n' + load_io_monitor().short_text(io)
+                    else:
+                        text += '\nE/S bloc : mesure indisponible (ou en attente du premier relevé).'
                 for b, value in zip(bars, s['bars']):
                     b.set_fraction(value / 100)
                     b.set_text(f'{value} %')
@@ -2830,6 +2936,56 @@ def self_test():
 
         def verify(self):
             stage_verify(self.src, self.dst, self.dirs, self.files, self.guard, self.report)
+
+        def test_capacity_estimate_uses_logical_content_and_margin(self):
+            c = capacity_estimate(8*2**30, [Path('d')], [(Path('d/f'), 3*2**30)], 2*2**30)
+            self.assertEqual(c['logical_bytes'], 3*2**30)
+            self.assertEqual(c['iso_bytes'], 2*2**30)
+            self.assertGreaterEqual(c['margin_bytes'], 64*2**20+2*65536)
+            self.assertTrue(c['sufficient'])
+
+        def test_capacity_refuses_before_write_and_reports(self):
+            disk = {'size': 2**30}
+            with self.assertRaisesRegex(RuntimeError,'Capacité USB insuffisante avant'):
+                capacity_preflight(disk, [], [(Path('f'),2**30)], 2**30, self.report)
+            self.assertFalse(self.report.metrics.metadata['capacity_preflight']['sufficient'])
+            self.assertIn('aucune écriture USB', self.report.events[-1]['message'])
+
+        def test_capacity_perform_stops_before_partition_and_mkfs(self):
+            iso = self.root / 'small.iso'
+            iso.write_bytes(b'ISO')
+            job = self.root / 'job'; job.mkdir()
+            cp, disk, part, _ = self.recovery_fixture()
+            disk['size'] = 2**30
+            config = {'mode':'create','disk':cp['disk'],'iso':str(iso),
+                      'iso_identity':source_identity(iso),'gid':os.getgid()}
+            with patch.object(module,'ensure_selected',return_value=(disk,part,'test')), \
+                    patch.object(module,'inventory',return_value=([],[(Path('file'),2**30)])), \
+                    patch.object(os,'fchown'), \
+                    patch.object(module,'cmd') as command, patch.object(module,'run_wim_verify') as wim:
+                with self.assertRaisesRegex(RuntimeError,'Capacité USB insuffisante avant'):
+                    perform(job,config,self.report,self.guard)
+                wim.assert_not_called()
+                self.assertEqual([call.args[0] for call in command.call_args_list],['mount'])
+                self.assertIn('loop,ro',command.call_args.args[2])
+
+        def test_monitor_labels_synchronisations_and_pauses(self):
+            reporter = Reporter(self.root, {'gid':os.getgid(),'unit':'test','mode':'create','iso':'test.iso','disk':{'path':'/dev/test'}})
+            reporter.metrics=SessionMetrics()
+            reporter.metrics.switch('copy')
+            self.assertEqual(reporter.monitor_phase(),('copy',False))
+            with reporter.metrics.sync():
+                self.assertEqual(reporter.monitor_phase(),('sync_periodic',False))
+            reporter.metrics.final_sync_active=True
+            self.assertEqual(reporter.monitor_phase(),('sync_final',False))
+            reporter.metrics.final_sync_active=False
+            reporter.state['status']='paused'
+            self.assertEqual(reporter.monitor_phase(),('copy',True))
+
+        def test_capacity_accounts_large_fat_tables(self):
+            c = capacity_estimate(2*2**40, [], [(Path('f'),1)], 1)
+            self.assertGreater(c['margin_bytes'],64*2**20)
+            self.assertGreater(c['spare_bytes'],0)
 
         def test_metrics_exact_create_and_verify(self):
             self.copy()
@@ -3594,7 +3750,8 @@ if __name__ == '__main__':
             ports_result = load_ports().self_test()
             benchmark_result = load_benchmark().self_test()
             reports_result = load_reports().self_test()
-            sys.exit(1 if engine_result or diagnostic_result or update_result or ports_result or benchmark_result or reports_result else 0)
+            monitor_result = load_io_monitor().self_test()
+            sys.exit(1 if engine_result or diagnostic_result or update_result or ports_result or benchmark_result or reports_result or monitor_result else 0)
         elif len(sys.argv) == 4 and sys.argv[1] == '--benchmark':
             sys.exit(privileged_benchmark(*sys.argv[2:]))
         elif len(sys.argv) == 5 and sys.argv[1] == '--benchmark-worker':

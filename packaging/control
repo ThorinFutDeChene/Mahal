@@ -1,5 +1,5 @@
 Package: mahal
-Version: 2.0.0~rc3~dev8
+Version: 2.0.0~rc3~dev9
 Section: utils
 Priority: optional
 Architecture: all
@@ -22,4 +22,5 @@ Description: Windows and SCCM USB creator with read-only USB diagnostics
  directory, with live progress and interrupted-operation reconciliation.
  Safe USB removal uses UDisks2 after identity and mount checks.
  Creation reports include measured phase durations and logical byte counts.
+ Live read-only USB block statistics and targeted kernel event monitoring.
  This is a development preview, not a general-purpose ISO writer.

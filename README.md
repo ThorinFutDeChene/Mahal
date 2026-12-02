@@ -2,7 +2,7 @@
 
 Logiciel de Thorinux Systems pour Ubuntu, développé en Python 3 / GTK 3.
 
-**État : développement 2.0.0-rc3-dev8.** Cette version ajoute un bilan technique par tâche avec compteurs exacts et durées monotones. Elle conserve le parcours de mise à jour, le retrait sécurisé UDisks2, l’archivage et les autres modules précédents. La branche `main` est réservée aux versions stables après validation.
+**État : développement 2.0.0-rc3-dev9.** Cette version ajoute la surveillance des E/S bloc et des événements noyau pendant les tâches et explicite le contrôle de capacité avant écriture. Elle conserve le bilan technique, le parcours de mise à jour, le retrait sécurisé UDisks2, l’archivage et les autres modules précédents. La branche `main` est réservée aux versions stables après validation.
 
 ## Périmètre actuel
 
@@ -103,7 +103,17 @@ Le cahier des charges V2 est documenté dans `CAHIER_DES_CHARGES.md`. Mahal cré
 - Compteurs d'octets acceptés en écriture (y compris les fichiers partiels, non preuve de persistance), fichiers intégralement copiés, conservés après contrôle SHA-256, vérifiés et volume logique conforme. Les lectures source et cible pendant la vérification finale sont comptées séparément. Les anomalies observées sont partielles lorsque le moteur s'arrête au premier défaut ; aucun changement de politique de copie ou de sécurité. Le débit logique de copie utilise la durée de la phase de copie avec ses synchronisations ; le débit logique de vérification utilise le volume conforme compté une seule fois, pas la somme des lectures source/cible. Ce ne sont pas des débits physiques USB.
 - Identification du support au lancement via lsblk/sysfs, SHA-256 et taille ISO, inventaire, noyau, BIOS si accessible, système de fichiers, vitesse négociée et avertissement de liaison lente. Les données manquantes sont indiquées comme indisponibles. L'intégrité, le démontage, l'éjection et l'amorçage restent distincts.
 - **Bilan de la tâche** : fenêtre consultable et copiable, résumé automatique à la fin de la tâche. Rapports TXT/JSON mis à jour avec les mesures et journal source séparé, sans choix de destination. Les tentatives précédentes liées par la reprise sont cumulées séparément, hors intervalle entre tentatives ; couverture partielle signalée pour les anciennes tâches ou mesures non terminées. Une tâche interrompue brutalement ne conserve que le dernier état persisté ; les anciens rapports sans mesures ne sont pas recalculés artificiellement.
-- Les mesures au niveau bloc, les événements noyau pendant la tâche et les graphiques en temps réel sont réservés aux lots suivants. Aucun changement de paramètres noyau, de cache global ou de SWAP.
+- Les graphiques en temps réel sont réservés au lot suivant. Aucun changement de paramètres noyau, de cache global ou de SWAP.
+
+## Surveillance bloc, noyau et capacité (RC3-dev9)
+
+- Avant toute écriture sur le support, le moteur monte l'ISO en lecture seule et recense ses fichiers : capacité annoncée, taille ISO, volume logique exact, estimation prudente des structures FAT/GPT et de l'arrondi d'allocation. La marge établie (64 Kio par entrée, au moins 64 Mio de structures) est conservée et renforcée pour les grandes capacités. L'insuffisance estimée arrête la tâche avant démontage USB, partitionnement et formatage. Le résultat est enregistré dans le bilan. L'espace réel est revérifié après formatage et avant copie ; l'estimation peut refuser un support presque plein qui aurait éventuellement suffi, et ne constitue pas un contrôle de capacité physique F3.
+- Le worker indépendant de la fenêtre relève environ chaque seconde le fichier `stat` du disque entier dans sysfs. L'identité (chemin sysfs, major:minor, taille et `diskseq`) est contrôlée avant et après lecture. Sans `diskseq` fiable, compteur valide ou identité confirmée, les mesures sont indisponibles, jamais des zéros artificiels. Après une coupure ou une remise à zéro, aucun delta n'est calculé à travers la discontinuité.
+- Débits de lecture/écriture au niveau bloc, requêtes/s, latences moyennes calculées à partir des temps cumulés, occupation estimée, profondeur moyenne, volumes cumulés, moyennes et maxima échantillonnés. Les intervalles chevauchant deux phases sont isolés, les pauses et synchronisations identifiées lorsqu'observées. Les mesures couvrent les E/S du disque entier, y compris d'autres processus, et ne prouvent pas la persistance dans la flash. Les unités des secteurs sont de 512 octets ([documentation Linux](https://docs.kernel.org/6.2/block/stat.html)).
+- Vitesse négociée lue dans sysfs, avertissement de liaison USB 2 ou inférieure (sans déduction abusive sur la capacité du connecteur). En copie ou vérification, un intervalle sans E/S achevées prolongé d'au moins 15 secondes déclenche une indication informative, jamais un arrêt automatique. Calcul, cache, requête en vol et attentes restent possibles.
+- Suivi `journalctl -k -b` depuis le début de la tâche ; les événements pertinents sont filtrés selon le nom bloc, le port USB, l'adresse SCSI ou le contrôleur partagé xHCI. L'association est indicative et la couverture non garantie, en particulier après perte d'identité ; la phase de réception est indiquée. Une déconnexion pendant l'éjection peut être normale. Aucun message filtré ne certifie l'absence de défaut.
+- Les relevés et événements sont conservés dans le journal système de tâche (`io-samples.jsonl` et `io-summary.json`) puis exportés sans privilèges dans `Documents/Mahal/Journaux/*_io.jsonl`, avec résumé TXT/JSON et lien dans l'historique. Le collecteur survit à la fermeture de l'interface tant que le service fonctionne. Un arrêt brutal laisse les derniers relevés persistés, sans reconstitution fictive ; aucune destination à choisir. Une panne de la télémétrie ne transforme pas à elle seule une création valide en échec.
+- Aucun formatage ou test supplémentaire n'est lancé par la surveillance. Aucun réglage natif du noyau, vidage global du cache ou changement de SWAP. Les courbes et l'ergonomie avancée restent le prochain chantier. Les essais sur support physique restent nécessaires.
 
 ## Installation sur Ubuntu MATE
 
@@ -111,7 +121,7 @@ Télécharger le paquet et `SHA256SUMS.txt` depuis la publication GitHub, vérif
 
 ```sh
 sha256sum --check SHA256SUMS.txt
-sudo apt install ./mahal_2.0.0-rc3-dev8_all.deb
+sudo apt install ./mahal_2.0.0-rc3-dev9_all.deb
 mahal --version
 mahal --self-test
 ```
@@ -124,7 +134,7 @@ Lancer ensuite **Mahal** depuis le menu des applications ou avec `mahal` (sans s
 bash build.sh
 ```
 
-La construction exécute les 163 tests unitaires sur fichiers temporaires et simulations (68 moteur, superviseurs, retrait et mesures, 15 diagnostic, 26 mise à jour et parcours de démarrage, 17 ports USB, 18 benchmark, 19 rapports) avant de générer le paquet dans `dist/`. Aucun disque USB n'est utilisé par ces tests. Le paquet est indépendant de l'architecture CPU, mais le média produit est destiné au démarrage UEFI x86-64.
+La construction exécute les 187 tests unitaires sur fichiers temporaires et simulations (73 moteur, superviseurs, retrait, mesures et capacité, 15 diagnostic, 26 mise à jour et parcours de démarrage, 17 ports USB, 18 benchmark, 22 rapports, 16 surveillance bloc/noyau) avant de générer le paquet dans `dist/`. Aucun disque USB n'est utilisé par ces tests. Le paquet est indépendant de l'architecture CPU, mais le média produit est destiné au démarrage UEFI x86-64.
 
 ## Implantation
 
@@ -132,6 +142,7 @@ La construction exécute les 163 tests unitaires sur fichiers temporaires et sim
 - `/opt/mahal/usb_diagnostics.py` : module de diagnostic en lecture seule.
 - `/opt/mahal/usb_ports.py` : test rapide et cartographie des ports.
 - `/opt/mahal/usb_benchmark.py` : benchmark séquentiel.
+- `/opt/mahal/io_monitor.py` : surveillance bloc/noyau, copiée dans le snapshot protégé de chaque nouvelle tâche.
 - `/opt/mahal/reports.py` : export automatique des rapports et journaux sans privilèges.
 - `/opt/mahal/updates.py` : vérification et installation des publications GitHub.
 - `$XDG_CONFIG_HOME/mahal/updates.json` (par défaut `~/.config/mahal/updates.json`) : canal de mises à jour.
