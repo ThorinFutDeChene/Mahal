@@ -1,0 +1,11 @@
+/dist/
+/build/
+__pycache__/
+*.py[cod]
+.venv/
+.env
+*.iso
+*.wim
+*.swm
+*.deb
+*.log
