@@ -24,7 +24,7 @@ FAT_MAX = 2**32 - 1
 CHUNK = 4 * 1024 * 1024
 COLUMNS = 'NAME,PATH,KNAME,TYPE,TRAN,MODEL,SERIAL,SIZE,FSTYPE,LABEL,UUID,MOUNTPOINTS,MAJ:MIN,RO,PTTYPE,PARTTYPE,PARTUUID'
 DEPS = ('pkexec', 'lsblk', 'mount', 'umount', 'parted', 'partprobe',
-        'udevadm', 'mkfs.fat', 'wimlib-imagex', 'blockdev', 'sync',
+        'udevadm', 'mkfs.fat', 'fsck.fat', 'wimlib-imagex', 'blockdev', 'sync',
         'systemd-run', 'systemctl', 'mountpoint')
 
 
@@ -309,7 +309,7 @@ def volume_label(src, files, iso):
     return label or fallback
 
 
-VERSION = '2.0.0-rc4-dev2'
+VERSION = '2.0.0-rc4-dev3'
 # Keep the original root-owned job store and global lock for RC1/RC2 compatibility.
 # Changing it would hide earlier checkpoints and permit concurrent legacy workers.
 BASE = Path('/var/lib/thorinux-cle-usb-v2')
@@ -682,6 +682,7 @@ class SessionMetrics:
               'inventory': 'Montage / inventaire ISO', 'winpe': 'Contrôle WinPE',
               'unmount_initial': 'Démontage initial', 'partition': 'Partitionnement GPT',
               'format': 'Formatage FAT32', 'mount': 'Contrôles / montage FAT32',
+              'fat_check': 'Contrôle structurel FAT32 sans écriture',
               'resume_check': 'Contrôle de reprise', 'copy_prepare': 'Plan de copie',
               'copy': 'Copie avec synchronisations', 'verification_prepare': 'Préparation vérification (démontage, purge, remontage RO)',
               'verify': 'Vérification SHA-256', 'unmount_final': 'Démontage final',
@@ -949,6 +950,18 @@ def task_summary(state):
                   'Finalisation propre : ' + ('Confirmée' if battery_stop.get('clean') is True else
                                              'Non confirmée' if battery_stop.get('clean') is False else 'En cours'),
                   'Point de reprise et fichiers partiels conservés si disponibles ; aucun redémarrage automatique.']
+    fat = state.get('fat_check')
+    if fat:
+        lines += ['', 'CONTRÔLE STRUCTUREL FAT32',
+                  'Méthode : ' + val(fat.get('method')),
+                  'Résultat : ' + val(fat.get('status')),
+                  'Code : ' + val(fat.get('returncode')),
+                  'Durée : ' + duration(fat.get('seconds')),
+                  val(fat.get('message')),
+                  'Journal protégé : ' + val(fat.get('log_name')),
+                  'Sortie du contrôle' + (' (extrait final)' if fat.get('output_truncated') else '') + ' :',
+                  val(fat.get('output_excerpt')),
+                  'Le contrôle structurel ne remplace jamais SHA-256.']
     refusal = capacity_problem_text(state)
     if refusal:
         lines += ['', 'REFUS DE CAPACITÉ', refusal]
@@ -1707,6 +1720,121 @@ def ensure_selected(config):
     return disk, selected[0], user
 
 
+def fat_check_log(path, limit=8192):
+    """Keep the complete protected log; export a bounded diagnostic excerpt."""
+    try:
+        with path.open('rb') as f:
+            size = os.fstat(f.fileno()).st_size
+            if size > limit:
+                f.seek(size - limit)
+            return f.read(limit).decode('utf-8', 'replace'), size, size > limit
+    except OSError:
+        return '', None, False
+
+
+def run_readonly_fat_check(part, expected, log_path, guard, gid, boundary):
+    """Run dosfstools without repair, on an unmounted, exclusively held partition.
+
+    The device is reopened read-only by fsck via the inherited descriptor.
+    Revalidate before and after the check. No global cache changes or writes.
+    """
+    fd = os.open(part['path'], os.O_RDONLY | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISBLK(st.st_mode) or f'{os.major(st.st_rdev)}:{os.minor(st.st_rdev)}' != part['maj:min']:
+            fail('Identité bloc FAT32 non confirmée.')
+        seq = expected.get('diskseq')
+        if not seq or int.from_bytes(fcntl.ioctl(fd, 0x80081280, b'\0' * 8), sys.byteorder) != int(seq):
+            fail('Instance du disque FAT32 non confirmée (BLKGETDISKSEQ).')
+        boundary()
+        guard.cancel(force_power=True)
+        with log_path.open('xb') as log:
+            os.fchown(log.fileno(), 0, gid)
+            os.fchmod(log.fileno(), 0o640)
+            proc = subprocess.Popen(['fsck.fat', '-n', '-v', f'/proc/self/fd/{fd}'],
+                                    pass_fds=(fd,), stdin=subprocess.DEVNULL,
+                                    stdout=log, stderr=subprocess.STDOUT,
+                                    env={**os.environ, 'LC_ALL': 'C'})
+            try:
+                while proc.poll() is None:
+                    stopped = False
+                    def pause_check():
+                        nonlocal stopped
+                        if proc.poll() is None:
+                            proc.send_signal(signal.SIGSTOP)
+                            stopped = True
+                    try:
+                        guard.check(pause_check)
+                    finally:
+                        if stopped and proc.poll() is None:
+                            proc.send_signal(signal.SIGCONT)
+                    time.sleep(.5)
+                guard.cancel(force_power=True)
+            except BaseException:
+                if proc.poll() is None:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait()
+                raise
+            finally:
+                log.flush()
+                os.fsync(log.fileno())
+        boundary()
+        return proc.returncode
+    finally:
+        os.close(fd)
+
+
+def fat_preflight(job, expected, user, selected, report, guard, gid):
+    """Fail closed before any RW mount; also check standalone verification."""
+    report.metrics.switch('fat_check')
+    log_path = job / 'fsck-fat.log'
+    started = time.monotonic()
+    result = dict(status='running', returncode=None, started_at=time.time(),
+                  method='fsck.fat -n -v, partition démontée, accès exclusif en lecture seule',
+                  partition=dict(selected), log_name=log_path.name)
+    report.emit(1, 80, 'Contrôle structurel FAT32 sans écriture en cours.', force=True,
+                fat_check=dict(result))
+
+    def boundary():
+        fresh_disk = destructive_boundary(expected, user, selected)
+        fresh_part = partition(fresh_disk, selected['path'])
+        if volume_identity(fresh_part) != selected or fresh_part.get('fstype') != 'vfat':
+            fail('La partition FAT32 a changé ; contrôle refusé.')
+        return fresh_part
+
+    def record(status, message):
+        excerpt, size, truncated = fat_check_log(log_path)
+        result.update(status=status, message=message, finished_at=time.time(),
+                      seconds=max(0.0, time.monotonic() - started),
+                      output_excerpt=excerpt, output_bytes=size, output_truncated=truncated)
+        report.emit(1, 80, message, force=True, fat_check=dict(result))
+
+    try:
+        part = boundary()
+        code = run_readonly_fat_check(part, expected, log_path, guard, gid, boundary)
+        result['returncode'] = code
+        boundary()  # after releasing the exclusive descriptor
+        guard.cancel(force_power=True)
+    except (Cancelled, BatteryStop):
+        record('interrupted', 'Contrôle FAT32 interrompu ; aucune reprise en écriture autorisée.')
+        raise
+    except Exception as exc:
+        record('unavailable', 'Contrôle FAT32 impossible : ' + str(exc) + ' ; aucune reprise en écriture autorisée.')
+        raise RuntimeError(result['message']) from exc
+    if code == 0:
+        record('clean', 'Contrôle structurel FAT32 réussi ; aucune anomalie détectée par fsck.fat. Les contenus restent à vérifier.')
+        return
+    if code == 1:
+        record('anomaly', 'Contrôle FAT32 non validé (code 1 : anomalie ou incohérence signalée). Reprise bloquée ; consulter le diagnostic. Aucun formatage ni réparation automatique.')
+    else:
+        record('unavailable', f'Contrôle FAT32 impossible ou non concluant (code {code}). Reprise bloquée ; aucune réparation automatique.')
+    fail(result['message'])
+
+
 def perform(job, config, report, guard):
     mode = config['mode']
     metrics = report.metrics
@@ -1877,6 +2005,9 @@ def perform(job, config, report, guard):
         if not Path(part).exists() or os.stat(part).st_rdev != part_device:
             fail('La destination USB a été déconnectée.')
 
+    if mode != 'create':
+        fat_preflight(job, expected, user, volume_identity(p), report, guard, config['gid'])
+        metrics.switch('mount')
     guard.cancel(force_power=True)
     if mode == 'verify':
         cmd('blockdev', '--flushbufs', part)
@@ -1884,6 +2015,10 @@ def perform(job, config, report, guard):
         fresh = partition(disk, part)
         if fresh.get('uuid') != part_uuid or fresh.get('partuuid') != cp['target']['partuuid'] or any(mounts(n) for n in walk(disk)):
             fail('La partition a changé ou a été remontée automatiquement.')
+    if mode != 'create':
+        disk = destructive_boundary(expected, user, volume_identity(p))
+        partition(disk, part)
+        guard.cancel(force_power=True)
     cmd('mount', '-o', ('ro' if mode == 'verify' else 'rw') + ',nosuid,nodev,noexec,umask=077', part, dst)
     mount_check()
     guard.mount_check = mount_check
@@ -6760,6 +6895,81 @@ def self_test():
             alias=self.dst/'alias.iso'; alias.symlink_to(iso)
             with self.assertRaisesRegex(RuntimeError,'arborescence'):
                 source_not_on_target(alias,disk)
+
+        def fat_preflight_fixture(self, code=0, error=None, late_change=False):
+            disk, part, expected = self.volume_fixture()
+            job = self.root / 'fat-job'; job.mkdir()
+            old = volume_identity(part)
+            calls = []
+            def run(node, identity, path, guard, gid, boundary):
+                calls.append((node, identity))
+                path.write_bytes(b'fsck simulated output\n')
+                if late_change:
+                    part['partuuid'] = 'changed'
+                if error is not None:
+                    raise error
+                return code
+            def boundary(identity, user, selected):
+                self.assertEqual(selected, old)
+                if volume_identity(part) != old:
+                    fail('partition changée')
+                return disk
+            with patch.object(module, 'destructive_boundary', side_effect=boundary), \
+                    patch.object(module, 'run_readonly_fat_check', side_effect=run):
+                if code == 0 and error is None and not late_change:
+                    fat_preflight(job, expected, 'test', old, self.report, self.guard, os.getgid())
+                else:
+                    with self.assertRaises((RuntimeError, Cancelled, BatteryStop)):
+                        fat_preflight(job, expected, 'test', old, self.report, self.guard, os.getgid())
+            self.assertEqual(len(calls), 1)
+            self.assertIn('fsck simulated output', self.report.state['fat_check']['output_excerpt'])
+            return self.report.state['fat_check']
+
+        def test_fat_preflight_clean(self):
+            result = self.fat_preflight_fixture()
+            self.assertEqual((result['status'], result['returncode']), ('clean', 0))
+
+        def test_fat_preflight_anomaly_blocks(self):
+            result = self.fat_preflight_fixture(1)
+            self.assertEqual((result['status'], result['returncode']), ('anomaly', 1))
+
+        def test_fat_preflight_usage_error_blocks(self):
+            result = self.fat_preflight_fixture(2)
+            self.assertEqual((result['status'], result['returncode']), ('unavailable', 2))
+
+        def test_fat_preflight_io_error_blocks(self):
+            result = self.fat_preflight_fixture(6)
+            self.assertEqual((result['status'], result['returncode']), ('unavailable', 6))
+
+        def test_fat_preflight_missing_tool_blocks(self):
+            result = self.fat_preflight_fixture(error=FileNotFoundError('fsck.fat'))
+            self.assertEqual(result['status'], 'unavailable')
+            self.assertIsNone(result['returncode'])
+
+        def test_fat_preflight_interruption_blocks(self):
+            result = self.fat_preflight_fixture(error=Cancelled('annulation'))
+            self.assertEqual(result['status'], 'interrupted')
+
+        def test_fat_preflight_changed_partition_blocks(self):
+            result = self.fat_preflight_fixture(late_change=True)
+            self.assertEqual(result['status'], 'unavailable')
+
+        def test_fat_preflight_initial_boundary_blocks_before_fsck(self):
+            disk, part, expected = self.volume_fixture()
+            with patch.object(module, 'destructive_boundary', side_effect=RuntimeError('volume remonté')), \
+                    patch.object(module, 'run_readonly_fat_check') as check:
+                with self.assertRaisesRegex(RuntimeError, 'volume remonté'):
+                    fat_preflight(self.root, expected, 'test', volume_identity(part), self.report, self.guard, os.getgid())
+                check.assert_not_called()
+            self.assertEqual(self.report.state['fat_check']['status'], 'unavailable')
+
+        def test_fat_check_log_excerpt_is_bounded(self):
+            path = self.root / 'large.log'; path.write_bytes(b'x' * 10000 + b'END')
+            excerpt, size, truncated = fat_check_log(path)
+            self.assertEqual(size, 10003)
+            self.assertTrue(truncated)
+            self.assertEqual(len(excerpt), 8192)
+            self.assertTrue(excerpt.endswith('END'))
 
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(Tests)
     return 0 if unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful() else 1

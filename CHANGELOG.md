@@ -1,3 +1,10 @@
+## 2.0.0-rc4-dev3
+
+- Contrôle FAT32 non destructif avant tout montage de reprise ou vérification : fsck.fat -n -v, partition démontée, accès exclusif en lecture seule, revalidation d’identité et protection batterie/annulation.
+- Refus sur anomalie, contrôle impossible ou interruption. Aucun formatage, réparation ou changement global de cache. Journal complet dans le service, résultat/code/extrait borné dans le bilan et les rapports existants.
+- 9 tests supplémentaires prévus (411 au total si la suite précédente est inchangée) ; recette physique, GTK et Polkit à réaliser. Le contrôle structurel ne valide pas les contenus.
+- Cahier des charges complété par les corrections génériques issues de la recette DEV16, sans publier de données client.
+
 ## 2.0.0-rc4-dev2
 
 - Contrôle destructif exhaustif du disque entier, distinct de F3 : sélection du disque démonté, saisie EFFACER, verrou exclusif, descripteur bloc O_DIRECT et identité BLKGETDISKSEQ, abandon des privilèges avant I/O.

@@ -273,3 +273,13 @@ Le superviseur utilise le verrou système existant, contrôle l'alimentation, pu
 Le résultat conserve les octets écrits, relus, conformes et divergents, les durées, le premier secteur divergent, l'état de synchronisation et la méthode. Il ne prétend pas déterminer la capacité utilisable contiguë à partir du nombre d'octets conformes ni certifier la rétention après débranchement. Les paramètres du motif sont archivés dans le rapport final pour une future vérification en lecture seule après reconnexion. Rapports automatiques dans Documents/Mahal/Rapports, journal dans Journaux, catégorie distincte dans le comparatif (hors classement de débits). L'annulation, la perte de la fenêtre ou la batterie sous 10 % hors secteur déclenchent un arrêt coopératif et une tentative de synchronisation ; une I/O bloquée peut retarder l'arrêt. Un arrêt brutal peut empêcher la finalisation et le contenu initial n'est jamais restauré. Aucune reprise automatique. Éjection via le bouton dédié et les contrôles UDisks2 existants. Repartitionner et reformater la clé explicitement pour une prochaine utilisation.
 
 F3 (`f3write` / `f3read`) reste disponible pour un volume vide. Le contrôle intégral de cette DEV n'appelle pas `f3probe` : ce dernier est un sondage rapide, tandis que le nouveau mode couvre chaque adresse logique. Voir https://github.com/AltraMayor/f3/blob/master/doc/usage.rst. Les tests de ce paquet sont des simulations et des I/O sur fichiers ordinaires ; la recette physique et GTK demeure nécessaire.
+
+
+## RC4-dev3 — Contrôle FAT32 avant reprise
+
+- Contrôle structurel non destructif avant montage de reprise/vérification, avec `fsck.fat -n -v` sur la partition démontée et revalidation d’identité.
+- Refus si anomalie, contrôle impossible ou interruption ; aucune réparation ou reformatage automatique. Résultat, code, durée et extrait du journal dans les rapports.
+- Tests automatisés sur simulations et image temporaire ; recette matérielle USB, GTK et Polkit indispensable. Le SHA-256 des fichiers reste obligatoire.
+- La vérification après reconnexion de RC4-dev2 est conservée au programme. Les autres corrections de recette restent à réaliser.
+
+Installer via la mise à jour DEV après la fin des tâches en cours.
