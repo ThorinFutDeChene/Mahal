@@ -1,3 +1,9 @@
+## 2.0.0-rc4-dev4
+
+- Qualification des divergences SHA-256 : seconde lecture source/cible, démontage/purge ciblée/remontage RO de la cible, empreintes et tailles lues, classification stable/instable/transitoire/E/S et journalisation durable du premier écart.
+- Reprise : contrôle et plan en RO avant remontage RW, arrêt avant écriture sur anomalie non résolue ou limite de 16 divergences ; reprise liée en vérification RO après inhibition. Correction des divergences stables seulement dans le parcours de reprise explicitement demandé. Pas de réparation FAT32 ou formatage automatique.
+- Bilan d'intégrité explicite et volume non validé. Vérification finale intégrale obligatoire ; inventaire exhaustif en cas d'échec et réparation dédiée reportés au prochain lot. 11 nouveaux tests attendus, recette USB/GTK/Polkit nécessaire.
+
 ## 2.0.0-rc4-dev3
 
 - Contrôle FAT32 non destructif avant tout montage de reprise ou vérification : fsck.fat -n -v, partition démontée, accès exclusif en lecture seule, revalidation d’identité et protection batterie/annulation.

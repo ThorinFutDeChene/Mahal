@@ -309,7 +309,7 @@ def volume_label(src, files, iso):
     return label or fallback
 
 
-VERSION = '2.0.0-rc4-dev3'
+VERSION = '2.0.0-rc4-dev4'
 # Keep the original root-owned job store and global lock for RC1/RC2 compatibility.
 # Changing it would hide earlier checkpoints and permit concurrent legacy workers.
 BASE = Path('/var/lib/thorinux-cle-usb-v2')
@@ -950,6 +950,26 @@ def task_summary(state):
                   'Finalisation propre : ' + ('Confirmée' if battery_stop.get('clean') is True else
                                              'Non confirmée' if battery_stop.get('clean') is False else 'En cours'),
                   'Point de reprise et fichiers partiels conservés si disponibles ; aucun redémarrage automatique.']
+    incidents = state.get('hash_incidents') or []
+    if incidents:
+        lines += ['', 'DIAGNOSTIC DES LECTURES SHA-256',
+                  'Octets relus pour confirmation : ' + volume(c.get('hash_diagnostic_bytes', 0)),
+                  'Écriture interdite pour cette tentative : ' + ('Oui' if state.get('write_inhibited') else 'Non'),
+                  'Les événements noyau sont disponibles dans le journal E/S horodaté ; cause matérielle non isolée.']
+        for item in incidents:
+            lines += ['', item['path'] + ' | ' + item['phase'] + ' | ' + val(item.get('classification')),
+                      'Taille attendue : ' + volume(item['expected_bytes']),
+                      'Méthode : ' + item['method'], val(item.get('message'))]
+            for attempt in item['attempts']:
+                lines += ['  Lecture ' + str(attempt['number']) + ' — ' + date(attempt['timestamp']),
+                          '    SHA-256 source : ' + val(attempt['source_sha256']) + ' | lus : ' + volume(attempt['source_bytes_read']),
+                          '    SHA-256 cible : ' + val(attempt['target_sha256']) + ' | lus : ' + volume(attempt['target_bytes_read'])]
+                if attempt.get('error'):
+                    lines += ['    Erreur ' + val(attempt.get('error_side')) + ' (errno ' + val(attempt.get('errno')) + ') : ' + attempt['error']]
+    if state.get('integrity') in ('échec — vérification incomplète', 'vérification incomplète') and meta.get('file_count') is not None:
+        lines += ['', 'VÉRIFICATION FINALE NON ACHEVÉE',
+                  'Fichiers non validés (y compris anomalies et non contrôlés) : ' + str(max(0, meta['file_count'] - c['verified_files'])),
+                  'Volume non validé : ' + volume(max(0, meta['logical_bytes'] - c['verified_bytes']))]
     fat = state.get('fat_check')
     if fat:
         lines += ['', 'CONTRÔLE STRUCTUREL FAT32',
@@ -1225,6 +1245,10 @@ class FlushBatch:
             self.flush()
 
 
+class DigestLengthError(RuntimeError):
+    pass
+
+
 def digest_file(path, size, guard, tick=None, read_count=None):
     h = hashlib.sha256()
     done = dropped = 0
@@ -1243,7 +1267,7 @@ def digest_file(path, size, guard, tick=None, read_count=None):
                 tick(len(data))
         advise(f)
     if done != size:
-        fail(f'Taille incohérente : {path.name} ({done} au lieu de {size})')
+        raise DigestLengthError(f'Taille incohérente : {path.name} ({done} au lieu de {size})')
     return h.digest()
 
 
@@ -1320,7 +1344,106 @@ def check_tree(dst, dirs, files, require_all, guard=None, metrics=None):
         fail(f'Entrées manquantes : {", ".join(missing[:5])} ({len(missing)})')
 
 
-def stage_copy(src, dst, dirs, files, guard, report, batch, resume):
+HASH_INCIDENT_LIMIT = 16
+HASH_DIAGNOSTIC_METHOD = ('Cible : démontage normal, purge ciblée des buffers bloc, remontage RO ; '
+                          'source ISO : relecture du fichier, fadvise DONTNEED best-effort. '
+                          'Lecture tamponnée ; caches internes/loop non garantis.')
+
+
+def compare_file_hashes(src, dst, rel, size, guard, report, *, phase, recheck=None,
+                        tick=None, read_source=None, read_target=None):
+    """One normal comparison; at most one diagnostic retry on a mismatch.
+
+    False means a stable mismatch only. Any uncertainty raises and prohibits
+    writing during this attempt. Real services supply the RO reopen callback.
+    """
+    item = {'path': rel.as_posix(), 'expected_bytes': size,
+            'phase': 'resume_check' if phase == 2 else 'verify',
+            'started_at': time.time(), 'attempts': [],
+            'method': HASH_DIAGNOSTIC_METHOD if recheck is not None else 'Test fichiers ordinaires sans remontage'}
+    incidents = report.state.setdefault('hash_incidents', [])
+
+    def record(kind, message, inhibit=True):
+        item.update(classification=kind, message=message, updated_at=time.time())
+        if not any(x is item for x in incidents):
+            incidents.append(item)
+        report.state['write_inhibited'] = inhibit
+        report.state['integrity'] = 'échec — vérification incomplète'
+        report.emit(phase, report.state.get('percent', 0), message, force=True)
+
+    def sample(retry=False):
+        attempt = {'number': len(item['attempts']) + 1, 'timestamp': time.time(),
+                   'source_sha256': None, 'target_sha256': None,
+                   'source_bytes_read': 0, 'target_bytes_read': 0}
+        item['attempts'].append(attempt)
+        for side, root, callback in (('source', src, read_source), ('target', dst, read_target)):
+            def count(n):
+                attempt[side + '_bytes_read'] += n
+                if callback is not None:
+                    callback(n)
+                if retry:
+                    counts = report.metrics.counts
+                    counts['hash_diagnostic_bytes'] = counts.get('hash_diagnostic_bytes', 0) + n
+            try:
+                attempt[side + '_sha256'] = digest_file(root / rel, size, guard,
+                    None if retry else tick, count).hex()
+            except (OSError, DigestLengthError) as exc:
+                attempt.update(error_side=side, errno=getattr(exc, 'errno', None), error=str(exc))
+                kind = 'read_error' if isinstance(exc, OSError) else 'length_changed'
+                label = 'source' if side == 'source' else 'cible'
+                message = f'Erreur de lecture/contrôle {label} : {rel} : {exc}. Écriture interdite ; diagnostic croisé conseillé.'
+                record(kind, message)
+                raise RuntimeError(message) from exc
+        return attempt['source_sha256'], attempt['target_sha256']
+
+    # Limit only applies once a defect is observed; conforming files are cheap.
+    first = sample()
+    if first[0] == first[1]:
+        return True
+    counter = 'resume_divergent_files' if phase == 2 else 'divergent_files_observed'
+    report.metrics.counts[counter] += 1
+    record('pending', f'Empreinte SHA-256 différente : {rel}. Confirmation en lecture seule en cours.')
+    try:
+        if recheck is not None:
+            recheck()
+        guard.check()
+        second = sample(retry=True)
+    except (Cancelled, BatteryStop):
+        # The first mismatch was persisted before entering the retry.
+        raise
+    except Exception as exc:
+        if item['classification'] == 'pending':
+            record('confirmation_failed', f'Confirmation SHA-256 impossible : {rel} : {exc}. Écriture interdite.')
+        raise
+    if first == second:
+        limited = len(incidents) >= HASH_INCIDENT_LIMIT
+        record('stable_mismatch', f'Empreinte SHA-256 différente et reproductible : {rel}.' +
+               (' Limite de divergences atteinte ; arrêt avant toute recopie.' if limited else ''),
+               inhibit=limited or phase != 2)
+        if limited:
+            fail('Limite de 16 divergences SHA-256 atteinte ; diagnostic exhaustif séparé requis.')
+        return False
+    if first[0] != second[0]:
+        kind = 'unstable_source'
+        detail = 'Empreinte source instable'
+    elif second[0] == second[1]:
+        kind = 'transient_match'
+        detail = 'Seconde lecture conforme après une divergence (anomalie transitoire)'
+    else:
+        kind = 'unstable_target'
+        detail = 'Empreinte cible instable'
+    message = f'{detail} : {rel}. Écriture interdite ; tester un autre port/ordinateur, la source et la mémoire si nécessaire.'
+    record(kind, message)
+    fail(message)
+
+
+def incomplete_integrity(report):
+    """Keep a confirmed failure distinct from an interrupted, unproven check."""
+    if report.state.get('integrity') != 'échec — vérification incomplète':
+        report.state['integrity'] = 'vérification incomplète'
+
+
+def stage_copy(src, dst, dirs, files, guard, report, batch, resume, *, prepare_write=None, recheck=None):
     metrics = report.metrics
     total = sum(size for _, size in files)
     planned = []
@@ -1358,19 +1481,25 @@ def stage_copy(src, dst, dirs, files, guard, report, batch, resume):
 
         for rel, size in candidates:
             guard.check()
-            if digest_file(src / rel, size, guard, checking) == digest_file(dst / rel, size, guard, checking):
+            if compare_file_hashes(src, dst, rel, size, guard, report, phase=2,
+                                   recheck=recheck, tick=checking):
                 retained += 1
                 kept_bytes += size
                 metrics.counts.update(retained_files=retained, retained_bytes=kept_bytes)
             else:
                 planned.append((rel, size))
-                metrics.counts['resume_divergent_files'] += 1
             checked_files += 1
             metrics.counts['resume_checked_files'] = checked_files
             checking(0)
         report.emit(2, 50, f'Contrôle terminé : {retained} fichiers conservés, {len(planned)} à copier.', force=True)
     else:
         planned = list(files)
+    # Production resume stays RO through the entire inventory and hash plan.
+    # Do not even create directories before the validated transition to RW.
+    if report.state.get('write_inhibited'):
+        fail('Écriture interdite : diagnostic d’intégrité non résolu.')
+    if prepare_write is not None:
+        prepare_write()
     metrics.switch('copy_prepare')
     metrics.metadata['planned_files'] = len(planned)
     metrics.metadata['planned_bytes'] = sum(size for _, size in planned)
@@ -1430,14 +1559,22 @@ def stage_copy(src, dst, dirs, files, guard, report, batch, resume):
                 force=True, total=total, done=total, written=written, copied=copied, retained=retained)
 
 
-def stage_verify(src, dst, dirs, files, guard, report):
+def stage_verify(src, dst, dirs, files, guard, report, *, recheck=None):
     metrics = report.metrics
     metrics.switch('verify')
     total = sum(size for _, size in files)
     checked = 0
     count = 0
+    incomplete_integrity(report)
     report.emit(3, 0, 'Vérification indépendante SHA-256 : source et clé.', force=True)
-    check_tree(dst, dirs, files, True, guard, metrics)
+    try:
+        check_tree(dst, dirs, files, True, guard, metrics)
+    except (Cancelled, BatteryStop):
+        raise
+    except Exception:
+        if any(metrics.counts[k] for k in ('missing_files_observed', 'missing_dirs_observed', 'extra_entries_observed')):
+            report.state['integrity'] = 'échec — vérification incomplète'
+        raise
 
     def tick(n):
         nonlocal checked
@@ -1451,13 +1588,15 @@ def stage_verify(src, dst, dirs, files, guard, report):
         a, b = src / rel, dst / rel
         if b.stat().st_size != size:
             metrics.counts['divergent_files_observed'] += 1
+            report.state['integrity'] = 'échec — vérification incomplète'
             fail(f'Taille incorrecte : {rel}')
         def read_source(n):
             metrics.counts['source_read_bytes'] += n
         def read_target(n):
             metrics.counts['target_read_bytes'] += n
-        if digest_file(a, size, guard, tick, read_source) != digest_file(b, size, guard, tick, read_target):
-            metrics.counts['divergent_files_observed'] += 1
+        if not compare_file_hashes(src, dst, rel, size, guard, report, phase=3,
+                                   recheck=recheck, tick=tick,
+                                   read_source=read_source, read_target=read_target):
             fail(f'Empreinte SHA-256 différente : {rel}')
         count += 1
         metrics.counts['verified_files'] = count
@@ -1998,35 +2137,72 @@ def perform(job, config, report, guard):
                     'label': label, 'path': part}
     checkpoint_save(job, cp, config['gid'])
 
+    mount_mode = 'rw' if mode == 'create' else 'ro'
+
     def mount_check():
         device_check()
         if not os.path.ismount(dst) or dst.stat().st_dev != part_device:
             fail('La destination USB n’est plus montée sur le périphérique attendu.')
         if not Path(part).exists() or os.stat(part).st_rdev != part_device:
             fail('La destination USB a été déconnectée.')
+        if bool(os.statvfs(dst).f_flag & os.ST_RDONLY) != (mount_mode == 'ro'):
+            fail('Mode de montage USB inattendu ; traitement interrompu.')
+
+    selected_partition = volume_identity(p)
+
+    def checked_boundary():
+        fresh_disk = destructive_boundary(expected, user, selected_partition)
+        fresh = partition(fresh_disk, part)
+        if volume_identity(fresh) != selected_partition or os.stat(part).st_rdev != part_device:
+            fail('Identité de partition USB modifiée ; remontage refusé.')
+        return fresh
+
+    def pause_flush():
+        mount_check()
+        cmd('sync', '-f', dst)
+
+    def reopen_usb(new_mode):
+        nonlocal mount_mode
+        guard.cancel(force_power=True)
+        mount_check()
+        guard.pause_flush = None
+        guard.mount_check = None
+        cmd('umount', '--', dst)
+        checked_boundary()
+        cmd('blockdev', '--flushbufs', part)
+        checked_boundary()
+        guard.cancel(force_power=True)
+        if source_identity(iso) != config['iso_identity']:
+            fail('L’image ISO a changé ; remontage refusé.')
+        mount_mode = new_mode
+        cmd('mount', '-o', new_mode + ',nosuid,nodev,noexec,umask=077', part, dst)
+        mount_check()
+        guard.mount_check = mount_check
+        guard.pause_flush = pause_flush if new_mode == 'rw' else None
+
+    def recheck_hash():
+        if mount_mode != 'ro':
+            fail('Confirmation SHA-256 refusée : montage non RO.')
+        reopen_usb('ro')
+
+    def prepare_resume_write():
+        if mount_mode != 'ro' or report.state.get('write_inhibited'):
+            fail('Reprise en écriture refusée : contrôles non validés.')
+        reopen_usb('rw')
 
     if mode != 'create':
         fat_preflight(job, expected, user, volume_identity(p), report, guard, config['gid'])
         metrics.switch('mount')
     guard.cancel(force_power=True)
-    if mode == 'verify':
-        cmd('blockdev', '--flushbufs', part)
-        disk = current_disk(expected, user)
-        fresh = partition(disk, part)
-        if fresh.get('uuid') != part_uuid or fresh.get('partuuid') != cp['target']['partuuid'] or any(mounts(n) for n in walk(disk)):
-            fail('La partition a changé ou a été remontée automatiquement.')
     if mode != 'create':
-        disk = destructive_boundary(expected, user, volume_identity(p))
-        partition(disk, part)
+        checked_boundary()
+        cmd('blockdev', '--flushbufs', part)
+        checked_boundary()
         guard.cancel(force_power=True)
-    cmd('mount', '-o', ('ro' if mode == 'verify' else 'rw') + ',nosuid,nodev,noexec,umask=077', part, dst)
+    cmd('mount', '-o', mount_mode + ',nosuid,nodev,noexec,umask=077', part, dst)
     mount_check()
     guard.mount_check = mount_check
-    if mode != 'verify':
-        def pause_flush():
-            mount_check()
-            cmd('sync', '-f', dst)
-        guard.pause_flush = pause_flush
+    guard.pause_flush = pause_flush if mount_mode == 'rw' else None
     if mode == 'create':
         free = shutil.disk_usage(dst).free
         metrics.metadata['capacity_free_after_format_bytes'] = free
@@ -2035,32 +2211,19 @@ def perform(job, config, report, guard):
                                        'after_format', free, total)
     report.emit(1, 100, f'Partition GPT / FAT32 prête ({label}).', force=True)
     if mode != 'verify':
-        stage_copy(src, dst, dirs, files, guard, report, FlushBatch(dst, mount_check, metrics), mode == 'resume')
+        stage_copy(src, dst, dirs, files, guard, report, FlushBatch(dst, mount_check, metrics),
+                   mode == 'resume', prepare_write=prepare_resume_write if mode == 'resume' else None,
+                   recheck=recheck_hash)
         cp['copy_complete'] = True
         checkpoint_save(job, cp, config['gid'])
-        guard.cancel()
-        guard.mount_check = None
-        guard.pause_flush = None
-        cmd('umount', '--', dst)
-        disk = current_disk(expected, user)
-        p = partition(disk, part)
-        if p.get('uuid') != part_uuid or p.get('partuuid') != cp['target']['partuuid'] or any(mounts(n) for n in walk(disk)):
-            fail('La partition a changé ou a été remontée automatiquement.')
-        cmd('blockdev', '--flushbufs', part)
-        disk = current_disk(expected, user)
-        fresh = partition(disk, part)
-        if fresh.get('uuid') != part_uuid or fresh.get('partuuid') != cp['target']['partuuid'] or any(mounts(n) for n in walk(disk)):
-            fail('La partition a changé ou a été remontée automatiquement.')
-        cmd('mount', '-o', 'ro,nosuid,nodev,noexec,umask=077', part, dst)
-        mount_check()
-        guard.mount_check = mount_check
+        reopen_usb('ro')
     else:
         metrics.metadata.update(planned_files=0, planned_bytes=0)
         report.emit(2, 100, 'Mode vérification : aucune copie.', force=True)
     report.emit(3, 0, 'Vérification SHA-256 après purge des buffers bloc et montage en lecture seule.',
                 force=True, verification_method='Démontage normal, blockdev --flushbufs, montage ro, SHA-256 par fichier ; lecture tamponnée, fadvise best-effort ; cache interne du support non garanti.',
                 iso_sha256=fingerprint)
-    stage_verify(src, dst, dirs, files, guard, report)
+    stage_verify(src, dst, dirs, files, guard, report, recheck=recheck_hash)
     if source_identity(iso) != config['iso_identity']:
         fail('L’ISO a changé pendant le traitement.')
     report.state['integrity'] = 'verified'
@@ -3087,6 +3250,10 @@ def launch(mode, iso_name, expected_json, selected_major, selected_uuid, volume_
         launch_locked(config)
 
 
+def safe_recovery_mode(mode, state):
+    return 'verify' if mode == 'resume' and state.get('write_inhibited') else mode
+
+
 def recover_latest(ident):
     uid = auth_uid()
     gid = prepare_launch(uid)
@@ -3104,6 +3271,7 @@ def recover_latest(ident):
         mode = recovery_mode(cp)
         if not mode:
             fail('Aucun point de reprise sûr (préparation interrompue ou ancienne RC1). Aucun formatage automatique.')
+        mode = safe_recovery_mode(mode, state)
         iso = Path(cp['iso']).resolve(strict=True)
         if iso.suffix.lower() != '.iso' or iso.stat().st_size != cp['iso_identity'][2]:
             fail('L’ISO d’origine est absente ou a changé de taille.')
@@ -4090,7 +4258,7 @@ def gui_main(abnormal, log_event):
             if status == 'success':
                 return False
             cp = load_checkpoint(job)
-            mode = recovery_mode(cp)
+            mode = safe_recovery_mode(recovery_mode(cp), state)
             if not mode:
                 fail('Aucun point de reprise sûr. Aucun formatage automatique.')
             detail = failure_detail(state['unit'], cp) if status == 'interrupted' else state['message']
@@ -4104,6 +4272,8 @@ def gui_main(abnormal, log_event):
                     'Le service contrôlera l’identité de la clé et l’empreinte de l’ISO. '
                     'Seuls les montages résiduels de cette tâche seront nettoyés. Aucun formatage. '
                      'Après réussite ou annulation propre, Mahal tentera le retrait sécurisé.')
+            if state.get('write_inhibited'):
+                body += '\n\nAnomalie de lecture non résolue : seule une vérification RO est autorisée pour cette reprise. Tester le support sur un autre ordinateur.'
             while True:
                 d = Gtk.MessageDialog(transient_for=window, modal=True, message_type=Gtk.MessageType.WARNING,
                                       buttons=Gtk.ButtonsType.NONE,
@@ -6970,6 +7140,124 @@ def self_test():
             self.assertTrue(truncated)
             self.assertEqual(len(excerpt), 8192)
             self.assertTrue(excerpt.endswith('END'))
+
+        def test_hash_stable_mismatch_records_both_reads(self):
+            rel = Path('SMS/corrupt.dat')
+            self.put(self.dst, str(rel), b'XXXXX')
+            reopen = Mock()
+            self.assertFalse(compare_file_hashes(self.src, self.dst, rel, 5, self.guard,
+                             self.report, phase=3, recheck=reopen))
+            reopen.assert_called_once_with()
+            incident = self.report.state['hash_incidents'][0]
+            self.assertEqual(incident['classification'], 'stable_mismatch')
+            self.assertEqual(incident['attempts'][0]['target_sha256'], hashlib.sha256(b'XXXXX').hexdigest())
+            self.assertEqual(incident['attempts'][0]['target_sha256'], incident['attempts'][1]['target_sha256'])
+            self.assertTrue(self.report.state['write_inhibited'])
+            self.assertEqual(self.report.metrics.counts['hash_diagnostic_bytes'], 10)
+
+        def test_hash_conforming_does_not_reopen(self):
+            rel = Path('SMS/valid.dat')
+            self.put(self.dst, str(rel), b'valid')
+            reopen = Mock()
+            self.assertTrue(compare_file_hashes(self.src, self.dst, rel, 5, self.guard,
+                            self.report, phase=3, recheck=reopen))
+            reopen.assert_not_called()
+            self.assertEqual(self.report.state['hash_incidents'], [])
+
+        def test_hash_unstable_target_blocks_resume_before_write(self):
+            rel = Path('SMS/corrupt.dat')
+            target = self.put(self.dst, str(rel), b'XXXXX')
+            prepare = Mock()
+            with self.assertRaisesRegex(RuntimeError, 'cible instable'):
+                stage_copy(self.src, self.dst, self.dirs, self.files, self.guard,
+                           self.report, self.batch, True, prepare_write=prepare,
+                           recheck=lambda: target.write_bytes(b'YYYYY'))
+            prepare.assert_not_called()
+            self.assertFalse((self.dst / 'efi').exists())
+            self.assertEqual(self.report.metrics.counts['written_bytes'], 0)
+            self.assertTrue(self.report.state['write_inhibited'])
+            self.assertEqual(self.report.state['hash_incidents'][0]['classification'], 'unstable_target')
+
+        def test_hash_transient_match_is_not_success(self):
+            rel = Path('SMS/corrupt.dat')
+            target = self.put(self.dst, str(rel), b'XXXXX')
+            with self.assertRaisesRegex(RuntimeError, 'transitoire'):
+                compare_file_hashes(self.src, self.dst, rel, 5, self.guard, self.report,
+                                    phase=3, recheck=lambda: target.write_bytes(b'ABCDE'))
+            self.assertEqual(self.report.state['hash_incidents'][0]['classification'], 'transient_match')
+            self.assertTrue(self.report.state['write_inhibited'])
+
+        def test_hash_source_instability_is_distinct(self):
+            rel = Path('SMS/corrupt.dat')
+            self.put(self.dst, str(rel), b'XXXXX')
+            with self.assertRaisesRegex(RuntimeError, 'source instable'):
+                compare_file_hashes(self.src, self.dst, rel, 5, self.guard, self.report,
+                                    phase=2, recheck=lambda: (self.src / rel).write_bytes(b'YYYYY'))
+            self.assertEqual(self.report.state['hash_incidents'][0]['classification'], 'unstable_source')
+            self.assertTrue(self.report.state['write_inhibited'])
+
+        def test_hash_eio_separate_from_mismatch(self):
+            rel = Path('SMS/corrupt.dat')
+            self.put(self.dst, str(rel), b'XXXXX')
+            with patch.object(module, 'digest_file', side_effect=[b'a'*32, OSError(5, 'EIO')]):
+                with self.assertRaisesRegex(RuntimeError, 'Erreur de lecture/contrôle cible'):
+                    compare_file_hashes(self.src, self.dst, rel, 5, self.guard, self.report, phase=3)
+            item = self.report.state['hash_incidents'][0]
+            self.assertEqual(item['classification'], 'read_error')
+            self.assertEqual(item['attempts'][0]['errno'], 5)
+            self.assertEqual(self.report.metrics.counts['divergent_files_observed'], 0)
+
+        def test_hash_cancel_persists_first_mismatch(self):
+            rel = Path('SMS/corrupt.dat')
+            self.put(self.dst, str(rel), b'XXXXX')
+            with self.assertRaises(Cancelled):
+                compare_file_hashes(self.src, self.dst, rel, 5, self.guard, self.report, phase=2,
+                                    recheck=Mock(side_effect=Cancelled('annulé')))
+            item = self.report.state['hash_incidents'][0]
+            self.assertEqual(item['classification'], 'pending')
+            self.assertEqual(len(item['attempts']), 1)
+            self.assertTrue(self.report.state['write_inhibited'])
+
+        def test_hash_reopen_failure_inhibits_writes(self):
+            rel = Path('SMS/corrupt.dat')
+            self.put(self.dst, str(rel), b'XXXXX')
+            with self.assertRaisesRegex(RuntimeError, 'remontage'):
+                compare_file_hashes(self.src, self.dst, rel, 5, self.guard, self.report, phase=2,
+                                    recheck=Mock(side_effect=RuntimeError('remontage impossible')))
+            self.assertEqual(self.report.state['hash_incidents'][0]['classification'], 'confirmation_failed')
+            self.assertTrue(self.report.state['write_inhibited'])
+
+        def test_hash_stable_resume_reopens_before_writes(self):
+            rel = Path('SMS/corrupt.dat')
+            target = self.put(self.dst, str(rel), b'XXXXX')
+            order = []
+            def prepare():
+                self.assertEqual(target.read_bytes(), b'XXXXX')
+                self.assertFalse((self.dst / 'efi').exists())
+                order.append('rw')
+            stage_copy(self.src, self.dst, self.dirs, self.files, self.guard,
+                       self.report, self.batch, True, prepare_write=prepare,
+                       recheck=lambda: order.append('ro'))
+            self.assertEqual(order, ['ro', 'rw'])
+            self.assertEqual(target.read_bytes(), b'ABCDE')
+            self.verify()
+
+        def test_hash_limit_blocks_before_any_write(self):
+            rel = Path('SMS/corrupt.dat')
+            target = self.put(self.dst, str(rel), b'XXXXX')
+            prepare = Mock()
+            with patch.object(module, 'HASH_INCIDENT_LIMIT', 1):
+                with self.assertRaisesRegex(RuntimeError, 'Limite'):
+                    stage_copy(self.src, self.dst, self.dirs, self.files, self.guard,
+                               self.report, self.batch, True, prepare_write=prepare)
+            prepare.assert_not_called()
+            self.assertEqual(target.read_bytes(), b'XXXXX')
+            self.assertTrue(self.report.state['write_inhibited'])
+
+        def test_hash_recovery_inhibited_is_readonly(self):
+            self.assertEqual(safe_recovery_mode('resume', {'write_inhibited': True}), 'verify')
+            self.assertEqual(safe_recovery_mode('resume', {'write_inhibited': False}), 'resume')
+            self.assertEqual(safe_recovery_mode('verify', {'write_inhibited': True}), 'verify')
 
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(Tests)
     return 0 if unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful() else 1
