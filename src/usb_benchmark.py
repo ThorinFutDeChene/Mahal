@@ -84,7 +84,9 @@ def profile(value):
         return 'raw-full', None
     if value == 'probe':
         return 'f3probe', None
-    if value == 'f3':
+    if value in ('raw-read','f3-read'):
+        return value, None
+    if value in ('f3','f3-keep'):
         return 'f3-free-space', None  # resolved from the verified mounted volume
     if value == 'small':
         return 'small-files', sum(SMALL_SIZES) * SMALL_REPEAT
@@ -570,8 +572,8 @@ def emit_json(event):
 def worker(engine, payload, selection, lock_fd=None):
     require_user()
     kind, total = profile(selection)
-    if kind == 'raw-full':
-        raise RuntimeError('Le test bloc exige son propre descripteur exclusif.')
+    if kind in ('raw-full','f3probe','raw-read','f3-read'):
+        raise RuntimeError('Ce profil exige son propre worker autorisé.')
     # Revalidate the selection AFTER privilege drop, using the existing engine protections.
     user = engine.pwd.getpwuid(os.getuid()).pw_name
     disk, node, path = engine.selected_disk(payload['path'], user)
@@ -582,6 +584,8 @@ def worker(engine, payload, selection, lock_fd=None):
         raise RuntimeError('Partition en lecture seule.')
     if kind == 'f3-free-space':
         load_f3().eligible(engine, disk, node, path)
+        if selection == 'f3-keep' and (node.get('fstype') not in ('vfat','exfat') or not node.get('uuid')):
+            raise RuntimeError('Conservation pour relecture : volume FAT32/exFAT identifié requis.')
         # Revalidate the actual selected root, not just its advertised size.
         total = 0
     # The descriptor pins the original directory; subsequent I/O cannot follow a new mount.
@@ -624,13 +628,13 @@ def worker(engine, payload, selection, lock_fd=None):
         guard = MountGuard(path, dfd, node['maj:min'], payload['disk'])
         usb = engine.load_diagnostics().usb_details(engine.load_diagnostics().block_sysfs(disk['kname']))
         if kind == 'f3-free-space':
-            report = load_f3().run(dfd, guard, cancelled, emit, fd_mount=fd_mount, lock_fd=lock_fd)
+            report = load_f3().run(dfd, guard, cancelled, emit, fd_mount=fd_mount, lock_fd=lock_fd, retain=selection=='f3-keep')
         else:
             report = (run_small_files(dfd, guard, cancelled, emit) if kind == "small-files"
                       else run_io(dfd, total, guard, cancelled, emit))
         apply_battery_stop(report, power_stop)
         f3_limits = report.get('limitations') if kind == 'f3-free-space' else None
-        report.update(schema=2, profile=kind, mahal_version=engine.VERSION,
+        report.update(schema=2, profile=kind, mahal_version=engine.VERSION, boot_id=engine.boot_id(),
                       environment=dict(kernel=os.uname().release,machine=engine.history_machine()), timestamp=dt.datetime.now(dt.timezone.utc).isoformat(),
                       disk=payload['disk'], volume=dict(path=path, uuid=node.get('uuid'),
                       partuuid=node.get('partuuid'), capacity_bytes=node.get('size'), filesystem=guard.record['filesystem'],
@@ -738,7 +742,8 @@ def show_dialog(parent, payload, executable, reports, *, raw=False, history_cont
     for n in SIZES:
         size.append(str(n), f'{n} Mio' if n < 1024 else (f'{n//1024} Gio — prolongé' if n == 3072 else f'{n//1024} Gio'))
     size.append('small', '2 000 petits fichiers — latences (166 Mio)')
-    size.append('f3', 'F3 — capacité de l’espace libre (volume vide uniquement)')
+    size.append('f3', 'F3 — espace libre (nettoyage après réussite)')
+    size.append('f3-keep', 'F3 — conserver pour relecture (FAT32/exFAT)')
     if raw:
         size.remove_all()
         size.append('probe','F3probe — contrôle rapide de capacité (DESTRUCTIF)')
@@ -785,7 +790,7 @@ def show_dialog(parent, payload, executable, reports, *, raw=False, history_cont
             fraction = min(1.0, data['bytes'] / max(1, data['total']))
             bars[phase].set_fraction(fraction)
             bars[phase].set_text(f'{fraction*100:.0f} %')
-        if data.get('phase') == 'read' and data.get('bytes') == 0 and size.get_active_id() == 'f3':
+        if data.get('phase') == 'read' and data.get('bytes') == 0 and size.get_active_id() in ('f3','f3-keep'):
             bars['read'].pulse()
             bars['read'].set_text('Validation F3 en cours')
         info.set_text(data['message'] + (f" — {data['mib_s']:.1f} Mio/s" if data.get('mib_s') is not None else ''))
@@ -859,7 +864,7 @@ def show_dialog(parent, payload, executable, reports, *, raw=False, history_cont
             description = ('Remplissage et vérification de tout l’espace libre (F3)' if is_f3 else f'{total/MIB:.2f} Mio' + (' répartis en 2 000 fichiers synchronisés individuellement' if kind == 'small-files' else ' dans un fichier'))
             confirm = Gtk.MessageDialog(transient_for=dialog, modal=True, message_type=Gtk.MessageType.WARNING,
                                         buttons=Gtk.ButtonsType.OK_CANCEL, text='Confirmer le test F3 ?' if is_f3 else 'Confirmer le test d’écriture ?')
-            confirm.format_secondary_text((f'F3 remplira l’espace libre de {payload["path"]}. Le test exige un volume vide, unique et sauvegardé. Une clé contrefaite peut corrompre tout son contenu. Le test peut durer plusieurs heures ; brancher le PC au secteur. Les fichiers F3 seront conservés en cas d’échec ou d’arrêt.' if is_f3 else f'{description} seront écrits puis relus sur {payload["path"]}. Utiliser uniquement un support sauvegardé.'))
+            confirm.format_secondary_text((f'F3 remplira l’espace libre de {payload["path"]}. Le test exige un volume vide, unique et sauvegardé. Une clé contrefaite peut corrompre tout son contenu. Le test peut durer plusieurs heures ; brancher le PC au secteur. Les fichiers F3 seront conservés en cas d’échec ou d’arrêt.' + (' Les fichiers seront aussi conservés après réussite : le volume restera rempli pour les prochaines passes RO.' if selection=='f3-keep' else '') if is_f3 else f'{description} seront écrits puis relus sur {payload["path"]}. Utiliser uniquement un support sauvegardé.'))
             confirm.set_default_response(Gtk.ResponseType.CANCEL)
             accepted = confirm.run() == Gtk.ResponseType.OK
             confirm.destroy()
@@ -1136,6 +1141,9 @@ def self_test():
 
         def test_profiles_allowlist(self):
             self.assertEqual(profile('f3'),('f3-free-space',None))
+            self.assertEqual(profile('f3-keep'),('f3-free-space',None))
+            self.assertEqual(profile('raw-read'),('raw-read',None))
+            self.assertEqual(profile('f3-read'),('f3-read',None))
             self.assertEqual(profile('small'),('small-files',174080000))
             self.assertEqual(profile('3072'),('prolonged',3*2**30))
             self.assertEqual(profile('256'),('sequential',256*MIB))

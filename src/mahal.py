@@ -316,7 +316,7 @@ def volume_label(src, files, iso):
     return label or fallback
 
 
-VERSION = '2.0.0-rc4-dev11'
+VERSION = '2.0.0-rc4-dev12'
 # Keep the original root-owned job store and global lock for RC1/RC2 compatibility.
 # Changing it would hide earlier checkpoints and permit concurrent legacy workers.
 BASE = Path('/var/lib/thorinux-cle-usb-v2')
@@ -4283,6 +4283,21 @@ def load_raw_integrity():
     return sys.modules[name]
 
 
+def load_reconnect_check():
+    import importlib.util
+    name = 'mahal_reconnect_check'
+    if name not in sys.modules:
+        spec = importlib.util.spec_from_file_location(name, Path(__file__).with_name('reconnect_check.py'))
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[name] = module
+        try:
+            spec.loader.exec_module(module)
+        except BaseException:
+            sys.modules.pop(name, None)
+            raise
+    return sys.modules[name]
+
+
 def load_qualification_history():
     import importlib.util
     name = 'mahal_qualification_history'
@@ -4476,6 +4491,23 @@ def privileged_benchmark(payload, size):
             fail('Une opération ou une mise à jour Mahal est déjà en cours.')
         ensure_idle()
         require_safe_power()
+        if kind == 'raw-read':
+            request = json.loads(payload)
+            load_reconnect_check().request_check(sys.modules[__name__], request, kind)
+            local_block_path(documents_for_uid(uid))
+            local_block_path(pwd.getpwuid(uid).pw_dir)
+            rawfd = load_reconnect_check().open_raw(sys.modules[__name__], request, pwd.getpwuid(uid).pw_name)
+            try:
+                argv = ['/usr/bin/setpriv', '--reuid=' + str(uid), '--regid=' + str(gid),
+                        '--init-groups', '--no-new-privs', '--inh-caps=-all', '--ambient-caps=-all',
+                        '--bounding-set=-all', '--reset-env', '/usr/bin/python3', '-I', '-B',
+                        str(Path(__file__).resolve()), '--raw-read-worker', json.dumps(request), str(rawfd), str(fd)]
+                require_safe_power()
+                return subprocess.run(argv, pass_fds=(rawfd,fd), check=False).returncode
+            finally:
+                os.close(rawfd)
+        if kind == 'f3-read':
+            load_reconnect_check().request_check(sys.modules[__name__], json.loads(payload), kind)
         if kind in ('raw-full', 'f3probe'):
             request = json.loads(payload)
             required_confirmation = 'F3PROBE' if kind == 'f3probe' else 'EFFACER'
@@ -4523,12 +4555,14 @@ def benchmark_worker(payload, size, fd_text):
         fail('Verrou de benchmark absent ou invalide.')
     fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     try:
+        if size == 'f3-read':
+            return load_reconnect_check().worker(sys.modules[__name__], json.loads(payload), fd)
         return module.worker(sys.modules[__name__], json.loads(payload), size, lock_fd=fd)
     finally:
         os.close(fd)
 
 
-def raw_worker(payload, raw_fd_text, lock_fd_text, *, probe=False):
+def raw_worker(payload, raw_fd_text, lock_fd_text, *, probe=False, reread=False):
     load_benchmark().require_user()
     if not installed_location():
         fail('Worker réservé au paquet Debian installé.')
@@ -4542,6 +4576,8 @@ def raw_worker(payload, raw_fd_text, lock_fd_text, *, probe=False):
         fail('Verrou système absent ou invalide.')
     fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     try:
+        if reread:
+            return load_reconnect_check().worker(sys.modules[__name__], json.loads(payload), lock_fd, raw_fd=fd)
         if probe:
             module=load_benchmark().load_probe()
             result=module.run(sys.modules[__name__], json.loads(payload), fd, lock_fd,
@@ -4635,6 +4671,8 @@ def gui_main(abnormal, log_event):
     recovery_box.pack_start(benchmark_button, True, True, 0)
     raw_button = Gtk.Button(label='Capacité / disque entier (effacer)')
     recovery_box.pack_start(raw_button, True, True, 0)
+    reread_button = Gtk.Button(label='Relire après reconnexion')
+    recovery_box.pack_start(reread_button, True, True, 0)
     box.pack_start(recovery_box, False, False, 0)
     recover_button = Gtk.Button(label='Reprendre cette tâche')
     journal_button = Gtk.Button(label='Consulter le journal')
@@ -5667,13 +5705,14 @@ def gui_main(abnormal, log_event):
             ports_button.set_sensitive(ready and not global_busy and not launching)
             benchmark_button.set_sensitive(ready and not global_busy and not launching and not low_power)
             raw_button.set_sensitive(ready and not global_busy and not launching and not low_power)
+            reread_button.set_sensitive(ready and not global_busy and not launching and not low_power)
             update_idle = not global_busy and not launching and not error
             channel.set_sensitive(ready and not update_flow.checking and not launching)
             check_button.set_sensitive(ready and not update_flow.checking and not launching)
             install_button.set_sensitive(ready and bool(update_candidate) and update_idle and not update_flow.checking and not low_power)
         except Exception as exc:
             update_idle = False
-            for b in (*buttons.values(), pause,cancel,clean,priority,eject_button,recover_button,install_button,benchmark_button,raw_button,ports_button,comparison_button,file_diag_button,qualification_button):
+            for b in (*buttons.values(), pause,cancel,clean,priority,eject_button,recover_button,install_button,benchmark_button,raw_button,ports_button,comparison_button,file_diag_button,qualification_button,reread_button):
                 b.set_sensitive(False)
             pages[None]['info'].set_text('État indisponible : '+str(exc))
         finally:
@@ -5931,6 +5970,23 @@ def gui_main(abnormal, log_event):
             open_eject(preferred=payload['disk'])
 
     raw_button.connect('clicked', open_raw_test)
+
+    def open_reread(*_):
+        nonlocal launching
+        refresh()
+        if update_flow.blocked or not update_idle:
+            return
+        launching=True
+        refresh()
+        try:
+            load_reconnect_check().show_dialog(window, sys.modules[__name__], reports, user)
+        except Exception as exc:
+            dialog('Relecture indisponible', str(exc), Gtk.MessageType.ERROR)
+        finally:
+            launching=False
+            refresh()
+
+    reread_button.connect('clicked', open_reread)
 
     def open_eject(*_, preferred=None, task_id=None):
         nonlocal launching, manual_ejecting, manual_ejecting_for
@@ -8860,13 +8916,14 @@ if __name__ == '__main__':
             qualification_result = qualification_module.self_test()
             exchange_result = qualification_module.load_exchange().self_test(qualification_module)
             probe_result = load_benchmark().load_probe().self_test(qualification_module)
-            sys.exit(1 if engine_result or diagnostic_result or file_diagnostic_result or update_result or ports_result or benchmark_result or f3_result or raw_result or reports_result or monitor_result or progress_result or comparison_result or qualification_result or exchange_result or probe_result else 0)
+            reread_result = load_reconnect_check().self_test(qualification_module, load_raw_integrity(), load_benchmark().load_f3(), load_benchmark())
+            sys.exit(1 if engine_result or diagnostic_result or file_diagnostic_result or update_result or ports_result or benchmark_result or f3_result or raw_result or reports_result or monitor_result or progress_result or comparison_result or qualification_result or exchange_result or probe_result or reread_result else 0)
         elif len(sys.argv) == 4 and sys.argv[1] == '--benchmark':
             sys.exit(privileged_benchmark(*sys.argv[2:]))
         elif len(sys.argv) == 5 and sys.argv[1] == '--benchmark-worker':
             sys.exit(benchmark_worker(*sys.argv[2:]))
-        elif len(sys.argv) == 5 and sys.argv[1] in ('--raw-worker','--probe-worker'):
-            sys.exit(raw_worker(*sys.argv[2:], probe=sys.argv[1]=='--probe-worker'))
+        elif len(sys.argv) == 5 and sys.argv[1] in ('--raw-worker','--probe-worker','--raw-read-worker'):
+            sys.exit(raw_worker(*sys.argv[2:], probe=sys.argv[1]=='--probe-worker', reread=sys.argv[1]=='--raw-read-worker'))
         elif len(sys.argv) == 3 and sys.argv[1] == '--check-update':
             print(json.dumps(load_updates().check(sys.argv[2]), ensure_ascii=False, indent=2))
         elif len(sys.argv) == 7 and sys.argv[1] == '--install-update':

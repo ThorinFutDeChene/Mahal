@@ -189,7 +189,7 @@ def run_tool(tool, tfd, count, check, emit, phase, total, lock_fd=None):
         proc.stdout.close()
 
 
-def run(dfd, guard, cancelled, emit, *, fd_mount, lock_fd=None):
+def run(dfd, guard, cancelled, emit, *, fd_mount, lock_fd=None, retain=False):
     report = dict(profile='f3-free-space',status='error',integrity=None,
                   verdict='inconclusive',bytes=0,cleanup='not-created',
                   method='f3write + fsync ciblé + f3read ; sans reconnexion',
@@ -252,6 +252,8 @@ def run(dfd, guard, cancelled, emit, *, fd_mount, lock_fd=None):
         report['cache_drop_requested']=synchronize(dfd,tfd,items,check)
         check()
         before=signature(items)
+        if retain:
+            report['reconnect_manifest']=dict(directory=name,count=len(items),last_bytes=items[-1][2].st_size,sync_confirmed=True)
         emit('read',0,total,None,'F3 : relecture et contrôle des secteurs écrits.')
         start=time.monotonic()
         rc,output=run_tool(F3_READ,tfd,len(items),check,emit,'read',total,lock_fd)
@@ -270,6 +272,9 @@ def run(dfd, guard, cancelled, emit, *, fd_mount, lock_fd=None):
         report['integrity']=True
         report['verdict']='no_anomaly_in_tested_space'
         emit('read',total,total,None,'F3 : aucune anomalie détectée sur les octets testés.')
+        if retain:
+            report.update(cleanup='retained',status='success')
+            return report
         # No recursive cleanup and no deletion on failure/partial/unknown.
         if signature(inventory(tfd))!=before or os.listdir(dfd)!=[name]:
             raise RuntimeError('Inventaire changé : nettoyage refusé.')
@@ -399,6 +404,20 @@ def self_test():
             self.assertEqual(r['cleanup'],'deleted')
             self.assertEqual(self.calls,[F3_WRITE,F3_READ])
             self.assertEqual(os.listdir(self.fd),[])
+        def test_retained_success_manifest(self):
+            r=self.run_fixture(retain=True)
+            self.assertEqual(r['status'],'success',r)
+            self.assertEqual(r['cleanup'],'retained')
+            self.assertEqual(r['reconnect_manifest'],dict(directory=r['temporary_file'],count=1,last_bytes=SIZE,sync_confirmed=True))
+            self.assertEqual((self.path/r['temporary_file']/'1.h2w').stat().st_size,SIZE)
+            self.assertEqual(self.calls,[F3_WRITE,F3_READ])
+
+        def test_retained_failure_before_sync_no_manifest(self):
+            with patch.object(os,'fsync',side_effect=OSError('I/O error')):
+                r=self.run_fixture(retain=True)
+            self.assertNotIn('reconnect_manifest',r)
+            self.assertEqual(r['status'],'error')
+
         def test_nonempty_volume_untouched(self):
             p=self.path/'precious.txt';p.write_text('keep')
             r=self.run_fixture()

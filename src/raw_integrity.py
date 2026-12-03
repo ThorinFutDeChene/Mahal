@@ -223,7 +223,7 @@ def worker(engine, expected, fd):
         report['battery_stop']=power_stop
         if report['status']=='cancelled':
             report['status']='interrupted'
-    report.update(schema=2,mahal_version=engine.VERSION,timestamp=dt.datetime.now(dt.timezone.utc).isoformat(),
+    report.update(schema=2,mahal_version=engine.VERSION,boot_id=engine.boot_id(),timestamp=dt.datetime.now(dt.timezone.utc).isoformat(),
                   disk=expected,usb=usb,environment=dict(kernel=os.uname().release,machine=engine.history_machine()),
                   volume=dict(filesystem=None,capacity_bytes=total))
     emit_json(dict(event='result',report=report))

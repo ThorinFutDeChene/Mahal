@@ -248,6 +248,21 @@ def probe_observations(row,data):
         observation(row,'capacity','warning','F3probe non concluant : '+str(exc))
 
 
+def load_reconnect():
+    import importlib.util
+    import sys
+    name='mahal_reconnect_check'
+    if name not in sys.modules:
+        spec=importlib.util.spec_from_file_location(name,Path(__file__).with_name('reconnect_check.py'))
+        module=importlib.util.module_from_spec(spec)
+        sys.modules[name]=module
+        try: spec.loader.exec_module(module)
+        except BaseException:
+            sys.modules.pop(name,None)
+            raise
+    return sys.modules[name]
+
+
 def normalize(record, source, legacy=False):
     if not isinstance(record,dict):
         raise ValueError('Objet JSON attendu.')
@@ -264,7 +279,7 @@ def normalize(record, source, legacy=False):
             return None
         ident = 'ancien-' + digest(data)
         status = data.get('status') or 'success'
-    elif kind and (kind in ENGINE_KINDS or kind == 'diagnostic' or kind.startswith('benchmark') or kind in ('integrite-f3','integrite-bloc','capacite-f3probe') or (state and state.get('file_diagnostic'))):
+    elif kind and (kind in ENGINE_KINDS or kind == 'diagnostic' or kind.startswith('benchmark') or kind in ('integrite-f3','integrite-bloc','capacite-f3probe','relecture-brute','relecture-f3') or (state and state.get('file_diagnostic'))):
         ident = txt(record.get('id'))
         if not ident or not re.fullmatch(r'[0-9a-f]{32}', ident):
             raise ValueError('Identifiant de rapport invalide.')
@@ -295,6 +310,9 @@ def normalize(record, source, legacy=False):
     if state:
         engine_observations(row,state)
         row['kernel_events'] = integer(obj(obj(data.get('io_monitor')).get('total')).get('kernel_events'))
+    elif kind in ('relecture-brute','relecture-f3'):
+        import sys
+        load_reconnect().history_result(row,data,sys.modules[__name__])
     elif kind=='capacite-f3probe':
         probe_observations(row,data)
     elif kind.startswith('benchmark') or kind in ('integrite-f3','integrite-bloc'):
