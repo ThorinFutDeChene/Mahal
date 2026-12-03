@@ -318,7 +318,7 @@ def record_diagnostic(expected, reports, *, environment=None, mahal_version=None
     return result
 
 
-def show_dialog(parent, reports, *, environment=None, mahal_version=None):
+def show_dialog(parent, reports, *, environment=None, mahal_version=None, selection_warning=None):
     """GTK dialog. Expensive reads occur in a worker thread, never as root."""
     import threading
     import gi
@@ -403,7 +403,10 @@ def show_dialog(parent, reports, *, environment=None, mahal_version=None):
         if not 0 <= index < len(state['entries']):
             return
         changed()
-        expected = state['entries'][index]['identity']
+        selected = state['entries'][index]
+        if selection_warning is not None and not selection_warning(dialog, selected):
+            return
+        expected = selected['identity']
         def done(report):
             state['report'] = report
             view.get_buffer().set_text(render(report))

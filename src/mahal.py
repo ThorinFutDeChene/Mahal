@@ -176,6 +176,13 @@ def resolve_usb_volume(expected, volume, user, mode):
     if len(matches) != 1:
         fail('Le volume sélectionné a changé ou a disparu. Actualisez la liste.')
     node = matches[0]
+    if mode == 'raw':
+        if node is not disk or not re.fullmatch(r'/dev/sd[a-z]+', disk['path']):
+            fail('Le contrôle brut exige un disque USB entier compatible.')
+        no_active_swap(disk)
+        require_unmounted_target(disk)
+        usb_single_storage(disk)
+        return disk, node, None
     path = volume_for_mode(disk, node, user, mode)
     return disk, node, path
 
@@ -309,7 +316,7 @@ def volume_label(src, files, iso):
     return label or fallback
 
 
-VERSION = '2.0.0-rc4-dev8'
+VERSION = '2.0.0-rc4-dev9'
 # Keep the original root-owned job store and global lock for RC1/RC2 compatibility.
 # Changing it would hide earlier checkpoints and permit concurrent legacy workers.
 BASE = Path('/var/lib/thorinux-cle-usb-v2')
@@ -996,6 +1003,14 @@ def task_summary(state):
             lines.append(item['path'] + ' — ' + volume(item['bytes']) + ' — SHA-256 ' + item['sha256'])
     if state.get('file_diagnostic'):
         lines += ['', load_file_diagnostic().summary(state['file_diagnostic'])]
+    historical = state.get('historical_assessment')
+    if historical:
+        lines += ['', 'HISTORIQUE SYSTÈME DU SUPPORT',
+                  'Niveau : ' + str(historical.get('level')) + ' ; rapports concordants : ' + str(historical.get('records')),
+                  'Historique partiel : ' + ('Oui' if historical.get('partial') else 'Non'),
+                  'Identité déclarée, non garantie unique ; aucun verdict de fiabilité globale.']
+        for entry in historical.get('evidence', [])[:6]:
+            lines += [str(entry.get('text')) + ' ; tâche ' + str(entry.get('record_id'))]
     if state.get('prior_read_alert'):
         lines += ['', 'ALERTE ANTÉRIEURE NON LEVÉE', val(state['prior_read_alert'].get('message')),
                   'Une vérification ultérieure conforme ne réhabilite pas automatiquement le support.']
@@ -1110,6 +1125,8 @@ class Reporter:
             self.state.update(mode='file-diagnostic', diagnostic_of=config['diagnostic_of'],
                               file_diagnostic=dict(status='queued', reference=config['file_diagnostic'], samples=[]),
                               write_inhibited=True)
+        if config.get('historical_assessment'):
+            self.state['historical_assessment'] = dict(config['historical_assessment'])
         if config.get('initial_support'):
             self.state['initial_support'] = dict(config['initial_support'])
         if config.get('initial_environment'):
@@ -4018,6 +4035,7 @@ def launch_locked(config, previous_checkpoint=None):
     disk, _, _ = ensure_selected(config)
     reservations = admit_task(config, disk)
     config['initial_support'] = support_metadata(disk)
+    load_qualification_history().protected_launch_guard(config, config['initial_support'], user_dir(uid))
     config['initial_environment'] = dict(kernel=os.uname().release, machine=history_machine())
     config['coordinated'] = True
     job = user_dir(uid) / ident
@@ -4961,6 +4979,9 @@ def gui_main(abnormal, log_event):
                 # Preserve the identity of the *displayed* selection, not a
                 # replacement device occupying the same /dev path.
                 try:
+                    disk, _, _ = resolve_usb_volume(row['disk'], row['volume'], user, mode)
+                    if not load_qualification_history().show_selection_warning(d, reports, support_metadata(disk), mode, user_dir(uid)):
+                        continue
                     resolve_usb_volume(row['disk'], row['volume'], user, mode)
                 except (RuntimeError, OSError, ValueError, KeyError) as exc:
                     choices = populate()
@@ -5254,6 +5275,8 @@ def gui_main(abnormal, log_event):
                             os.fsync(f.fileno())
                         dialog('Référence enregistrée', str(dest))
                     elif response == Gtk.ResponseType.OK and ref:
+                        if not load_qualification_history().show_selection_warning(d, reports, ref['support'], 'file-diagnostic', user_dir(uid)):
+                            continue
                         confirm = Gtk.MessageDialog(transient_for=window, modal=True,
                                 message_type=Gtk.MessageType.WARNING, buttons=Gtk.ButtonsType.NONE,
                                 text='Autoriser le diagnostic ciblé en lecture seule ?')
@@ -5332,6 +5355,9 @@ def gui_main(abnormal, log_event):
             mode = safe_recovery_mode(recovery_mode(cp), state)
             if not mode:
                 fail('Aucun point de reprise sûr. Aucun formatage automatique.')
+            recovery_disk, _ = locate_recovery_disk(cp)
+            if not load_qualification_history().show_selection_warning(window, reports, support_metadata(recovery_disk), mode, user_dir(uid)):
+                return False
             detail = failure_detail(state['unit'], cp) if status == 'interrupted' else state['message']
             target = cp['target']
             title = 'Relancer la vérification' if mode == 'verify' else 'Reprendre sans formatage'
@@ -5369,6 +5395,9 @@ def gui_main(abnormal, log_event):
                     show_journal(job)
                     continue
                 if response == 2 and repair_info:
+                    recovery_disk, _ = locate_recovery_disk(cp)
+                    if not load_qualification_history().show_selection_warning(window, reports, support_metadata(recovery_disk), 'repair', user_dir(uid)):
+                        continue
                     confirm = Gtk.MessageDialog(transient_for=window, modal=True, message_type=Gtk.MessageType.WARNING,
                                                 buttons=Gtk.ButtonsType.NONE, text='Autoriser la réparation ciblée ?')
                     confirm.format_secondary_text(
@@ -5792,7 +5821,9 @@ def gui_main(abnormal, log_event):
         if update_flow.blocked:
             return
         try:
-            load_diagnostics().show_dialog(window, reports, environment=dict(kernel=os.uname().release, machine=history_machine()), mahal_version=VERSION)
+            load_diagnostics().show_dialog(window, reports, environment=dict(kernel=os.uname().release, machine=history_machine()), mahal_version=VERSION,
+                selection_warning=lambda parent, entry: load_qualification_history().show_selection_warning(
+                    parent, reports, support_metadata(entry['disk']), 'diagnostic', user_dir(uid)))
         except Exception as exc:
             dialog('Diagnostic indisponible', str(exc), Gtk.MessageType.ERROR)
 
@@ -6845,6 +6876,26 @@ def self_test():
             with patch.object(module,'disks',return_value=[disk]),patch.object(module,'identity',return_value=dict(expected,diskseq='new')):
                 with self.assertRaisesRegex(RuntimeError,'changé'):
                     resolve_usb_volume(expected,volume_identity(part),'test','create')
+
+        def test_volume_raw_resolver_whole_disk_checks_boundaries(self):
+            disk, part, expected = self.volume_fixture()
+            disk['path'] = expected['path'] = '/dev/sdz'
+            with patch.object(module, 'current_disk', return_value=disk), patch.object(module, 'no_active_swap') as swap, patch.object(module, 'require_unmounted_target') as unmounted, patch.object(module, 'usb_single_storage') as single:
+                self.assertEqual(resolve_usb_volume(expected, volume_identity(disk), 'test', 'raw'), (disk, disk, None))
+                swap.assert_called_once_with(disk)
+                unmounted.assert_called_once_with(disk)
+                single.assert_called_once_with(disk)
+                unmounted.side_effect = RuntimeError('montage présent')
+                with self.assertRaisesRegex(RuntimeError, 'montage présent'):
+                    resolve_usb_volume(expected, volume_identity(disk), 'test', 'raw')
+
+        def test_volume_raw_resolver_partition_refused(self):
+            disk, part, expected = self.volume_fixture()
+            disk['path'] = expected['path'] = '/dev/sdz'
+            with patch.object(module, 'current_disk', return_value=disk), patch.object(module, 'no_active_swap') as swap:
+                with self.assertRaisesRegex(RuntimeError, 'disque USB entier'):
+                    resolve_usb_volume(expected, volume_identity(part), 'test', 'raw')
+                swap.assert_not_called()
 
         def test_volume_raw_disk_with_new_partitions_rejected(self):
             disk, part, expected = self.volume_fixture()
@@ -8751,6 +8802,17 @@ if __name__ == '__main__':
             privileged_update(*sys.argv[2:])
         elif sys.argv[1:] == ['--usb-ports']:
             print(json.dumps(load_ports().snapshot(), ensure_ascii=False, indent=2))
+        elif len(sys.argv) == 3 and sys.argv[1] == '--support-warning-json':
+            reports = load_reports()
+            reports.require_user()
+            module = load_qualification_history()
+            entries = [e for e in load_diagnostics().discover() if e['identity']['path'] == sys.argv[2]]
+            if len(entries) != 1:
+                fail('Sélectionne un disque USB détecté par mahal --list-usb.')
+            support = support_metadata(entries[0]['disk'])
+            local = module.selection_assessment(module.load_history(reports.documents_root(), *module.legacy_paths()), support, 'create')
+            protected = module.selection_assessment(module.protected_history(user_dir(os.getuid())), support, 'create')
+            print(json.dumps(dict(schema=1, local=local, protected=protected), ensure_ascii=False, indent=2, allow_nan=False))
         elif sys.argv[1:] == ['--qualification-history-json']:
             load_reports().require_user()
             module = load_qualification_history()

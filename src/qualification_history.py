@@ -472,6 +472,245 @@ def show_dialog(parent, root, legacy_benchmark=None, legacy_diagnostic=None):
     finally: data['alive']=False; d.destroy()
 
 
+# Selection policy: the history is evidence, not proof of hardware identity.
+WRITE_DEPLOYMENT = frozenset(('create', 'resume', 'repair'))
+SEVERE_AXES = frozenset(('stability', 'qualification'))
+
+
+def selection_assessment(history, support, action):
+    """Strict match only. An incomplete/contradictory identity is not merged.
+
+    Negative stability or qualification evidence is a reason to refuse a
+    deployment write, not to diagnose a particular internal component.
+    """
+    if action not in WRITE_DEPLOYMENT | {'verify', 'benchmark', 'raw', 'diagnostic', 'file-diagnostic'}:
+        raise ValueError('Opération de sélection inconnue.')
+    i = identity_fields(support)
+    key = identity_key(i)
+    groups = history.get('groups') or []
+    exact = next((g for g in groups if key and g.get('id') == key and g.get('identity') == i), None)
+    related = 0
+    def shares_serial(other):
+        return any(i.get(field) and i[field] == other.get(field) for field in ('serial','usb_serial'))
+    for g in groups:
+        if g is not exact and shares_serial(obj(g.get('identity'))):
+            related += 1
+    for r in history.get('unassigned') or []:
+        if shares_serial(obj(r.get('identity'))):
+            related += 1
+    counts = {a: {k: 0 for k in ('negative','warning','positive')} for a in AXES}
+    evidence = []
+    severe = False
+    warning_records = 0
+    if exact:
+        for row in exact.get('records') or []:
+            negative = [o for o in row['observations'] if o['outcome'] == 'negative']
+            warning = [o for o in row['observations'] if o['outcome'] == 'warning']
+            if warning or row.get('operation_warning'):
+                warning_records += 1
+            for a in AXES:
+                for outcome in counts[a]:
+                    counts[a][outcome] += any(o['axis'] == a and o['outcome'] == outcome for o in row['observations'])
+            if any(o['axis'] in SEVERE_AXES for o in negative):
+                severe = True
+            if negative or warning or row.get('operation_warning'):
+                # Preserve actual negative evidence even when many later tests pass.
+                for o in negative + warning or [dict(axis=None,outcome='warning',text='Opération non aboutie.')]:
+                    if len(evidence) < 12:
+                        evidence.append(dict(axis=o['axis'],outcome=o['outcome'],text=o['text'],
+                                             date=row.get('date'),record_id=row['id'],kind=row['kind']))
+    ambiguous = bool(exact and (exact.get('ambiguous_identity') or exact.get('archive_conflict')))
+    partial = bool(history.get('partial') or history.get('errors'))
+    anomaly = any(v['negative'] for v in counts.values())
+    level = ('severe' if severe else 'anomaly' if anomaly else 'caution' if
+             warning_records or partial or ambiguous or related or key is None else 'none')
+    return dict(schema=1, identity=i, group=key, matched=exact is not None,
+                records=len(exact.get('records',[])) if exact else 0,
+                related_unassigned=related, ambiguous=ambiguous, partial=partial,
+                counts=counts, warning_records=warning_records, level=level,
+                blocked=bool(exact and severe and action in WRITE_DEPLOYMENT),
+                evidence=evidence, errors_count=len(history.get('errors') or []), action=action)
+
+
+def selection_text(a):
+    lines = []
+    if a['matched']:
+        lines += ['Identifiants matériels déclarés concordants : ' + str(a['records']) + ' rapport(s).']
+    elif a['group'] is None:
+        lines += ['Identité matérielle insuffisante : aucune association certaine.']
+    else:
+        lines += ['Aucun historique exactement concordant dans les archives consultées.']
+    if a['ambiguous'] or a['related_unassigned']:
+        lines += ['Identités ou archives ambiguës : les autres tuples ne sont pas fusionnés. Une série peut être clonée.']
+    if a['partial']:
+        lines += ['Historique partiel / inaccessible : ' + str(a['errors_count']) + ' erreur(s). Absence d’alerte non démontrée.']
+    for axis in AXES:
+        c=a['counts'][axis]
+        if c['negative'] or c['warning']:
+            lines += [f"{AXIS_LABEL[axis]} : {c['negative']} anomalie(s), {c['warning']} alerte(s) dans les rapports."]
+    for e in a['evidence'][:6]:
+        lines += [f"{format_date(e['date'])} — {e['kind']} — {e['text']} (rapport {e['record_id'][:12]})"]
+    if a['level'] == 'severe':
+        lines += ['Support suspect : ne pas utiliser pour un déploiement. Remplacement ou diagnostic croisé conseillé.']
+    if a['blocked']:
+        lines += ['Création, reprise et réparation de déploiement refusées pour ce support déclaré. Vérification RO et qualification séparée possibles.']
+    lines += ['Un résultat ultérieur conforme ne supprime pas les anomalies historiques. Aucun historique ne certifie la fiabilité future.']
+    return '\n'.join(lines)
+
+
+def protected_history(root, *, owner=0):
+    """Read only root-owned immutable-by-user job records, never Documents.
+
+    Safe to call from the privileged launcher or the unprivileged GUI. Limit
+    work and report missing evidence; do not treat unreadable history as clean.
+    """
+    rows, errors, n, total = [], [], 0, 0
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    root_fd = None
+    try:
+        root_fd = os.open(root, flags)
+        st = os.fstat(root_fd)
+        if st.st_uid != owner or st.st_mode & 0o022:
+            raise ValueError('Répertoire des tâches non protégé.')
+        for name in sorted(os.listdir(root_fd)):
+            if not re.fullmatch(r'[0-9a-f]{32}', name):
+                continue
+            n += 1
+            if n > MAX_REPORTS or total >= MAX_TOTAL_BYTES:
+                errors.append('Limite de lecture des tâches protégées atteinte.'); break
+            job_fd = None
+            try:
+                job_fd = os.open(name, flags, dir_fd=root_fd)
+                st = os.fstat(job_fd)
+                if st.st_uid != owner or st.st_mode & 0o022:
+                    raise ValueError('Dossier de tâche non protégé.')
+                fd = os.open('state.json', os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=job_fd)
+                with os.fdopen(fd, 'rb') as f:
+                    st = os.fstat(f.fileno())
+                    if (not stat.S_ISREG(st.st_mode) or st.st_uid != owner or st.st_mode & 0o022 or
+                            st.st_nlink != 1 or st.st_size > MAX_REPORT):
+                        raise ValueError('État de tâche non protégé ou trop volumineux.')
+                    raw = f.read(MAX_REPORT + 1)
+                total += len(raw)
+                if len(raw) > MAX_REPORT:
+                    raise ValueError('État de tâche trop volumineux.')
+                state = json.loads(raw, parse_constant=lambda v: None)
+                if not isinstance(state,dict):
+                    raise ValueError('État de tâche invalide.')
+                mode = state.get('mode')
+                kind = {'create':'creation','resume':'reprise','verify':'verification',
+                        'file-diagnostic':'file-diagnostic'}.get(mode)
+                if not kind:
+                    continue
+                if state.get('file_diagnostic'):
+                    kind='file-diagnostic'
+                record=dict(id=name,kind=kind,status=state.get('status'),started=state.get('started'),
+                            updated=state.get('updated'),detail=dict(state=state))
+                row=normalize(record, 'tâche protégée '+name)
+                if row:
+                    row['provenance']='journal système protégé'; rows.append(row)
+            except (OSError,ValueError,TypeError,KeyError,AttributeError,OverflowError,RecursionError) as exc:
+                errors.append(name+': '+str(exc))
+            finally:
+                if job_fd is not None:
+                    os.close(job_fd)
+    except FileNotFoundError:
+        # A first installation may not yet have any job directory.
+        pass
+    except (OSError,ValueError) as exc:
+        errors.append(str(exc))
+    finally:
+        if root_fd is not None:
+            os.close(root_fd)
+    rows.sort(key=lambda r:(r['date'] is not None,r['date'] or 0,r['id']),reverse=True)
+    groups, unassigned=group_rows(rows)
+    return dict(schema=1, groups=groups, unassigned=unassigned, partial=bool(errors), errors=errors, archive_count=n)
+
+
+def protected_launch_guard(config, support, root, *, owner=0):
+    """Gate deployment writes using protected states only, not user archives.
+
+    On a verified same declared tuple, a known target-instability alert also
+    follows independent RO checks. No global proof of reliability or identity.
+    """
+    mode = 'repair' if config.get('repair_plan') is not None else config['mode']
+    history=protected_history(root,owner=owner)
+    a=selection_assessment(history,support,mode)
+    if a['blocked']:
+        raise RuntimeError('Déploiement refusé : anomalie grave dans l’historique système du support. Utilise Vérifier ou un diagnostic RO. Aucun formatage.')
+    # Save only a bounded summary to the immutable task configuration, never
+    # feed user-editable archives to this function.
+    if a['level'] != 'none':
+        config['historical_assessment']=a
+    if mode == 'verify' and a['level']=='severe' and a['matched']:
+        group=next(g for g in history['groups'] if g['id']==a['group'])
+        for row in group['records']:
+            codes=set(row.get('alert_codes') or [])
+            kind=next((k for k in ('unstable_target','transient_match') if k in codes),None)
+            if kind is not None:
+                prior=obj(config.get('prior_read_alert'))
+                if prior.get('classification') not in ('unstable_target','transient_match'):
+                    config['prior_read_alert']=dict(classification=kind, source_job=row['id'], timestamp=row['date'],
+                        message='Alerte historique de lecture cible non levée, tâche protégée '+row['id']+'.')
+                break
+    return a
+
+
+def show_selection_warning(parent, reports, support, action, jobs_root):
+    """Cancellable local read, off the GTK main thread; never run as root."""
+    reports.require_user()
+    import threading
+    from gi.repository import Gtk, GLib
+    d=Gtk.Dialog(title='Consultation de l’historique USB',transient_for=parent,modal=True)
+    d.add_button('Annuler',Gtk.ResponseType.CANCEL)
+    d.set_default_response(Gtk.ResponseType.CANCEL)
+    area=d.get_content_area(); area.set_border_width(12)
+    label=Gtk.Label(label='Recherche des incidents et qualifications du support sélectionné…',xalign=0)
+    area.pack_start(label,False,False,6)
+    spinner=Gtk.Spinner(); area.pack_start(spinner,False,False,6)
+    result={'alive':True,'value':None}
+    def done(value):
+        if result['alive']:
+            result['value']=value; d.response(Gtk.ResponseType.OK)
+        return False
+    def work():
+        answers=[]
+        for name,loader in [('Archives utilisateur',lambda:load_history(reports.documents_root(),*legacy_paths())),
+                            ('Historique système protégé',lambda:protected_history(jobs_root))]:
+            try:
+                h=loader()
+                a=selection_assessment(h,support,action)
+            except Exception as exc:
+                a=selection_assessment(dict(partial=True,errors=[str(exc)]),support,action)
+            answers.append((name,a))
+        GLib.idle_add(done,answers)
+    d.show_all(); spinner.start()
+    threading.Thread(target=work,daemon=True).start()
+    try:
+        response=d.run()
+    finally:
+        result['alive']=False; d.destroy()
+    if response != Gtk.ResponseType.OK or result['value'] is None:
+        return False
+    answers=result['value']
+    blocked=any(a['blocked'] for _,a in answers)
+    if not any(a['level']!='none' for _,a in answers):
+        return True
+    text='\n\n'.join(name+'\n'+selection_text(a) for name,a in answers if a['level']!='none')
+    if not blocked and action in ('benchmark','raw'):
+        text+='\n\nTest de qualification uniquement sur support sauvegardé ; les écritures peuvent dégrader un support suspect. La confirmation destructive habituelle reste obligatoire.'
+    message=Gtk.MessageDialog(transient_for=parent,modal=True,message_type=Gtk.MessageType.ERROR if blocked else Gtk.MessageType.WARNING,
+                              buttons=Gtk.ButtonsType.OK if blocked else Gtk.ButtonsType.OK_CANCEL,
+                              text='Déploiement refusé — historique USB' if blocked else 'Attention — historique USB')
+    message.format_secondary_text(text)
+    message.set_default_response(Gtk.ResponseType.OK if blocked else Gtk.ResponseType.CANCEL)
+    try:
+        response=message.run()
+    finally:
+        message.destroy()
+    return not blocked and response==Gtk.ResponseType.OK
+
+
 def self_test():
     import tempfile
     import unittest
@@ -605,6 +844,95 @@ def self_test():
         def test_benchmark_selection_support_retained(self):
             r=normalize(self.benchmark(status='interrupted',integrity=None,disk={},usb={},support=self.support,identity_basis='sélection initiale'),'x')
             self.assertIsNotNone(r['group']); self.assertEqual(r['observations'][0]['outcome'],'warning')
+        def test_selection_clean_no_certificate(self):
+            self.save(self.engine(),'one')
+            a=selection_assessment(self.load(),self.support,'create')
+            self.assertEqual(a['level'],'none'); self.assertFalse(a['blocked']); self.assertTrue(a['matched'])
+            self.assertIn('ne certifie',selection_text(a))
+        def test_selection_stability_survives_later_success(self):
+            self.save(self.engine(status='error',integrity='échec',read_alert={'classification':'unstable_target'}),'bad')
+            self.save(self.engine('b'*32,date=300),'ok')
+            a=selection_assessment(self.load(),dict(self.support,usb_port='2-3'),'resume')
+            self.assertTrue(a['blocked']); self.assertEqual(a['counts']['stability']['negative'],1)
+        def test_selection_stable_content_only_warning(self):
+            self.save(self.engine(status='error',integrity='échec — vérification complète'),'bad')
+            a=selection_assessment(self.load(),self.support,'repair'); self.assertEqual(a['level'],'anomaly'); self.assertFalse(a['blocked'])
+        def test_selection_fat_only_warning(self):
+            self.save(self.engine(status='error',integrity='non contrôlée',fat_check={'status':'anomaly'}),'bad')
+            a=selection_assessment(self.load(),self.support,'resume'); self.assertEqual(a['level'],'anomaly'); self.assertFalse(a['blocked'])
+        def test_selection_source_not_target(self):
+            self.save(self.engine(status='error',integrity='non contrôlée',read_alert={'classification':'unstable_source'}),'bad')
+            a=selection_assessment(self.load(),self.support,'create'); self.assertEqual(a['level'],'caution'); self.assertFalse(a['blocked'])
+        def test_selection_benchmark_corruption_blocks_deployment(self):
+            self.save(self.benchmark(integrity=False),'bad')
+            h=self.load()
+            for action in ('create','resume','repair'):
+                self.assertTrue(selection_assessment(h,self.support,action)['blocked'])
+            for action in ('verify','diagnostic','file-diagnostic','benchmark','raw'):
+                a=selection_assessment(h,self.support,action); self.assertFalse(a['blocked']); self.assertEqual(a['level'],'severe')
+        def test_selection_different_serial_not_matched(self):
+            self.save(self.benchmark(integrity=False),'bad')
+            a=selection_assessment(self.load(),dict(self.support,serial='SERIAL-B',usb_serial='USB-B'),'create')
+            self.assertFalse(a['matched']); self.assertFalse(a['blocked']); self.assertEqual(a['level'],'none')
+        def test_selection_shared_serial_different_capacity(self):
+            self.save(self.benchmark(integrity=False),'bad')
+            a=selection_assessment(self.load(),dict(self.support,capacity_bytes=1024**3+512),'create')
+            self.assertFalse(a['matched']); self.assertFalse(a['blocked']); self.assertEqual(a['level'],'caution')
+        def test_selection_missing_identity_is_not_wildcard(self):
+            self.save(self.benchmark(integrity=False),'bad')
+            a=selection_assessment(self.load(),dict(self.support,usb_vendor_id=None),'create')
+            self.assertIsNone(a['group']); self.assertFalse(a['blocked']); self.assertEqual(a['level'],'caution')
+        def test_selection_partial_history(self):
+            (self.root/'Rapports'/'bad.json').write_text('{')
+            a=selection_assessment(self.load(),self.support,'create'); self.assertTrue(a['partial']); self.assertEqual(a['level'],'caution')
+        def test_selection_cancelled_operation(self):
+            self.save(self.engine(status='cancelled',integrity='non contrôlée'),'one')
+            a=selection_assessment(self.load(),self.support,'resume'); self.assertEqual(a['level'],'caution'); self.assertFalse(a['blocked'])
+        def protected_fixture(self, **state):
+            root=self.root/'jobs'; root.mkdir(mode=0o700,exist_ok=True)
+            job=root/('a'*32); job.mkdir(mode=0o700,exist_ok=True)
+            s=self.engine(status='error',integrity='échec',**state)['detail']['state']
+            (job/'state.json').write_text(json.dumps(s)); (job/'state.json').chmod(0o600)
+            return root, job
+        def test_protected_target_instability_refuses_deployment(self):
+            root,_=self.protected_fixture(read_alert={'classification':'unstable_target'})
+            for mode in ('create','resume'):
+                with self.assertRaisesRegex(RuntimeError,'Déploiement refusé'):
+                    protected_launch_guard(dict(mode=mode),self.support,root,owner=os.getuid())
+        def test_protected_ro_preserves_alert(self):
+            root,_=self.protected_fixture(read_alert={'classification':'transient_match'})
+            cfg=dict(mode='verify'); a=protected_launch_guard(cfg,self.support,root,owner=os.getuid())
+            self.assertFalse(a['blocked']); self.assertEqual(cfg['prior_read_alert']['classification'],'transient_match')
+            self.assertEqual(cfg['prior_read_alert']['source_job'],'a'*32)
+        def test_protected_prior_target_not_overwritten(self):
+            root,_=self.protected_fixture(read_alert={'classification':'transient_match'})
+            prior={'classification':'unstable_target','message':'old'}
+            cfg=dict(mode='verify',prior_read_alert=prior.copy())
+            protected_launch_guard(cfg,self.support,root,owner=os.getuid()); self.assertEqual(cfg['prior_read_alert'],prior)
+        def test_protected_no_user_archive_authority(self):
+            self.save(self.benchmark(integrity=False),'bad')
+            root=self.root/'jobs'; root.mkdir(mode=0o700)
+            cfg=dict(mode='create'); a=protected_launch_guard(cfg,self.support,root,owner=os.getuid())
+            self.assertFalse(a['blocked']); self.assertNotIn('prior_read_alert',cfg)
+        def test_protected_wrong_owner_or_writeable_rejected(self):
+            root,job=self.protected_fixture(read_alert={'classification':'unstable_target'})
+            (job/'state.json').chmod(0o666)
+            h=protected_history(root,owner=os.getuid()); self.assertTrue(h['partial']); self.assertFalse(h['groups'])
+        def test_protected_symlink_not_read(self):
+            root,job=self.protected_fixture(read_alert={'classification':'unstable_target'})
+            outside=self.root/'outside.json'; (job/'state.json').rename(outside); (job/'state.json').symlink_to(outside)
+            h=protected_history(root,owner=os.getuid()); self.assertTrue(h['partial']); self.assertFalse(h['groups'])
+        def test_protected_ambiguous_other_tuple_not_merged(self):
+            root,_=self.protected_fixture(read_alert={'classification':'unstable_target'})
+            cfg=dict(mode='create'); a=protected_launch_guard(cfg,dict(self.support,capacity_bytes=1024**3+512),root,owner=os.getuid())
+            self.assertFalse(a['blocked']); self.assertFalse(a['matched']); self.assertEqual(a['level'],'caution')
+        def test_protected_repair_refused(self):
+            root,_=self.protected_fixture(read_alert={'classification':'unstable_target'})
+            with self.assertRaisesRegex(RuntimeError,'Déploiement refusé'):
+                protected_launch_guard(dict(mode='resume',repair_plan={}),self.support,root,owner=os.getuid())
+        def test_protected_missing_history_is_normal_first_use(self):
+            a=protected_launch_guard(dict(mode='create'),self.support,self.root/'absent',owner=os.getuid())
+            self.assertEqual(a['level'],'none'); self.assertFalse(a['partial'])
     return 0 if unittest.TextTestRunner(verbosity=2).run(unittest.defaultTestLoader.loadTestsFromTestCase(Tests)).wasSuccessful() else 1
 
 
