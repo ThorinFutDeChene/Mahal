@@ -303,19 +303,22 @@ def save_report(report, base=None):
     return path
 
 
-def record_diagnostic(expected, reports):
+def record_diagnostic(expected, reports, *, environment=None, mahal_version=None):
     op = reports.Operation('diagnostic', expected.get('model') or expected.get('path'))
-    op.event('Collecte des informations USB, en lecture seule.')
+    op.event('Collecte des informations USB, en lecture seule.',
+             detail=dict(identity=expected, environment=environment or {}, mahal_version=mahal_version,
+                         identity_basis='sélection initiale, collecte non confirmée'))
     try:
         result = diagnostic(expected)
     except Exception as exc:
         op.event(str(exc), 'error')
         raise
+    result.update(environment=environment or {}, mahal_version=mahal_version)
     op.event('Diagnostic terminé ; aucune écriture USB.', 'success', result)
     return result
 
 
-def show_dialog(parent, reports):
+def show_dialog(parent, reports, *, environment=None, mahal_version=None):
     """GTK dialog. Expensive reads occur in a worker thread, never as root."""
     import threading
     import gi
@@ -405,7 +408,7 @@ def show_dialog(parent, reports):
             state['report'] = report
             view.get_buffer().set_text(render(report))
             status.set_text('Diagnostic terminé. Rapport et journal enregistrés automatiquement dans Documents/Mahal.')
-        execute(lambda: record_diagnostic(expected, reports), done, 'Collecte des informations...')
+        execute(lambda: record_diagnostic(expected, reports, environment=environment, mahal_version=mahal_version), done, 'Collecte des informations...')
 
     combo.connect('changed', changed)
     refresh.connect('clicked', refresh_list)

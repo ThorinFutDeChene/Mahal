@@ -309,7 +309,7 @@ def volume_label(src, files, iso):
     return label or fallback
 
 
-VERSION = '2.0.0-rc4-dev7'
+VERSION = '2.0.0-rc4-dev8'
 # Keep the original root-owned job store and global lock for RC1/RC2 compatibility.
 # Changing it would hide earlier checkpoints and permit concurrent legacy workers.
 BASE = Path('/var/lib/thorinux-cle-usb-v2')
@@ -1110,6 +1110,10 @@ class Reporter:
             self.state.update(mode='file-diagnostic', diagnostic_of=config['diagnostic_of'],
                               file_diagnostic=dict(status='queued', reference=config['file_diagnostic'], samples=[]),
                               write_inhibited=True)
+        if config.get('initial_support'):
+            self.state['initial_support'] = dict(config['initial_support'])
+        if config.get('initial_environment'):
+            self.state['initial_environment'] = dict(config['initial_environment'])
         self.last = 0.0
         self.last_log = None
         self.metrics = None
@@ -4013,6 +4017,8 @@ def launch_locked(config, previous_checkpoint=None):
     require_safe_power()
     disk, _, _ = ensure_selected(config)
     reservations = admit_task(config, disk)
+    config['initial_support'] = support_metadata(disk)
+    config['initial_environment'] = dict(kernel=os.uname().release, machine=history_machine())
     config['coordinated'] = True
     job = user_dir(uid) / ident
     protected_dir(job, 0o750, gid)
@@ -4249,6 +4255,21 @@ def load_raw_integrity():
     name = 'mahal_raw_integrity'
     if name not in sys.modules:
         spec = importlib.util.spec_from_file_location(name, Path(__file__).with_name('raw_integrity.py'))
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[name] = module
+        try:
+            spec.loader.exec_module(module)
+        except BaseException:
+            sys.modules.pop(name, None)
+            raise
+    return sys.modules[name]
+
+
+def load_qualification_history():
+    import importlib.util
+    name = 'mahal_qualification_history'
+    if name not in sys.modules:
+        spec = importlib.util.spec_from_file_location(name, Path(__file__).with_name('qualification_history.py'))
         module = importlib.util.module_from_spec(spec)
         sys.modules[name] = module
         try:
@@ -4754,6 +4775,9 @@ def gui_main(abnormal, log_event):
     reports_row.pack_start(summary_button, False, False, 0)
     comparison_button = Gtk.Button(label='Comparatif des performances')
     reports_row.pack_start(comparison_button, False, False, 0)
+    qualification_button = Gtk.Button(label='Historique USB')
+    qualification_button.set_tooltip_text('Historique de qualification et incidents par support USB')
+    reports_row.pack_start(qualification_button, False, False, 0)
     reports_row.pack_start(reports_info, True, True, 0)
     box.pack_start(reports_row, False, False, 0)
     report_sync_busy = False
@@ -4813,6 +4837,23 @@ def gui_main(abnormal, log_event):
             refresh()
 
     comparison_button.connect('clicked', open_comparison)
+
+    def open_qualification_history(*_):
+        nonlocal launching
+        if update_flow.blocked or launching:
+            return
+        launching = True
+        refresh()
+        try:
+            module = load_qualification_history()
+            module.show_dialog(window, reports.documents_root(), *module.legacy_paths())
+        except Exception as exc:
+            dialog('Historique de qualification indisponible', str(exc), Gtk.MessageType.ERROR)
+        finally:
+            launching = False
+            refresh()
+
+    qualification_button.connect('clicked', open_qualification_history)
 
     def dialog(message, secondary='', kind=Gtk.MessageType.INFO, confirm=False):
         d = Gtk.MessageDialog(transient_for=window, modal=True, message_type=kind,
@@ -5575,6 +5616,7 @@ def gui_main(abnormal, log_event):
             diagnostics_button.set_sensitive(ready and not launching)
             file_diag_button.set_sensitive(ready and not launching)
             comparison_button.set_sensitive(ready and not launching)
+            qualification_button.set_sensitive(ready and not launching)
             ports_button.set_sensitive(ready and not global_busy and not launching)
             benchmark_button.set_sensitive(ready and not global_busy and not launching and not low_power)
             raw_button.set_sensitive(ready and not global_busy and not launching and not low_power)
@@ -5584,7 +5626,7 @@ def gui_main(abnormal, log_event):
             install_button.set_sensitive(ready and bool(update_candidate) and update_idle and not update_flow.checking and not low_power)
         except Exception as exc:
             update_idle = False
-            for b in (*buttons.values(), pause,cancel,clean,priority,eject_button,recover_button,install_button,benchmark_button,raw_button,ports_button,comparison_button,file_diag_button):
+            for b in (*buttons.values(), pause,cancel,clean,priority,eject_button,recover_button,install_button,benchmark_button,raw_button,ports_button,comparison_button,file_diag_button,qualification_button):
                 b.set_sensitive(False)
             pages[None]['info'].set_text('État indisponible : '+str(exc))
         finally:
@@ -5750,7 +5792,7 @@ def gui_main(abnormal, log_event):
         if update_flow.blocked:
             return
         try:
-            load_diagnostics().show_dialog(window, reports)
+            load_diagnostics().show_dialog(window, reports, environment=dict(kernel=os.uname().release, machine=history_machine()), mahal_version=VERSION)
         except Exception as exc:
             dialog('Diagnostic indisponible', str(exc), Gtk.MessageType.ERROR)
 
@@ -5793,7 +5835,9 @@ def gui_main(abnormal, log_event):
                 fail('Le dossier Mahal se trouve sur le support à tester.')
             payload = dict(path=path, disk=choice['disk'], major_minor=node['maj:min'],
                            uuid=node.get('uuid'), partuuid=node.get('partuuid'))
-            request = load_benchmark().show_dialog(window, payload, str(Path(__file__).resolve()), reports)
+            context = dict(support=support_metadata(disk), environment=dict(kernel=os.uname().release, machine=history_machine()),
+                           mahal_version=VERSION, identity_basis='sélection initiale, résultat du worker non disponible')
+            request = load_benchmark().show_dialog(window, payload, str(Path(__file__).resolve()), reports, history_context=context)
         except Exception as exc:
             dialog('Benchmark indisponible', str(exc), Gtk.MessageType.ERROR)
         finally:
@@ -5825,7 +5869,10 @@ def gui_main(abnormal, log_event):
             for path in (root, root/'Rapports', root/'Journaux', root/'Historique', reports.state_root()):
                 local_block_path(path)
             payload = dict(path=expected['path'], disk=expected, boot_id=boot_id())
-            request = load_benchmark().show_dialog(window, payload, str(Path(__file__).resolve()), reports, raw=True)
+            disk = current_disk(expected, user)
+            context = dict(support=support_metadata(disk), environment=dict(kernel=os.uname().release, machine=history_machine()),
+                           mahal_version=VERSION, identity_basis='sélection initiale, résultat du worker non disponible')
+            request = load_benchmark().show_dialog(window, payload, str(Path(__file__).resolve()), reports, raw=True, history_context=context)
         except Exception as exc:
             dialog('Contrôle intégral indisponible', str(exc), Gtk.MessageType.ERROR)
         finally:
@@ -8690,7 +8737,8 @@ if __name__ == '__main__':
             monitor_result = load_io_monitor().self_test()
             progress_result = load_progress().self_test()
             comparison_result = load_comparison().self_test()
-            sys.exit(1 if engine_result or diagnostic_result or file_diagnostic_result or update_result or ports_result or benchmark_result or f3_result or raw_result or reports_result or monitor_result or progress_result or comparison_result else 0)
+            qualification_result = load_qualification_history().self_test()
+            sys.exit(1 if engine_result or diagnostic_result or file_diagnostic_result or update_result or ports_result or benchmark_result or f3_result or raw_result or reports_result or monitor_result or progress_result or comparison_result or qualification_result else 0)
         elif len(sys.argv) == 4 and sys.argv[1] == '--benchmark':
             sys.exit(privileged_benchmark(*sys.argv[2:]))
         elif len(sys.argv) == 5 and sys.argv[1] == '--benchmark-worker':
@@ -8703,6 +8751,11 @@ if __name__ == '__main__':
             privileged_update(*sys.argv[2:])
         elif sys.argv[1:] == ['--usb-ports']:
             print(json.dumps(load_ports().snapshot(), ensure_ascii=False, indent=2))
+        elif sys.argv[1:] == ['--qualification-history-json']:
+            load_reports().require_user()
+            module = load_qualification_history()
+            result = module.load_history(load_reports().documents_root(), *module.legacy_paths())
+            print(json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False))
         elif sys.argv[1:] == ['--comparison-json']:
             load_reports().require_user()
             legacy = Path(os.environ.get('XDG_DATA_HOME') or Path.home()/'.local/share')/'mahal'/'benchmarks'
@@ -8717,7 +8770,7 @@ if __name__ == '__main__':
             entries = [e for e in module.discover() if e['identity']['path'] == sys.argv[2]]
             if len(entries) != 1:
                 fail('Selectionne un disque USB detecte par mahal --list-usb.')
-            print(json.dumps(module.record_diagnostic(entries[0]['identity'], load_reports()), ensure_ascii=False, indent=2))
+            print(json.dumps(module.record_diagnostic(entries[0]['identity'], load_reports(), environment=dict(kernel=os.uname().release, machine=history_machine()), mahal_version=VERSION), ensure_ascii=False, indent=2))
         elif len(sys.argv) in (7, 8) and sys.argv[1] == '--launch':
             launch(*sys.argv[2:])
         elif len(sys.argv) == 3 and sys.argv[1] == '--eject':

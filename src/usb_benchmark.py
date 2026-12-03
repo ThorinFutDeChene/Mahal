@@ -695,7 +695,7 @@ def summary(report):
     return '\n'.join(lines)
 
 
-def show_dialog(parent, payload, executable, reports, *, raw=False):
+def show_dialog(parent, payload, executable, reports, *, raw=False, history_context=None):
     require_user()
     import gi
     gi.require_version('Gtk', '3.0')
@@ -836,8 +836,9 @@ def show_dialog(parent, payload, executable, reports, *, raw=False):
                 return
         try:
             operation = reports.Operation({'small-files':'benchmark-petits-fichiers','prolonged':'benchmark-prolonge','sequential':'benchmark-sequentiel','f3-free-space':'integrite-f3','raw-full':'integrite-bloc'}[kind], payload['disk'].get('model') or 'USB')
-            raw_detail = dict(profile='raw-full',disk=payload['disk'],status='running',verdict='inconclusive') if raw else None
-            operation.event(f'Test de {description} demandé ; autorisation et contrôle du volume.',detail=raw_detail)
+            progress_detail = dict(history_context or {})
+            progress_detail.update(profile=kind, disk=dict(payload['disk']), status='running', verdict='inconclusive')
+            operation.event(f'Test de {description} demandé ; autorisation et contrôle du volume.',detail=progress_detail)
         except Exception as exc:
             info.set_text('Rapport non initialisé : ' + str(exc))
             return
@@ -863,8 +864,8 @@ def show_dialog(parent, payload, executable, reports, *, raw=False):
                         state['proc'] = proc
                     if state['stop']:
                         send_cancel()
-                    for raw in proc.stdout:
-                        text = raw.decode('utf-8', errors='replace').strip()
+                    for raw_line in proc.stdout:
+                        text = raw_line.decode('utf-8', errors='replace').strip()
                         try:
                             data = json.loads(text)
                             if data.get('event') == 'progress':
@@ -874,11 +875,11 @@ def show_dialog(parent, payload, executable, reports, *, raw=False):
                                     try:
                                         if raw:
                                             if data['phase'] in ('write','sync'):
-                                                raw_detail['written_bytes']=data['bytes']
+                                                progress_detail['written_bytes']=data['bytes']
                                             elif data['phase']=='read':
-                                                raw_detail['verified_bytes']=data['bytes']
-                                            raw_detail['progress']=data
-                                        operation.event(data['message'], detail=raw_detail if raw else data)
+                                                progress_detail['verified_bytes']=data['bytes']
+                                        progress_detail['progress']=data
+                                        operation.event(data['message'], detail=progress_detail)
                                     except Exception as exc:
                                         journal_error = str(exc)
                                     last_record = now

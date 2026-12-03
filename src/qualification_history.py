@@ -1,0 +1,612 @@
+"""Mahal local USB qualification history (GPL-3.0-only).
+
+Read-only projection of user archives. Not a privileged authorization or a
+certificate of hardware identity. No USB I/O, network, or archive mutation.
+"""
+import datetime as dt
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import re
+import stat
+
+MAX_REPORT = 32 * 2**20
+MAX_REPORTS = 20000
+MAX_TOTAL_BYTES = 512 * 2**20
+AXES = ('capacity', 'filesystem', 'content', 'stability', 'qualification', 'boot')
+AXIS_LABEL = dict(capacity='Capacité utilisable estimée', filesystem='Structure',
+                  content='Intégrité du contenu', stability='Stabilité des lectures',
+                  qualification='Qualification écriture / lecture', boot='Démarrage réel')
+ACTIVE = {'running', 'queued', 'paused'}
+TERMINAL = {'success', 'error', 'cancelled', 'interrupted'}
+ENGINE_KINDS = {'creation', 'reprise', 'verification', 'file-diagnostic', 'file_diagnostic', 'diagnostic-fichier'}
+LABELS = {'positive': 'Résultat positif limité', 'negative': 'Anomalie constatée',
+          'warning': 'Alerte / non concluant', 'unknown': 'Non établi'}
+
+
+def obj(v):
+    return v if isinstance(v, dict) else {}
+
+
+def txt(v):
+    return v.strip()[:4096] if isinstance(v, str) and v.strip() else None
+
+
+def integer(v):
+    return v if type(v) is int and 0 <= v < 2**64 else None
+
+
+def number(v):
+    return v if type(v) in (float, int) and 0 <= v <= 1e15 and math.isfinite(v) else None
+
+
+def first(*values):
+    return next((v for v in values if v is not None), None)
+
+
+def timestamp(v):
+    if type(v) in (int, float):
+        n = number(v)
+        return n if n is not None and n <= 253402300799 else None
+    if not isinstance(v, str):
+        return None
+    try:
+        d = dt.datetime.fromisoformat(v.replace('Z', '+00:00'))
+        return timestamp(d.timestamp()) if d.tzinfo is not None else None
+    except (ValueError, OverflowError, OSError):
+        return None
+
+
+def serial(v):
+    s = txt(v)
+    if not s or len(s) > 256 or s.casefold() in {'unknown','none','n/a','na','null','not specified','default','123456789','1234567890','0123456789','0000000000'}:
+        return None
+    if not s.strip('0 -_') or all(ord(c) < 33 for c in s):
+        return None
+    return s
+
+
+def hexid(v):
+    v = txt(v)
+    return v.lower() if v and re.fullmatch(r'[0-9a-fA-F]{4}', v) else None
+
+
+def identity_fields(support=None, disk=None, usb=None):
+    s, d, u = obj(support), obj(disk), obj(usb)
+    # Metadata from different generations uses different field names. Keep
+    # block serial and USB descriptor serial distinct; never infer one from the other.
+    return dict(model=txt(s.get('model')) or txt(d.get('model')),
+                capacity_bytes=integer(s.get('capacity_bytes')) or integer(d.get('size')),
+                serial=serial(s.get('serial')) or serial(d.get('serial')),
+                usb_serial=serial(s.get('usb_serial')) or serial(u.get('serial')) or serial(d.get('usb_serial')),
+                vid=hexid(s.get('usb_vendor_id')) or hexid(s.get('vid')) or hexid(u.get('vendor_id')),
+                pid=hexid(s.get('usb_product_id')) or hexid(s.get('pid')) or hexid(u.get('product_id')))
+
+
+def identity_key(i):
+    """Strict complete observed tuple; an absent field is not a wildcard.
+
+    UUID, port, device name and diskseq are not durable hardware identity.
+    Even the exact tuple can be cloned; do not treat it as proof of uniqueness.
+    """
+    if not (i['model'] and i['capacity_bytes'] and i['vid'] and i['pid'] and (i['serial'] or i['usb_serial'])):
+        return None
+    return hashlib.sha256(json.dumps(i, sort_keys=True, ensure_ascii=True).encode('ascii')).hexdigest()
+
+
+def digest(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=True, separators=(',', ':'), allow_nan=False).encode('ascii')).hexdigest()
+
+
+def observation(row, axis, outcome, text, **fields):
+    row['observations'].append(dict(axis=axis, outcome=outcome, text=text, **fields))
+
+
+def engine_observations(row, state):
+    audit, counts = obj(state.get('verification_audit')), obj(obj(state.get('metrics')).get('counts'))
+    cats = obj(audit.get('categories'))
+    fat = obj(state.get('fat_check')).get('status')
+    if fat == 'clean':
+        observation(row, 'filesystem', 'positive', 'Aucune anomalie détectée par fsck.fat ; structure uniquement.')
+    elif fat == 'anomaly':
+        observation(row, 'filesystem', 'negative', 'Anomalie structurelle FAT32 signalée.')
+    elif fat in ('interrupted','unavailable'):
+        observation(row, 'filesystem', 'warning', 'Contrôle structurel non abouti.')
+    bad = sum(integer(obj(cats.get(k)).get('files')) or 0 for k in ('divergent','missing','conflict','unreadable','unstable','unconfirmed'))
+    tree_bad = any((integer(audit.get(k)) or 0) > 0 for k in ('missing_dirs','extra_entries','conflict_entries','tree_errors'))
+    legacy_bad = any((integer(counts.get(k)) or 0) > 0 for k in ('divergent_files_observed','missing_files_observed','missing_dirs_observed','extra_entries_observed'))
+    diag = obj(state.get('file_diagnostic'))
+    if diag:
+        v = diag.get('verdict')
+        ref = obj(diag.get('reference'))
+        row['scope'] = 'un fichier — ' + (txt(ref.get('path')) or 'chemin non renseigné')
+        row['expected_bytes'] = integer(ref.get('expected_bytes'))
+        samples = diag.get('samples')
+        row['samples'] = [{k: obj(x).get(k) for k in ('number','status','bytes_read','sha256','seconds','error')}
+                          for x in samples[:16]] if isinstance(samples,list) else []
+        if v == 'conforming' and diag.get('status') == 'completed' and row['status'] == 'success':
+            observation(row, 'content', 'positive', 'Contrôle ciblé conforme ; pas de validation globale.')
+        elif v in ('stable_mismatch','missing'):
+            observation(row, 'content', 'negative', 'Fichier divergent ou absent lors du diagnostic ciblé.')
+        elif v in ('unstable_target','transient_match'):
+            observation(row, 'stability', 'negative', 'Lectures cibles variables ou anomalie transitoire.')
+        elif v in ('read_error','unavailable','inconclusive','interrupted'):
+            observation(row, 'stability', 'warning', 'Diagnostic ciblé non concluant : ' + str(v))
+    else:
+        row['scope'] = 'fichiers attendus de l’ISO'
+        row['expected_bytes'] = first(integer(audit.get('expected_bytes')), integer(obj(obj(state.get('metrics')).get('metadata')).get('logical_bytes')))
+        row['tested_bytes'] = integer(counts.get('verified_bytes'))
+        integrity = txt(state.get('integrity')) or ''
+        if bad or tree_bad or legacy_bad or integrity.startswith('échec'):
+            observation(row, 'content', 'negative', 'Écarts de contenu ou d’arborescence enregistrés ; cause matérielle non isolée.')
+        elif integrity == 'verified' and row['status'] == 'success':
+            observation(row, 'content', 'positive', 'Intégrité conforme selon le rapport de vérification ; démarrage non testé.')
+        elif integrity.startswith('contrôle conforme'):
+            observation(row, 'content', 'positive', 'Contrôle courant conforme, alerte antérieure non levée.')
+        elif row['status'] in ('error','interrupted','cancelled'):
+            observation(row, 'content', 'warning', 'Intégrité globale non démontrée.')
+    alerts = [obj(state.get(k)) for k in ('prior_read_alert','read_alert','pending_hash_alert')]
+    hi = state.get('hash_incidents')
+    if isinstance(hi,list):
+        alerts += [obj(x) for x in hi[:64]]
+    kinds = {txt(x.get('classification')) for x in alerts if x}
+    if kinds & {'unstable_target','transient_match'}:
+        observation(row, 'stability', 'negative', 'Alerte historique de lecture cible incohérente, non effacée.')
+    if 'unstable_source' in kinds:
+        observation(row, 'stability', 'warning', 'Instabilité de la source ; cause non isolée, pas de diagnostic matériel de la clé.')
+    if kinds - {None,'unstable_target','transient_match','unstable_source','stable_mismatch'}:
+        observation(row, 'stability', 'warning', 'Erreur ou confirmation non résolue : ' + ', '.join(sorted(kinds - {None,'stable_mismatch'})))
+    row['alert_codes'] = sorted(k for k in kinds if k)
+    row['creation_status'] = txt(state.get('creation_status'))
+    row['origin_job'] = txt(obj(diag.get('reference')).get('source_job')) or txt(state.get('previous_job'))
+    row['boot_status'] = 'non testé par Mahal'
+
+
+def test_observations(row, data, kind):
+    row['scope'] = ('disque entier annoncé' if kind == 'integrite-bloc' else
+                    'espace libre du volume' if kind == 'integrite-f3' else 'fichiers temporaires du benchmark')
+    row['expected_bytes'] = integer(data.get('bytes'))
+    row['tested_bytes'] = integer(data.get('verified_bytes'))
+    row['written_bytes'] = integer(data.get('written_bytes'))
+    row['lost_bytes'] = integer(data.get('lost_bytes'))
+    row['method'] = txt(data.get('method')) or txt(data.get('profile'))
+    row['write_seconds'] = first(number(data.get('write_seconds')), number(obj(data.get('write')).get('seconds')))
+    row['read_seconds'] = first(number(data.get('read_seconds')), number(obj(data.get('read')).get('seconds')))
+    row['write_mib_s'] = number(obj(data.get('write')).get('mib_s'))
+    row['read_mib_s'] = number(obj(data.get('read')).get('mib_s'))
+    row['coverage_fraction'] = number(data.get('coverage_fraction'))
+    integrity = data.get('integrity')
+    if integrity is False or (row['lost_bytes'] or 0) > 0 or data.get('verdict') == 'corruption_detected':
+        observation(row, 'qualification', 'negative', 'Divergence ou perte de données détectée sur le périmètre testé.')
+    elif integrity is True and row['status'] == 'success' and data.get('status') == 'success':
+        full = kind not in ('integrite-f3','integrite-bloc') or (
+            row['expected_bytes'] is not None and row['expected_bytes'] > 0 and
+            row['tested_bytes'] == row['expected_bytes'] == row['written_bytes'] and row['lost_bytes'] == 0)
+        if kind == 'integrite-bloc':
+            full = full and data.get('sync_ok') is True and row['expected_bytes'] == row['identity']['capacity_bytes']
+        elif kind == 'integrite-f3':
+            free, tolerance, remaining = (integer(data.get(k)) for k in ('free_before_bytes','coverage_tolerance_bytes','free_after_write_bytes'))
+            full = (full and free is not None and free > 0 and tolerance is not None and remaining is not None and
+                    row['expected_bytes'] <= free and free-row['expected_bytes'] <= tolerance and remaining <= tolerance and
+                    row['expected_bytes']*100 >= free*99)
+            row['free_before_bytes'] = free
+            row['coverage_tolerance_bytes'] = tolerance
+            row['free_after_write_bytes'] = remaining
+        if full:
+            observation(row, 'qualification', 'positive', 'Aucune anomalie signalée sur le périmètre testé ; ne certifie pas la fiabilité future.')
+        else:
+            observation(row, 'qualification', 'warning', 'Résultat positif annoncé, couverture ou synchronisation non démontrée par les compteurs.')
+    elif row['status'] in TERMINAL:
+        observation(row, 'qualification', 'warning', 'Test non concluant, interrompu ou échoué sans perte confirmée.')
+    if data.get('cleanup') == 'failed' or data.get('sync_ok') is False:
+        observation(row, 'qualification', 'warning', 'Nettoyage ou synchronisation non confirmé.')
+
+
+def normalize(record, source, legacy=False):
+    if not isinstance(record,dict):
+        raise ValueError('Objet JSON attendu.')
+    kind = txt(record.get('kind'))
+    data = obj(record.get('detail'))
+    state = obj(data.get('state'))
+    if legacy and not kind:
+        data = record
+        if obj(data.get('identity')) and 'volumes' in data:
+            kind = 'diagnostic'
+        elif obj(data.get('disk')) and 'bytes' in data and data.get('status') in TERMINAL:
+            kind = {'f3-free-space':'integrite-f3','raw-full':'integrite-bloc'}.get(data.get('profile'), 'benchmark-ancien')
+        else:
+            return None
+        ident = 'ancien-' + digest(data)
+        status = data.get('status') or 'success'
+    elif kind and (kind in ENGINE_KINDS or kind == 'diagnostic' or kind.startswith('benchmark') or kind in ('integrite-f3','integrite-bloc') or (state and state.get('file_diagnostic'))):
+        ident = txt(record.get('id'))
+        if not ident or not re.fullmatch(r'[0-9a-f]{32}', ident):
+            raise ValueError('Identifiant de rapport invalide.')
+        status = record.get('status')
+    else:
+        return None
+    if status not in ACTIVE | TERMINAL:
+        raise ValueError('État de rapport inconnu.')
+    m = obj(state.get('metrics')); meta = obj(m.get('metadata'))
+    support, usb = obj(meta.get('support')) or obj(state.get('initial_support')) or obj(data.get('support')), obj(data.get('usb'))
+    disk = obj(data.get('identity')) if kind == 'diagnostic' else obj(data.get('disk'))
+    env = obj(data.get('environment')) or obj(state.get('initial_environment'))
+    ident_fields = identity_fields(support, disk, usb)
+    row = dict(id=ident, kind=kind, status=status, date=first(timestamp(record.get('started')), timestamp(data.get('timestamp'))),
+               updated=timestamp(record.get('updated')), identity=ident_fields, group=identity_key(ident_fields),
+               model_label=ident_fields['model'] or txt(record.get('model')) or 'Support non identifié',
+               machine=txt(meta.get('machine')) or txt(env.get('machine')), kernel=txt(meta.get('kernel')) or txt(env.get('kernel')),
+               version=txt(state.get('version')) or txt(data.get('mahal_version')),
+               port=txt(support.get('usb_port')) or txt(usb.get('port')),
+               link_mbps=number(support.get('negotiated_mbps')) or number(obj(usb.get('speed')).get('mbps')),
+               filesystem=txt(meta.get('filesystem')) or txt(obj(data.get('volume')).get('filesystem')),
+               iso=txt(record.get('iso')) or txt(state.get('iso')), observations=[], sources=[str(source)],
+               provenance='archive locale utilisateur', message=txt(record.get('message')) or txt(data.get('error')),
+               scope='métadonnées uniquement', expected_bytes=None, tested_bytes=None,
+               identity_basis=txt(data.get('identity_basis')) or ('sélection initiale' if not meta.get('support') and state.get('initial_support') else 'identifiants consignés dans le rapport'))
+    if kind == 'diagnostic':
+        row['volumes'] = [{k: obj(v).get(k) for k in ('uuid','partuuid','fstype','size','label')} for v in data.get('volumes',[])[:64]] if isinstance(data.get('volumes'),list) else []
+    if state:
+        engine_observations(row,state)
+        row['kernel_events'] = integer(obj(obj(data.get('io_monitor')).get('total')).get('kernel_events'))
+    elif kind.startswith('benchmark') or kind in ('integrite-f3','integrite-bloc'):
+        test_observations(row,data,kind)
+    row['operation_warning'] = status in ('error','cancelled','interrupted') and not row['observations']
+    row['journals'] = {k: txt(data.get(k)) for k in ('io_journal','verification_journal') if txt(data.get(k))}
+    if txt(record.get('name')):
+        row['journals']['operation'] = txt(record['name']) + '.log'
+    # Deduplicate exact copied reports and raw legacy copies of the same test.
+    # No guessing based on model or date alone.
+    row['payload_fingerprint'] = digest(data) if data else None
+    row['fingerprint'] = digest({k:v for k,v in row.items() if k != 'sources'})
+    return row
+
+
+def read_archive(path):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    with os.fdopen(fd,'rb') as f:
+        st = os.fstat(f.fileno())
+        if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_REPORT:
+            raise ValueError('Archive non ordinaire ou supérieure à 32 Mio.')
+        data = f.read(MAX_REPORT+1)
+    if len(data) > MAX_REPORT:
+        raise ValueError('Archive supérieure à 32 Mio.')
+    return json.loads(data, parse_constant=lambda v: None), len(data)
+
+
+def group_rows(rows):
+    groups, unassigned = {}, []
+    # Same serial namespace with contradictory complete hardware tuples is
+    # visible as ambiguous, never merged. Missing metadata stays unassigned.
+    serial_groups = {}
+    for row in rows:
+        key = row['group']
+        if key is None:
+            unassigned.append(row)
+            continue
+        i = row['identity']
+        for field in ('serial','usb_serial'):
+            if i[field]:
+                serial_groups.setdefault((field,i[field]),set()).add(key)
+        g = groups.setdefault(key,dict(id=key,identity=i,records=[],ambiguous_identity=False))
+        g['records'].append(row)
+    for keys in serial_groups.values():
+        if len(keys)>1:
+            for k in keys:
+                groups[k]['ambiguous_identity'] = True
+    for g in groups.values():
+        rows = g['records']
+        g['record_count'] = len(rows)
+        g['negative_records'] = sum(any(o['outcome']=='negative' for o in r['observations']) for r in rows)
+        g['warning_records'] = sum(bool(r.get('operation_warning')) or any(o['outcome']=='warning' for o in r['observations']) for r in rows)
+        g['archive_conflict'] = any(r.get('archive_conflict') for r in rows)
+        g['last_by_axis'] = {}
+        g['history_by_axis'] = {}
+        severity = {'negative': 3, 'warning': 2, 'positive': 1, 'unknown': 0}
+        for a in AXES:
+            evidence = [(r, max((o for o in r['observations'] if o['axis']==a),
+                                key=lambda o: severity[o['outcome']]))
+                        for r in rows if any(o['axis']==a for o in r['observations'])]
+            g['last_by_axis'][a] = next((dict(o,date=r['date'],record_id=r['id']) for r,o in evidence if r['date'] is not None),None)
+            g['history_by_axis'][a] = {k:sum(any(o['axis']==a and o['outcome']==k for o in r['observations']) for r,_ in evidence)
+                                      for k in ('negative','warning','positive')}
+        g['assessment'] = ('Anomalies historiques — aucun feu vert global' if g['negative_records'] else
+                           'Alertes / identité ambiguë — qualification non démontrée' if g['warning_records'] or g['ambiguous_identity'] or g['archive_conflict'] else
+                           'Aucune anomalie archivée dans les rapports consultés — support non certifié')
+    return sorted(groups.values(),key=lambda g:(g['identity']['model'].casefold(),g['id'])), unassigned
+
+
+def load_history(root, legacy_benchmark=None, legacy_diagnostic=None):
+    root = Path(root)
+    folders = [(root/'Rapports',False),(root/'Benchmarks',False)]
+    folders += [(Path(p),True) for p in (legacy_benchmark,legacy_diagnostic) if p is not None]
+    rows, errors, n, total = [], [], 0, 0
+    by_id, payloads = {}, {}
+    limited = False
+    for folder, legacy in folders:
+        try:
+            entries = sorted(folder.iterdir())
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            errors.append(str(folder)+': '+str(exc)); continue
+        for path in entries:
+            if path.suffix.lower() != '.json':
+                continue
+            n += 1
+            if n > MAX_REPORTS or total >= MAX_TOTAL_BYTES:
+                limited = True; break
+            try:
+                rec, size = read_archive(path)
+                total += size
+                row = normalize(rec,path,legacy)
+                if row is None:
+                    continue
+                if legacy and row['payload_fingerprint'] and row['payload_fingerprint'] in payloads:
+                    payloads[row['payload_fingerprint']]['sources'].extend(row['sources']); continue
+                candidates = by_id.setdefault(row['id'],[])
+                exact = next((r for r in candidates if r['fingerprint']==row['fingerprint']),None)
+                if exact is not None:
+                    exact['sources'].extend(row['sources']); continue
+                if candidates:
+                    for prev in candidates:
+                        prev['archive_conflict'] = True
+                    row['archive_conflict'] = True
+                    errors.append('Versions contradictoires du rapport '+row['id']+' ; conservées séparément.')
+                candidates.append(row); rows.append(row)
+                if row['payload_fingerprint']:
+                    payloads.setdefault(row['payload_fingerprint'],row)
+            except (OSError,ValueError,TypeError,KeyError,AttributeError,OverflowError,RecursionError) as exc:
+                errors.append(str(path)+': '+str(exc))
+        if limited:
+            break
+    if limited:
+        errors.append('Limite de consultation atteinte (20 000 archives / 512 Mio lus) ; historique partiel.')
+    rows.sort(key=lambda r:(r['date'] is not None,r['date'] or 0,r['id']),reverse=True)
+    groups, unassigned = group_rows(rows)
+    return dict(schema=1, groups=groups, unassigned=unassigned, errors=errors,
+                archive_count=n, partial=bool(errors),
+                limitations=['Historique dérivé des archives locales disponibles, non autorité privilégiée.',
+                  'Identité déclarée par le périphérique, non garantie unique ; métadonnées incomplètes non regroupées.',
+                  'Aucune absence d’incident ne certifie la fiabilité future. Aucun résultat positif n’efface un incident.'])
+
+
+def legacy_paths():
+    base = Path(os.environ.get('XDG_DATA_HOME') or Path.home()/'.local/share')/'mahal'
+    return base/'benchmarks', base/'diagnostics'
+
+
+def format_date(n):
+    try:
+        return dt.datetime.fromtimestamp(n).strftime('%d/%m/%Y %H:%M') if n is not None else 'Date non disponible'
+    except (OSError,ValueError,OverflowError):
+        return 'Date non disponible'
+
+
+def support_label(i):
+    cap = i['capacity_bytes']
+    return f"{i['model']} | {i['serial'] or i['usb_serial']} | {cap/2**30:.2f} Gio | {i['vid']}:{i['pid']}"
+
+
+def row_text(row):
+    lines = [row['kind']+' — '+row['status'], 'Date : '+format_date(row['date']),
+             'Périmètre : '+row['scope'], 'Origine : '+row['provenance'],
+             'Machine : '+str(row['machine'] or 'non renseignée'), 'Version : '+str(row['version'] or 'non renseignée'),
+             'Port : '+str(row['port'] or 'non renseigné')+' | Liaison : '+str(row['link_mbps'] or 'inconnue')+' Mbit/s']
+    for axis in AXES:
+        obs = [o['text'] for o in row['observations'] if o['axis']==axis]
+        lines.append(AXIS_LABEL[axis]+' : '+(' ; '.join(obs) if obs else 'non évalué dans cette opération'))
+    if row.get('archive_conflict'):
+        lines.append('Archives contradictoires pour cet identifiant ; ne pas trancher automatiquement.')
+    if row.get('message'):
+        lines.append(row['message'])
+    lines += ['','Données détaillées (JSON) :',json.dumps(row,ensure_ascii=False,indent=2,allow_nan=False)]
+    return '\n'.join(lines)
+
+
+def show_dialog(parent, root, legacy_benchmark=None, legacy_diagnostic=None):
+    import threading
+    from gi.repository import Gtk, GLib
+    if os.geteuid()==0:
+        raise RuntimeError('Consulter l’historique sans sudo.')
+    d=Gtk.Dialog(title='Mahal — Historique de qualification USB',transient_for=parent,modal=True)
+    d.set_default_size(1100,650); d.add_button('Fermer',Gtk.ResponseType.CLOSE)
+    box=d.get_content_area(); box.set_spacing(8); box.set_border_width(10)
+    note=Gtk.Label(label='Archives locales : résultats indépendants, aucune certification du support.',xalign=0); note.set_line_wrap(True); box.pack_start(note,False,False,0)
+    combo=Gtk.ComboBoxText(); combo.append('all','Tous les supports'); combo.set_active(0)
+    search=Gtk.SearchEntry(); search.set_placeholder_text('Filtrer : modèle, série, machine, port, test…')
+    line=Gtk.Box(spacing=8); line.pack_start(combo,True,True,0); line.pack_start(search,True,True,0); box.pack_start(line,False,False,0)
+    store=Gtk.ListStore(str,str,str,str,str,int)
+    tree=Gtk.TreeView(model=store)
+    for index,title in enumerate(('Date','Support / série','Opération','Résultat','Incidents / alertes')):
+        col=Gtk.TreeViewColumn(title,Gtk.CellRendererText(),text=index); col.set_resizable(True); tree.append_column(col)
+    left=Gtk.ScrolledWindow(); left.add(tree)
+    right=Gtk.ScrolledWindow(); view=Gtk.TextView(editable=False,cursor_visible=False,monospace=True,wrap_mode=Gtk.WrapMode.WORD_CHAR); right.add(view)
+    split=Gtk.Paned(orientation=Gtk.Orientation.VERTICAL); split.pack1(left,True,False); split.pack2(right,True,False); split.set_position(300); box.pack_start(split,True,True,0)
+    status=Gtk.Label(label='Lecture des rapports…',xalign=0); status.set_line_wrap(True); box.pack_start(status,False,False,0)
+    data={'alive':True,'history':None,'shown':[]}
+    def refill(*_):
+        h=data['history']; store.clear(); data['shown']=[]
+        if not h: return
+        gid=combo.get_active_id(); q=search.get_text().casefold(); selected=next((g for g in h['groups'] if g['id']==gid),None)
+        rows=(selected['records'] if selected else h['unassigned'] if gid=='unknown' else [r for g in h['groups'] for r in g['records']]+h['unassigned'])
+        rows=sorted(rows,key=lambda r:(r['date'] or 0,r['id']),reverse=True)
+        matches=[r for r in rows if q in ' '.join(str(r.get(k) or '') for k in ('identity','model_label','machine','port','kind','status','message','id')).casefold()]
+        for r in matches[:2000]:
+            i=r['identity']; obs=r['observations']; flags='Anomalie' if any(o['outcome']=='negative' for o in obs) else 'Alerte' if r.get('operation_warning') or any(o['outcome']=='warning' for o in obs) else 'Voir périmètre'
+            if r.get('archive_conflict'): flags += ' / conflit archive'
+            store.append([format_date(r['date']),r['model_label']+' / '+str(i['serial'] or i['usb_serial'] or '?'),r['kind'],r['status'],flags,len(data['shown'])]); data['shown'].append(r)
+        assessment=selected['assessment'] if selected else 'Sélectionner un support pour son bilan historique.'
+        status.set_text(f"{len(matches)} enregistrement(s), {len(data['shown'])} affichés. {assessment}"+(' Historique partiel : '+str(len(h['errors']))+' avertissement(s).' if h['errors'] else ''))
+        detail = assessment
+        if selected:
+            detail += f"\n{selected['negative_records']} rapport(s) avec anomalie ; {selected['warning_records']} avec alerte."
+            if selected['ambiguous_identity']: detail += '\nNuméro de série partagé entre des identités différentes ; association prudente.'
+            detail += '\n\nDernier résultat enregistré / historique par axe :'
+            for axis in AXES:
+                latest=selected['last_by_axis'][axis]; counts=selected['history_by_axis'][axis]
+                detail += '\n'+AXIS_LABEL[axis]+' : '+(format_date(latest['date'])+' — '+latest['text'] if latest else 'non évalué')
+                detail += f" | historique : {counts['negative']} anomalie(s), {counts['warning']} alerte(s), {counts['positive']} positif(s)."
+        if h['errors']: detail += '\n\nAvertissements de lecture :\n'+'\n'.join(h['errors'][:50])
+        view.get_buffer().set_text(detail)
+    def chosen(sel):
+        model,it=sel.get_selected()
+        if it is not None:
+            n=model.get_value(it,5)
+            if 0<=n<len(data['shown']): view.get_buffer().set_text(row_text(data['shown'][n]))
+    tree.get_selection().connect('changed',chosen); combo.connect('changed',refill); search.connect('search-changed',refill)
+    def done(h,error):
+        if not data['alive']: return False
+        if error: status.set_text('Historique indisponible : '+error); return False
+        data['history']=h
+        for g in h['groups']:
+            combo.append(g['id'],support_label(g['identity'])+(' — identité ambiguë' if g['ambiguous_identity'] else ''))
+        combo.append('unknown','Identité insuffisante / non regroupée'); refill(); return False
+    def work():
+        try: GLib.idle_add(done,load_history(root,legacy_benchmark,legacy_diagnostic),None)
+        except Exception as exc: GLib.idle_add(done,None,str(exc))
+    d.show_all(); threading.Thread(target=work,daemon=True).start()
+    try: d.run()
+    finally: data['alive']=False; d.destroy()
+
+
+def self_test():
+    import tempfile
+    import unittest
+    from unittest.mock import patch
+
+    class Tests(unittest.TestCase):
+        def setUp(self):
+            t=tempfile.TemporaryDirectory(); self.addCleanup(t.cleanup)
+            self.root=Path(t.name); (self.root/'Rapports').mkdir(); (self.root/'Benchmarks').mkdir()
+            self.legacy=self.root/'legacy'; self.legacy.mkdir()
+            self.support=dict(model='Test USB',capacity_bytes=1024**3,serial='SERIAL-A',usb_serial='USB-A',
+                              usb_vendor_id='1234',usb_product_id='abcd',usb_port='1-1',negotiated_mbps=5000)
+        def engine(self, ident='a'*32, status='success', date=100, **state):
+            value=dict(mode='verify',status=status,integrity='verified',version='2.0.0-rc4-dev7',
+                       metrics=dict(metadata=dict(support=dict(self.support),machine='f'*64,logical_bytes=12),
+                                    counts=dict(verified_bytes=12)))
+            value.update(state)
+            return dict(id=ident,kind='verification',status=status,started=date,detail=dict(state=value))
+        def benchmark(self, ident='b'*32, kind='benchmark-sequentiel', **data):
+            d=dict(schema=2,profile='sequential',status='success',integrity=True,bytes=12,
+                   disk=dict(model='Test USB',size=1024**3,serial='SERIAL-A'),
+                   usb=dict(serial='USB-A',vendor_id='1234',product_id='abcd',port='1-2',speed=dict(mbps=480)),
+                   volume=dict(filesystem='vfat',uuid='A1'),timestamp='2026-01-01T10:00:00+00:00')
+            d.update(data)
+            return dict(id=ident,kind=kind,status=d['status'],started=200,detail=d)
+        def save(self, data, name, folder='Rapports'):
+            p=self.root/folder/(name+'.json'); p.write_text(json.dumps(data)); return p
+        def load(self): return load_history(self.root,self.legacy)
+        def test_same_support_different_port_machine_filesystem_and_uuid(self):
+            self.save(self.engine(),'one'); self.save(self.benchmark(),'two','Benchmarks')
+            h=self.load(); self.assertEqual(len(h['groups']),1)
+            g=h['groups'][0]; self.assertEqual(g['record_count'],2)
+            self.assertEqual({r['port'] for r in g['records']},{'1-1','1-2'})
+        def test_new_format_does_not_clear_alert(self):
+            self.save(self.engine(status='error',integrity='échec — vérification incomplète',read_alert={'classification':'unstable_target'}),'bad')
+            self.save(self.engine('b'*32,date=300),'later'); g=self.load()['groups'][0]
+            self.assertEqual(g['negative_records'],1); self.assertIn('Anomalies historiques',g['assessment'])
+            self.assertEqual(g['last_by_axis']['content']['outcome'],'positive')
+            self.assertEqual(g['history_by_axis']['stability']['negative'],1)
+        def test_identical_model_capacity_not_enough(self):
+            self.support.update(serial=None,usb_serial=None)
+            self.save(self.engine(),'one'); h=self.load(); self.assertFalse(h['groups']); self.assertEqual(len(h['unassigned']),1)
+        def test_missing_vid_no_group(self):
+            self.support['usb_vendor_id']=None; self.save(self.engine(),'one'); self.assertEqual(len(self.load()['unassigned']),1)
+        def test_placeholder_serial_no_group(self):
+            self.support.update(serial='0000000000',usb_serial='unknown'); self.save(self.engine(),'one'); self.assertFalse(self.load()['groups'])
+        def test_same_serial_conflicting_capacity_not_merged(self):
+            self.save(self.engine(),'one'); self.support['capacity_bytes']+=512; self.save(self.engine('c'*32),'two')
+            h=self.load(); self.assertEqual(len(h['groups']),2); self.assertTrue(all(g['ambiguous_identity'] for g in h['groups']))
+        def test_missing_serial_is_not_wildcard(self):
+            self.save(self.engine(),'one'); self.support['usb_serial']=None; self.save(self.engine('c'*32),'two')
+            self.assertEqual(len(self.load()['groups']),2)
+        def test_two_different_serials_not_merged(self):
+            self.save(self.engine(),'one'); self.support.update(serial='SERIAL-B',usb_serial='USB-B'); self.save(self.engine('c'*32),'two')
+            h=self.load(); self.assertEqual(len(h['groups']),2); self.assertFalse(any(g['ambiguous_identity'] for g in h['groups']))
+        def test_fat_success_not_content_success(self):
+            r=normalize(self.engine(status='error',integrity='non contrôlée',fat_check={'status':'clean'}),'x')
+            self.assertTrue(any(o['axis']=='filesystem' and o['outcome']=='positive' for o in r['observations']))
+            self.assertFalse(any(o['axis']=='content' and o['outcome']=='positive' for o in r['observations']))
+        def test_source_instability_not_target_defect(self):
+            r=normalize(self.engine(status='error',integrity='non contrôlée',read_alert={'classification':'unstable_source'}),'x')
+            self.assertFalse(any(o['axis']=='stability' and o['outcome']=='negative' for o in r['observations']))
+            self.assertIn('unstable_source',r['alert_codes'])
+        def test_targeted_success_not_global(self):
+            r=normalize(self.engine(integrity='contrôle ciblé conforme',file_diagnostic=dict(status='completed',verdict='conforming',reference=dict(path='test.dat',expected_bytes=8))),'x')
+            self.assertIn('un fichier',r['scope']); self.assertIn('pas de validation globale',r['observations'][0]['text'])
+            self.assertFalse(any(o['axis']=='boot' for o in r['observations']))
+        def test_benchmark_loss_with_success_code(self):
+            r=normalize(self.benchmark(integrity=False),'x'); self.assertEqual(r['observations'][0]['outcome'],'negative')
+        def test_f3_loss_even_if_return_success(self):
+            r=normalize(self.benchmark(kind='integrite-f3',profile='f3-free-space',integrity=True,lost_bytes=512),'x')
+            self.assertEqual(r['observations'][0]['outcome'],'negative')
+        def test_raw_partial_not_positive(self):
+            r=normalize(self.benchmark(kind='integrite-bloc',profile='raw-full',verified_bytes=1,written_bytes=12,lost_bytes=0,sync_ok=True),'x')
+            self.assertEqual(r['observations'][0]['outcome'],'warning')
+        def test_raw_full_scope_not_capacity(self):
+            r=normalize(self.benchmark(kind='integrite-bloc',profile='raw-full',bytes=1024**3,verified_bytes=1024**3,written_bytes=1024**3,lost_bytes=0,sync_ok=True),'x')
+            self.assertEqual(r['observations'][0]['outcome'],'positive'); self.assertFalse(any(o['axis']=='capacity' for o in r['observations']))
+        def test_f3_incomplete_coverage_not_positive(self):
+            r=normalize(self.benchmark(kind='integrite-f3',profile='f3-free-space',bytes=512,verified_bytes=512,written_bytes=512,lost_bytes=0,free_before_bytes=1024,coverage_tolerance_bytes=16,free_after_write_bytes=512),'x')
+            self.assertEqual(r['observations'][0]['outcome'],'warning')
+        def test_f3_complete_coverage_positive_limited(self):
+            r=normalize(self.benchmark(kind='integrite-f3',profile='f3-free-space',bytes=1024,verified_bytes=1024,written_bytes=1024,lost_bytes=0,free_before_bytes=1024,coverage_tolerance_bytes=16,free_after_write_bytes=0),'x')
+            self.assertEqual(r['observations'][0]['outcome'],'positive'); self.assertEqual(r['scope'],'espace libre du volume')
+        def test_raw_claim_smaller_than_capacity_not_positive(self):
+            r=normalize(self.benchmark(kind='integrite-bloc',profile='raw-full',verified_bytes=12,written_bytes=12,lost_bytes=0,sync_ok=True),'x')
+            self.assertEqual(r['observations'][0]['outcome'],'warning')
+        def test_copied_archive_dedup(self):
+            a=self.engine(); self.save(a,'one'); self.save(a,'copy','Benchmarks')
+            g=self.load()['groups'][0]; self.assertEqual(g['record_count'],1); self.assertEqual(len(g['records'][0]['sources']),2)
+        def test_contradictory_same_id_preserves_negative(self):
+            self.save(self.engine(),'one'); self.save(self.engine(status='error',integrity='échec — vérification complète'),'two')
+            h=self.load(); g=h['groups'][0]; self.assertTrue(h['partial']); self.assertTrue(g['archive_conflict']); self.assertEqual(g['negative_records'],1)
+        def test_legacy_raw_duplicate(self):
+            b=self.benchmark(); self.save(b,'wrapped','Benchmarks'); (self.legacy/'raw.json').write_text(json.dumps(b['detail']))
+            g=self.load()['groups'][0]; self.assertEqual(g['record_count'],1); self.assertEqual(len(g['records'][0]['sources']),2)
+        def test_legacy_raw_unwrapped(self):
+            (self.legacy/'raw.json').write_text(json.dumps(self.benchmark()['detail'])); h=self.load()
+            self.assertEqual(h['groups'][0]['record_count'],1); self.assertTrue(h['groups'][0]['records'][0]['id'].startswith('ancien-'))
+        def test_bad_archive_and_symlink_not_read(self):
+            self.save(self.engine(),'ok'); (self.root/'Rapports'/'bad.json').write_text('{'); (self.root/'Rapports'/'link.json').symlink_to(self.root/'Rapports'/'ok.json')
+            h=self.load(); self.assertEqual(len(h['errors']),2); self.assertEqual(h['groups'][0]['record_count'],1)
+        def test_fifo_refused_without_blocking(self):
+            os.mkfifo(self.root/'Rapports'/'fifo.json'); self.assertTrue(self.load()['partial'])
+        def test_limit_reported(self):
+            self.save(self.engine(),'a'); self.save(self.engine('c'*32),'b')
+            with patch.dict(globals(),MAX_REPORTS=1): self.assertTrue(self.load()['partial'])
+        def test_partial_bytes_budget_reported(self):
+            self.save(self.engine(),'a'); self.save(self.engine('c'*32),'b')
+            with patch.dict(globals(),MAX_TOTAL_BYTES=1): self.assertTrue(self.load()['partial'])
+        def test_read_only_archives(self):
+            p=self.save(self.engine(),'one'); before=p.read_bytes(),p.stat().st_mtime_ns
+            self.load(); self.assertEqual((p.read_bytes(),p.stat().st_mtime_ns),before)
+        def test_interruption_without_identity_not_invented(self):
+            r=normalize(dict(id='a'*32,kind='benchmark-sequentiel',status='interrupted',model='Test USB',detail={}), 'x')
+            self.assertIsNone(r['group']); self.assertEqual(r['observations'][0]['outcome'],'warning')
+        def test_metadata_diagnostic_no_health_verdict(self):
+            d=self.benchmark()['detail']; d['identity']=d.pop('disk'); d['volumes']=[]
+            r=normalize(dict(id='a'*32,kind='diagnostic',status='success',detail=d),'x')
+            self.assertEqual(r['observations'],[]); self.assertIsNotNone(r['group'])
+        def test_prior_alert_retained_in_conforming_report(self):
+            r=normalize(self.engine(prior_read_alert={'classification':'transient_match'}),'x')
+            self.assertTrue(any(o['outcome']=='negative' for o in r['observations']))
+        def test_unknown_date_no_claim_latest(self):
+            e=self.engine(date=None); self.save(e,'one'); self.assertIsNone(self.load()['groups'][0]['last_by_axis']['content'])
+        def test_json_serializable_and_unicode(self):
+            self.support['model']='Clé de test'; self.save(self.engine(),'one'); json.dumps(self.load(),ensure_ascii=False,allow_nan=False)
+        def test_state_initial_support_retained(self):
+            r=normalize(self.engine(status='interrupted',integrity='non contrôlée',metrics={},initial_support=self.support),'x')
+            self.assertIsNotNone(r['group']); self.assertEqual(r['identity_basis'],'sélection initiale')
+        def test_benchmark_selection_support_retained(self):
+            r=normalize(self.benchmark(status='interrupted',integrity=None,disk={},usb={},support=self.support,identity_basis='sélection initiale'),'x')
+            self.assertIsNotNone(r['group']); self.assertEqual(r['observations'][0]['outcome'],'warning')
+    return 0 if unittest.TextTestRunner(verbosity=2).run(unittest.defaultTestLoader.loadTestsFromTestCase(Tests)).wasSuccessful() else 1
+
+
+if __name__ == '__main__':
+    raise SystemExit(self_test())
