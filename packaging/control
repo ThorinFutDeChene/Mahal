@@ -1,5 +1,5 @@
 Package: mahal
-Version: 2.0.0~rc4~dev1
+Version: 2.0.0~rc4~dev2
 Section: utils
 Priority: optional
 Architecture: all
@@ -46,4 +46,5 @@ Description: Windows and SCCM USB creator with read-only USB diagnostics
  Consolidation checks swap, mounted targets, partition identity and
  battery power immediately before destructive or installation actions.
  File-based F3 free-space integrity testing on empty USB volumes.
+ Optional destructive whole-device integrity test with exclusive direct I/O.
  This is a development preview, not a general-purpose ISO writer.

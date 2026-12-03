@@ -1,3 +1,9 @@
+## 2.0.0-rc4-dev2
+
+- Contrôle destructif exhaustif du disque entier, distinct de F3 : sélection du disque démonté, saisie EFFACER, verrou exclusif, descripteur bloc O_DIRECT et identité BLKGETDISKSEQ, abandon des privilèges avant I/O.
+- Écriture de motifs par adresse, synchronisation et relecture intégrale ; couverture et divergence exactes, arrêt coopératif et protection batterie, rapports automatiques et historique distinct. Pas de restauration, formatage ou f3probe.
+- 19 tests supplémentaires (402 au total). Tests sur fichiers et simulations, recette physique et GTK à réaliser.
+
 ## 2.0.0-rc4-dev1
 
 - Profil Intégrité F3 : `f3write`/`f3read` dans un volume USB vide, identité stable, montage unique, exécution sans root et verrou exclusif.

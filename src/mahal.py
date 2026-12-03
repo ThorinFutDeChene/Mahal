@@ -146,6 +146,17 @@ def usb_volume_choices(user, mode, available=None, reserved=()):
                 continue
         except (RuntimeError, OSError, ValueError, KeyError):
             continue
+        if mode == 'raw':
+            try:
+                no_active_swap(disk)
+                require_unmounted_target(disk)
+                usb_single_storage(disk)
+                if not re.fullmatch(r'/dev/sd[a-z]+', expected['path']):
+                    continue
+                result.append(dict(disk=expected, volume=volume_identity(disk), mount=None, mounts=[]))
+            except (RuntimeError, OSError, ValueError, KeyError):
+                pass
+            continue
         nodes = [n for n in walk(disk) if n.get('type') == 'part'] or [disk]
         for node in nodes:
             try:
@@ -298,7 +309,7 @@ def volume_label(src, files, iso):
     return label or fallback
 
 
-VERSION = '2.0.0-rc4-dev1'
+VERSION = '2.0.0-rc4-dev2'
 # Keep the original root-owned job store and global lock for RC1/RC2 compatibility.
 # Changing it would hide earlier checkpoints and permit concurrent legacy workers.
 BASE = Path('/var/lib/thorinux-cle-usb-v2')
@@ -3047,6 +3058,21 @@ def control_locked(action, uid, ident=None):
             fail('; '.join(errors))
 
 
+def load_raw_integrity():
+    import importlib.util
+    name = 'mahal_raw_integrity'
+    if name not in sys.modules:
+        spec = importlib.util.spec_from_file_location(name, Path(__file__).with_name('raw_integrity.py'))
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[name] = module
+        try:
+            spec.loader.exec_module(module)
+        except BaseException:
+            sys.modules.pop(name, None)
+            raise
+    return sys.modules[name]
+
+
 def load_comparison():
     import importlib.util
     name = 'mahal_comparison'
@@ -3195,7 +3221,7 @@ def privileged_benchmark(payload, size):
     uid = auth_uid()
     if not installed_location():
         fail('Benchmark réservé au paquet Debian installé.')
-    load_benchmark().profile(size)
+    kind, _ = load_benchmark().profile(size)
     os.environ['PATH'] = '/usr/sbin:/usr/bin:/sbin:/bin'
     protected_dir(BASE)
     gid = pwd.getpwuid(uid).pw_gid
@@ -3210,6 +3236,25 @@ def privileged_benchmark(payload, size):
             fail('Une opération ou une mise à jour Mahal est déjà en cours.')
         ensure_idle()
         require_safe_power()
+        if kind == 'raw-full':
+            request = json.loads(payload)
+            if request.get('confirmation') != 'EFFACER' or request.get('boot_id') != boot_id():
+                fail('Confirmation destructive ou identité de démarrage manquante.')
+            # Never write privileged reports to user-controlled paths. Keep user
+            # files on a verified non-USB filesystem during this destructive test.
+            local_block_path(documents_for_uid(uid))
+            local_block_path(pwd.getpwuid(uid).pw_dir)
+            expected = request['disk']
+            rawfd = load_raw_integrity().open_target(sys.modules[__name__], expected, pwd.getpwuid(uid).pw_name)
+            try:
+                argv = ['/usr/bin/setpriv', '--reuid=' + str(uid), '--regid=' + str(gid),
+                        '--init-groups', '--no-new-privs', '--inh-caps=-all', '--ambient-caps=-all',
+                        '--bounding-set=-all', '--reset-env', '/usr/bin/python3', '-I', '-B',
+                        str(Path(__file__).resolve()), '--raw-worker', json.dumps(expected), str(rawfd), str(fd)]
+                require_safe_power()
+                return subprocess.run(argv, pass_fds=(rawfd,fd), check=False).returncode
+            finally:
+                os.close(rawfd)
         # Pass only the read-only lock fd: even if this supervisor exits, the worker
         # retains the same locked file description until its cleanup has completed.
         argv = ['/usr/bin/setpriv', '--reuid=' + str(uid), '--regid=' + str(gid),
@@ -3237,6 +3282,26 @@ def benchmark_worker(payload, size, fd_text):
         return module.worker(sys.modules[__name__], json.loads(payload), size, lock_fd=fd)
     finally:
         os.close(fd)
+
+
+def raw_worker(payload, raw_fd_text, lock_fd_text):
+    load_benchmark().require_user()
+    if not installed_location():
+        fail('Worker réservé au paquet Debian installé.')
+    fd, lock_fd = int(raw_fd_text), int(lock_fd_text)
+    if fd == lock_fd:
+        fail('Descripteurs invalides.')
+    st = os.fstat(lock_fd)
+    expected_lock = (BASE / 'launch.lock').stat()
+    if (st.st_uid != 0 or not stat.S_ISREG(st.st_mode) or st.st_mode & 0o022 or
+            (st.st_dev, st.st_ino) != (expected_lock.st_dev, expected_lock.st_ino)):
+        fail('Verrou système absent ou invalide.')
+    fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    try:
+        return load_raw_integrity().worker(sys.modules[__name__], json.loads(payload), fd)
+    finally:
+        os.close(fd)
+        os.close(lock_fd)
 
 
 def gui():
@@ -3316,6 +3381,8 @@ def gui_main(abnormal, log_event):
     recovery_box.pack_start(ports_button, True, True, 0)
     benchmark_button = Gtk.Button(label='Benchmark USB / Intégrité F3')
     recovery_box.pack_start(benchmark_button, True, True, 0)
+    raw_button = Gtk.Button(label='Intégrité disque entier (effacer)')
+    recovery_box.pack_start(raw_button, True, True, 0)
     box.pack_start(recovery_box, False, False, 0)
     recover_button = Gtk.Button(label='Reprendre cette tâche')
     journal_button = Gtk.Button(label='Consulter le journal')
@@ -3574,7 +3641,8 @@ def gui_main(abnormal, log_event):
 
     def choose_usb_volume(mode):
         titles = {'create': 'Choisir la clé à créer', 'resume': 'Choisir le volume à reprendre',
-                  'verify': 'Choisir le volume à vérifier', 'benchmark': 'Choisir le volume à tester'}
+                  'verify': 'Choisir le volume à vérifier', 'benchmark': 'Choisir le volume à tester',
+                  'raw': 'Choisir le disque USB entier — TEST DESTRUCTIF'}
         d = Gtk.Dialog(title=titles[mode], transient_for=window, modal=True)
         d.set_default_size(850, 380)
         d.add_button('Annuler', Gtk.ResponseType.CANCEL)
@@ -3585,6 +3653,8 @@ def gui_main(abnormal, log_event):
         intro = Gtk.Label(xalign=0, wrap=True)
         if mode == 'create':
             intro.set_text('Choisissez un volume ou un disque USB non partitionné. La création effacera le DISQUE ENTIER après confirmation et contrôles.')
+        elif mode == 'raw':
+            intro.set_text('Test destructif du disque entier. Démontez toutes les partitions dans Disques, sans éjecter la clé. Sauvegardez toutes les données. Le test écrit puis relit toute la capacité ; aucun formatage automatique.')
         elif mode == 'benchmark':
             intro.set_text('Volumes USB montés en écriture et vérifiables uniquement. Si nécessaire, montez le volume dans Disques puis cliquez sur Actualiser.')
         else:
@@ -4139,13 +4209,14 @@ def gui_main(abnormal, log_event):
             comparison_button.set_sensitive(ready and not launching)
             ports_button.set_sensitive(ready and not global_busy and not launching)
             benchmark_button.set_sensitive(ready and not global_busy and not launching and not low_power)
+            raw_button.set_sensitive(ready and not global_busy and not launching and not low_power)
             update_idle = not global_busy and not launching and not error
             channel.set_sensitive(ready and not update_flow.checking and not launching)
             check_button.set_sensitive(ready and not update_flow.checking and not launching)
             install_button.set_sensitive(ready and bool(update_candidate) and update_idle and not update_flow.checking and not low_power)
         except Exception as exc:
             update_idle = False
-            for b in (*buttons.values(), pause,cancel,clean,priority,eject_button,recover_button,install_button,benchmark_button,ports_button,comparison_button):
+            for b in (*buttons.values(), pause,cancel,clean,priority,eject_button,recover_button,install_button,benchmark_button,raw_button,ports_button,comparison_button):
                 b.set_sensitive(False)
             pages[None]['info'].set_text('État indisponible : '+str(exc))
         finally:
@@ -4364,6 +4435,38 @@ def gui_main(abnormal, log_event):
             open_eject(preferred=payload['disk'])
 
     benchmark_button.connect('clicked', open_benchmark)
+
+    def open_raw_test(*_):
+        nonlocal launching
+        refresh()
+        if update_flow.blocked or not update_idle:
+            return
+        request = False
+        payload = None
+        launching = True
+        refresh()
+        try:
+            require_safe_power()
+            choice = choose_usb_volume('raw')
+            if not choice:
+                return
+            expected = choice['disk']
+            load_raw_integrity().check_target(sys.modules[__name__], expected, user)
+            root = reports.ensure_folders()
+            reports.state_root().mkdir(mode=0o700,parents=True,exist_ok=True)
+            for path in (root, root/'Rapports', root/'Journaux', root/'Historique', reports.state_root()):
+                local_block_path(path)
+            payload = dict(path=expected['path'], disk=expected, boot_id=boot_id())
+            request = load_benchmark().show_dialog(window, payload, str(Path(__file__).resolve()), reports, raw=True)
+        except Exception as exc:
+            dialog('Contrôle intégral indisponible', str(exc), Gtk.MessageType.ERROR)
+        finally:
+            launching = False
+            refresh()
+        if request and payload:
+            open_eject(preferred=payload['disk'])
+
+    raw_button.connect('clicked', open_raw_test)
 
     def open_eject(*_, preferred=None, task_id=None):
         nonlocal launching, manual_ejecting, manual_ejecting_for
@@ -5562,6 +5665,35 @@ def self_test():
                 self.assertIsNone(report_watcher(self.root, {'uid': 0, 'gid': 0}))
                 popen.assert_not_called()
 
+        def test_raw_supervisor_requires_confirmation_and_boot(self):
+            with patch.object(module, 'BASE', self.root), patch.object(module,'auth_uid',return_value=1000), \
+                    patch.object(module,'installed_location',return_value=True), patch.object(module,'protected_dir'), \
+                    patch.object(module,'ensure_idle'), patch.object(module,'require_safe_power'), \
+                    patch.object(module.pwd,'getpwuid',return_value=Mock(pw_gid=1000)), \
+                    patch.object(os,'fstat',return_value=Mock(st_uid=0,st_mode=stat.S_IFREG|0o600)), \
+                    patch.object(module,'boot_id',return_value='boot'), patch.object(module,'load_raw_integrity') as raw:
+                for request in ({},{'confirmation':'EFFACER','boot_id':'old'}):
+                    with self.assertRaisesRegex(RuntimeError,'Confirmation'):
+                        privileged_benchmark(json.dumps(request),'raw')
+                raw.assert_not_called()
+
+        def test_raw_supervisor_passes_only_pinned_disk_and_lock(self):
+            with patch.object(module, 'BASE', self.root), patch.object(module,'auth_uid',return_value=1000), \
+                    patch.object(module,'installed_location',return_value=True), patch.object(module,'protected_dir'), \
+                    patch.object(module,'ensure_idle'), patch.object(module,'require_safe_power') as power, \
+                    patch.object(module.pwd,'getpwuid',return_value=Mock(pw_gid=1000,pw_name='user',pw_dir='/home/user')), \
+                    patch.object(os,'fstat',return_value=Mock(st_uid=0,st_mode=stat.S_IFREG|0o600)), \
+                    patch.object(module,'boot_id',return_value='boot'), patch.object(module,'local_block_path'), \
+                    patch.object(module,'documents_for_uid',return_value=self.root), \
+                    patch.object(module,'load_raw_integrity') as raw, patch.object(subprocess,'run',return_value=Mock(returncode=0)) as run:
+                raw.return_value.open_target.return_value=os.open('/dev/null',os.O_RDONLY)
+                self.assertEqual(privileged_benchmark(json.dumps({'confirmation':'EFFACER','boot_id':'boot','disk':{'path':'/dev/sda'}}),'raw'),0)
+                argv=run.call_args.args[0]
+                self.assertIn('--raw-worker',argv)
+                self.assertIn('--bounding-set=-all',argv)
+                self.assertEqual(run.call_args.kwargs['pass_fds'],tuple(map(int,argv[-2:])))
+                self.assertEqual(power.call_count,2)
+
         def test_benchmark_supervisor_drops_privileges_and_holds_lock(self):
             with patch.object(module, 'BASE', self.root), \
                     patch.object(module, 'auth_uid', return_value=1000), \
@@ -6646,15 +6778,18 @@ if __name__ == '__main__':
             ports_result = load_ports().self_test()
             benchmark_result = load_benchmark().self_test()
             f3_result = load_benchmark().load_f3().self_test()
+            raw_result = load_raw_integrity().self_test()
             reports_result = load_reports().self_test()
             monitor_result = load_io_monitor().self_test()
             progress_result = load_progress().self_test()
             comparison_result = load_comparison().self_test()
-            sys.exit(1 if engine_result or diagnostic_result or update_result or ports_result or benchmark_result or f3_result or reports_result or monitor_result or progress_result or comparison_result else 0)
+            sys.exit(1 if engine_result or diagnostic_result or update_result or ports_result or benchmark_result or f3_result or raw_result or reports_result or monitor_result or progress_result or comparison_result else 0)
         elif len(sys.argv) == 4 and sys.argv[1] == '--benchmark':
             sys.exit(privileged_benchmark(*sys.argv[2:]))
         elif len(sys.argv) == 5 and sys.argv[1] == '--benchmark-worker':
             sys.exit(benchmark_worker(*sys.argv[2:]))
+        elif len(sys.argv) == 5 and sys.argv[1] == '--raw-worker':
+            sys.exit(raw_worker(*sys.argv[2:]))
         elif len(sys.argv) == 3 and sys.argv[1] == '--check-update':
             print(json.dumps(load_updates().check(sys.argv[2]), ensure_ascii=False, indent=2))
         elif len(sys.argv) == 7 and sys.argv[1] == '--install-update':

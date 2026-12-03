@@ -18,7 +18,7 @@ MAX_FILES = 20000
 STATUS = {'success': 'Réussi', 'error': 'Échec', 'interrupted': 'Interrompu',
           'cancelled': 'Annulé', 'running': 'En cours', 'paused': 'En pause', 'queued': 'En attente'}
 KINDS = {'sequential': 'Gros fichier', 'prolonged': 'Prolongé', 'small-files': 'Petits fichiers',
-         'f3-free-space': 'Intégrité F3', 'creation': 'Création', 'reprise': 'Reprise', 'verification': 'Vérification', 'benchmark': 'Benchmark'}
+         'f3-free-space': 'Intégrité F3', 'raw-full': 'Intégrité disque entier', 'creation': 'Création', 'reprise': 'Reprise', 'verification': 'Vérification', 'benchmark': 'Benchmark'}
 ENGINE_MODES = {'creation': 'create', 'reprise': 'resume', 'verification': 'verify'}
 
 
@@ -195,7 +195,7 @@ def normalize_f3(record, data, source):
     status = row['status']
     if status == 'success' and data.get('status') != 'success':
         status = 'inconnu'
-    row.update(kind='f3-free-space',status=status,model=text(disk.get('model')) or row['model'],
+    row.update(kind='raw-full' if record.get('kind') == 'integrite-bloc' else 'f3-free-space',status=status,model=text(disk.get('model')) or row['model'],
                serial=text(disk.get('serial')),capacity=integer(disk.get('size')),
                filesystem=text(vol.get('filesystem')),port=text(usb.get('port')),
                controller=text(usb.get('controller')),usb_mbps=number(obj(usb.get('speed')).get('mbps')),
@@ -215,11 +215,11 @@ def normalize(record, source):
     if not isinstance(record,dict):
         raise ValueError('Objet JSON attendu.')
     kind = record.get('kind')
-    if isinstance(kind,str) and (kind.startswith('benchmark') or kind in ENGINE_MODES or kind == 'integrite-f3'):
+    if isinstance(kind,str) and (kind.startswith('benchmark') or kind in ENGINE_MODES or kind in ('integrite-f3','integrite-bloc')):
         if not isinstance(record.get('id'),str) or not re.fullmatch(r'[0-9a-f]{32}',record['id']):
             raise ValueError('Identifiant de rapport absent ou invalide.')
         detail = obj(record.get('detail'))
-        if kind == 'integrite-f3':
+        if kind in ('integrite-f3','integrite-bloc'):
             return normalize_f3(record,detail,source)
         return normalize_benchmark(record, detail, source) if kind.startswith('benchmark') else normalize_engine(record,detail,source)
     # DEV4 archives in the old XDG directory are raw benchmark reports.
@@ -335,7 +335,7 @@ def detail_text(row):
                 lines.append(label+' : '+', '.join(p+' '+numeric(v,1,' ms') for p,v in row['latencies'][k].items()))
     if row.get('f3'):
         f3=row['f3']
-        lines += ['Contrôle F3 de l’espace libre — verdict : '+value_label(f3['verdict'])]
+        lines += [('Contrôle destructif du disque entier' if row['kind']=='raw-full' else 'Contrôle F3 de l’espace libre')+' — verdict : '+value_label(f3['verdict'])]
         for k,label in [('free_before_bytes','Espace libre initial'),('written_bytes','Écrit'),('verified_bytes','Vérifié'),('ok_bytes','Conforme'),('lost_bytes','Perdu'),('corrupted_bytes','Corrompu'),('changed_bytes','Modifié'),('overwritten_bytes','Écrasé')]:
             lines.append(label+' : '+numeric(f3[k],MIB,' Mio'))
     if row['block']:
@@ -512,6 +512,14 @@ def self_test():
                                                           support=dict(model='Test',serial='ABC',usb_port='2-1.3',negotiated_mbps=5000,capacity_bytes=8*2**30)))))
 
     class Tests(unittest.TestCase):
+        def test_raw_history_unranked(self):
+            row=normalize(record(dict(status='success',profile='raw-full',verdict='no_anomaly',integrity=True,bytes=4096,written_bytes=4096,verified_bytes=4096,ok_bytes=4096,lost_bytes=0),kind='integrite-bloc'), 'raw.json')
+            self.assertEqual(row['kind'],'raw-full')
+            self.assertIsNone(row['cohort'])
+            self.assertEqual(row['f3']['ok_bytes'],4096)
+            self.assertIn('Contrôle destructif du disque entier',detail_text(row))
+            self.assertEqual(filtered([row], 'raw-full'),[row])
+
         def test_f3_history_unranked(self):
             r=record(dict(status='error',profile='f3-free-space',verdict='corruption_detected',
                           integrity=False,bytes=1024,written_bytes=1024,verified_bytes=1024,

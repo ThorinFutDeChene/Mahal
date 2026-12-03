@@ -1,8 +1,8 @@
-# Mahal 2.0.0-rc4-dev1 — Intégrité F3
+# Mahal 2.0.0-rc4-dev2 — Contrôle intégral du disque
 
-- Profil F3 dans Benchmark USB / Intégrité F3 : remplissage et validation de l'espace libre d'un volume USB vide et sauvegardé.
-- Dépendance Ubuntu `f3`, exécution non privilégiée des deux outils, verrou commun ; pas de formatage ou d'écriture brute.
-- Compteurs exacts, verdict distinct, archives automatiques, historique d'intégrité hors classement de débit. En cas d'échec, fichiers de test conservés.
-- 383 tests automatisés. F3 réel, GTK et matériel USB à valider. Test intégral et vérification après reconnexion non inclus. RC3 matérielle non clôturée.
+- Nouveau test **DESTRUCTIF** : écriture et relecture de toute la capacité logique du disque USB démonté. Saisir EFFACER et autoriser Polkit ; sauvegarde impérative.
+- Verrou système et O_EXCL, identité BLKGETDISKSEQ, descripteur O_DIRECT transmis au worker sans privilèges. Aucun formatage ou f3fix automatique, aucune reprise du test.
+- Couverture et divergences, arrêt coopératif batterie/annulation, synchronisation, rapports automatiques, historique séparé. F3 espace libre reste disponible.
+- 402 tests sur simulations et fichiers ordinaires ; USB réel, GTK et Polkit à valider. Test après reconnexion non inclus. RC3 matérielle non clôturée.
 
-Installer via le gestionnaire de mises à jour DEV après la fin des tâches en cours.
+Installer via la mise à jour DEV après la fin des tâches en cours.

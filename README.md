@@ -2,7 +2,7 @@
 
 Logiciel de Thorinux Systems pour Ubuntu, développé en Python 3 / GTK 3.
 
-**État : développement 2.0.0-rc4-dev1.** Nouveau profil F3 pour le contrôle de l’espace libre d’un volume USB vide ; historique d’intégrité distinct des benchmarks. La recette matérielle RC3 reste à terminer. Consolidation RC3 : contrôles SWAP étendus aux reprises, montages et identités revalidés avant partitionnement/formatage, refus des ISO situées sur un montage de la cible, nouveau contrôle batterie avant APT. Voir `AUDIT_RC3.md` pour les constats et la recette à réaliser. Historique comparatif en lecture seule des benchmarks et des créations, par profil, clé, port et format. Protection batterie : arrêt préventif sous 10 % hors secteur, synchronisation ciblée, démontage normal, conservation des points de reprise. Reprise explicite depuis chaque onglet interrompu, sans proposition automatique au lancement ; une reprise réutilise le même onglet et archive la tentative précédente. Benchmark de 2 000 petits fichiers, latences applicatives et profil prolongé de 3 Gio. Sélection directe des volumes USB, sans recherche du dossier racine. Les annulations volontaires suivent le cycle des onglets terminés ; reprise explicite depuis Nouvelle tâche. Retrait sécurisé automatique après annulation volontaire et propre. Fermeture automatique des onglets terminés, refus de capacité en rouge et gras, tentative de retrait sécurisé après refus de capacité. Suivi individuel et graphique des E/S bloc conservés. Les deux tâches simultanées, priorités et contrôles de la DEV11 restent intégrés. La branche `main` reste réservée aux versions stables après validation.
+**État : développement 2.0.0-rc4-dev2.** Contrôle destructif exhaustif du disque USB entier (en complément de F3). Profil F3 pour le contrôle de l’espace libre d’un volume USB vide ; historique d’intégrité distinct des benchmarks. La recette matérielle RC3 reste à terminer. Consolidation RC3 : contrôles SWAP étendus aux reprises, montages et identités revalidés avant partitionnement/formatage, refus des ISO situées sur un montage de la cible, nouveau contrôle batterie avant APT. Voir `AUDIT_RC3.md` pour les constats et la recette à réaliser. Historique comparatif en lecture seule des benchmarks et des créations, par profil, clé, port et format. Protection batterie : arrêt préventif sous 10 % hors secteur, synchronisation ciblée, démontage normal, conservation des points de reprise. Reprise explicite depuis chaque onglet interrompu, sans proposition automatique au lancement ; une reprise réutilise le même onglet et archive la tentative précédente. Benchmark de 2 000 petits fichiers, latences applicatives et profil prolongé de 3 Gio. Sélection directe des volumes USB, sans recherche du dossier racine. Les annulations volontaires suivent le cycle des onglets terminés ; reprise explicite depuis Nouvelle tâche. Retrait sécurisé automatique après annulation volontaire et propre. Fermeture automatique des onglets terminés, refus de capacité en rouge et gras, tentative de retrait sécurisé après refus de capacité. Suivi individuel et graphique des E/S bloc conservés. Les deux tâches simultanées, priorités et contrôles de la DEV11 restent intégrés. La branche `main` reste réservée aux versions stables après validation.
 
 ## Périmètre actuel
 
@@ -221,7 +221,7 @@ Télécharger le paquet et `SHA256SUMS.txt` depuis la publication GitHub, vérif
 
 ```sh
 sha256sum --check SHA256SUMS.txt
-sudo apt install ./mahal_2.0.0-rc4-dev1_all.deb
+sudo apt install ./mahal_2.0.0-rc4-dev2_all.deb
 mahal --version
 mahal --self-test
 ```
@@ -234,7 +234,7 @@ Lancer ensuite **Mahal** depuis le menu des applications ou avec `mahal` (sans s
 bash build.sh
 ```
 
-La construction exécute les 383 tests unitaires sur fichiers temporaires et simulations (191 moteur, superviseurs, retrait, mesures, capacité, nettoyage, parallélisme et cycle des onglets, 15 diagnostic, 27 mise à jour et parcours de démarrage, 17 ports USB, 37 benchmark, 22 rapports, 16 surveillance bloc/noyau, 16 progression et graphiques, 24 comparatif, 18 F3) avant de générer le paquet dans `dist/`. Aucun disque USB n'est utilisé par ces tests. Le paquet est indépendant de l'architecture CPU, mais le média produit est destiné au démarrage UEFI x86-64.
+La construction exécute les 402 tests unitaires sur fichiers temporaires et simulations (193 moteur, superviseurs, retrait, mesures, capacité, nettoyage, parallélisme et cycle des onglets, 15 diagnostic, 27 mise à jour et parcours de démarrage, 17 ports USB, 37 benchmark, 22 rapports, 16 surveillance bloc/noyau, 16 progression et graphiques, 25 comparatif, 18 F3, 16 intégrité bloc) avant de générer le paquet dans `dist/`. Aucun disque USB n'est utilisé par ces tests. Le paquet est indépendant de l'architecture CPU, mais le média produit est destiné au démarrage UEFI x86-64.
 
 ## Implantation
 
@@ -262,3 +262,14 @@ Les tests unitaires intégrés ne constituent pas une validation matérielle ou 
 ## Licence
 
 GNU GPL version 3 uniquement (`GPL-3.0-only`). Voir `LICENSE`.
+
+## Contrôle intégral du disque (RC4-dev2)
+
+**DANGER : ce test détruit les données et les partitions de toute la clé.**
+Utilisez une clé de recette sauvegardée. Démontez toutes ses partitions dans Disques, sans éjecter le périphérique. Le bouton « Intégrité disque entier (effacer) » liste uniquement les disques USB entiers, démontés, à identité stable et sans dépendances actives ; la confirmation exige de saisir `EFFACER` puis une autorisation Polkit. Les disques système, complexes, multi-unités, en lecture seule ou non vérifiables sont refusés. Les dossiers Documents, état et domicile doivent être sur un stockage local non USB vérifiable. Aucun démontage forcé.
+
+Le superviseur utilise le verrou système existant, contrôle l'alimentation, puis ouvre la cible en `O_RDWR|O_EXCL|O_DIRECT|O_NOFOLLOW`. Le numéro majeur/mineur, `BLKGETDISKSEQ`, la taille, la géométrie et les montages sont vérifiés avant et après l'ouverture. Le worker reçoit uniquement ce descripteur et le verrou, et perd ses privilèges ; il ne réouvre jamais le disque. Les opérations utilisent des tampons alignés, 4 Mio par bloc, des données SHAKE-256 dépendant de l'adresse, une synchronisation tous les 64 Mio et à la fin, puis une relecture directe de toute la capacité logique annoncée. Les I/O courtes et erreurs ne sont pas assimilées à un succès. Le verrou exclusif protège des montages concurrents ordinaires ; ne pas lancer d'autre outil d'écriture sur ce disque. Linux 64 bits, O_DIRECT, BLKGETDISKSEQ et secteurs logiques 512 ou 4096 octets requis. Pas de repli tamponné, de `f3fix`, de réinitialisation USB ni de formatage automatique.
+
+Le résultat conserve les octets écrits, relus, conformes et divergents, les durées, le premier secteur divergent, l'état de synchronisation et la méthode. Il ne prétend pas déterminer la capacité utilisable contiguë à partir du nombre d'octets conformes ni certifier la rétention après débranchement. Les paramètres du motif sont archivés dans le rapport final pour une future vérification en lecture seule après reconnexion. Rapports automatiques dans Documents/Mahal/Rapports, journal dans Journaux, catégorie distincte dans le comparatif (hors classement de débits). L'annulation, la perte de la fenêtre ou la batterie sous 10 % hors secteur déclenchent un arrêt coopératif et une tentative de synchronisation ; une I/O bloquée peut retarder l'arrêt. Un arrêt brutal peut empêcher la finalisation et le contenu initial n'est jamais restauré. Aucune reprise automatique. Éjection via le bouton dédié et les contrôles UDisks2 existants. Repartitionner et reformater la clé explicitement pour une prochaine utilisation.
+
+F3 (`f3write` / `f3read`) reste disponible pour un volume vide. Le contrôle intégral de cette DEV n'appelle pas `f3probe` : ce dernier est un sondage rapide, tandis que le nouveau mode couvre chaque adresse logique. Voir https://github.com/AltraMayor/f3/blob/master/doc/usage.rst. Les tests de ce paquet sont des simulations et des I/O sur fichiers ordinaires ; la recette physique et GTK demeure nécessaire.
