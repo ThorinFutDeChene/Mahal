@@ -1,3 +1,10 @@
+## 2.0.0-rc4-dev5
+
+- Inventaire de la cible RO et vérification exhaustive tant que les écarts restent stables. Catégories disjointes en nombre et octets attendus ; extras et conflits d'arborescence séparés. Arrêt prudent au premier défaut de lecture, instabilité, déconnexion ou confirmation impossible. Limite de 16 conservée pour la reprise en écriture uniquement.
+- Journal JSONL détaillé des anomalies et confirmations SHA-256, aperçu borné dans l'état, export append-only dans Journaux. Aucun changement de données ou de partition lors de cette vérification.
+- Statuts indépendants de copie, intégrité, support et démarrage réel ; alerte de lecture antérieure non levée conservée dans les reprises liées. Le suivi global par support et la réparation dédiée restent au programme.
+- 14 nouveaux tests moteur et 2 tests de rapports prévus ; tests matériels USB, GTK, Polkit et export réel indispensables.
+
 ## 2.0.0-rc4-dev4
 
 - Qualification des divergences SHA-256 : seconde lecture source/cible, démontage/purge ciblée/remontage RO de la cible, empreintes et tailles lues, classification stable/instable/transitoire/E/S et journalisation durable du premier écart.

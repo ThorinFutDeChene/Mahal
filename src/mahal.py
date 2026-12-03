@@ -309,7 +309,7 @@ def volume_label(src, files, iso):
     return label or fallback
 
 
-VERSION = '2.0.0-rc4-dev4'
+VERSION = '2.0.0-rc4-dev5'
 # Keep the original root-owned job store and global lock for RC1/RC2 compatibility.
 # Changing it would hide earlier checkpoints and permit concurrent legacy workers.
 BASE = Path('/var/lib/thorinux-cle-usb-v2')
@@ -860,6 +860,41 @@ def previous_metrics(job, config):
     return result
 
 
+def qualification_axes(state):
+    audit = state.get('verification_audit') or {}
+    alert = unresolved_read_alert(state)
+    kind = (alert or {}).get('classification')
+    support = 'non qualifié — diagnostics de fiabilité distincts'
+    stability = 'non testée spécifiquement'
+    if kind in ('unstable_target', 'transient_match'):
+        support = 'Support non fiable pour un déploiement — lectures incohérentes détectées'
+        stability = 'instabilité ou anomalie transitoire constatée'
+    elif kind == 'unstable_source':
+        support = 'non qualifié — source instable, cause du défaut non isolée'
+        stability = 'source instable'
+    elif alert and alert.get('error_side') == 'source':
+        support = 'non qualifié — erreur de lecture de la source, cause du défaut non isolée'
+        stability = 'contrôle de la source non concluant'
+    elif alert:
+        support = 'suspect / contrôle non concluant — alerte de lecture non levée, cause non isolée'
+        stability = 'contrôle interrompu ou anomalie non résolue'
+    elif audit.get('complete') and audit.get('hash_events'):
+        stability = 'aucune variation détectée dans les confirmations effectuées ; portée limitée'
+    if not alert and audit and any(audit.get('categories', {}).get(k, {}).get('files', 0)
+                                   for k in ('divergent', 'missing', 'conflict')):
+        support = 'non qualifié — anomalies de contenu ; cause non isolée'
+    fat = (state.get('fat_check') or {}).get('status')
+    return dict(creation=state.get('creation_status') or 'non renseignée (ancienne tâche)',
+                integrity='conforme' if state.get('integrity') == 'verified' else state.get('integrity') or 'non contrôlée',
+                support=support, boot='non testé — UEFI / Secure Boot à vérifier réellement',
+                filesystem={'clean': 'aucune anomalie détectée par fsck', 'anomaly': 'anomalie signalée',
+                            'unavailable': 'contrôle impossible', 'interrupted': 'contrôle interrompu',
+                            'running': 'en cours'}.get(fat, 'non contrôlé par fsck dans cette tâche'),
+                read_stability=stability,
+                capacity_estimate='F3probe non réalisé dans cette tâche',
+                exhaustive_support_test='qualification F3 / bloc non réalisée dans cette tâche')
+
+
 def task_summary(state):
     m = state.get('metrics')
     if not m:
@@ -905,7 +940,7 @@ def task_summary(state):
              'Reprise — fichiers initialement manquants / divergents observés : '
              + str(c['resume_missing_files']) + ' / ' + str(c['resume_divergent_files']),
              'Fichiers identiques vérifiés : ' + str(c['verified_files']),
-             'Anomalies observées (contrôle non exhaustif en cas d’arrêt au premier défaut) : '
+             'Anomalies observées (détail et couverture dans le bilan de vérification si disponible) : '
              f'{c["missing_files_observed"]} fichiers manquants, {c["missing_dirs_observed"]} dossiers manquants, '
              f'{c["divergent_files_observed"]} fichiers divergents, {c["extra_entries_observed"]} entrées supplémentaires ou en conflit.',
              'Octets acceptés en écriture (y compris copie partielle) : ' + volume(c['written_bytes']),
@@ -919,6 +954,30 @@ def task_summary(state):
              'Éjection : ' + val((state.get('removal') or {}).get('status')),
              'Méthode : ' + val(state.get('verification_method')), 'Démarrage UEFI / Secure Boot : à tester sur la cible.',
              'Dernier état : ' + val(state.get('message'))]
+    axes = qualification_axes(state)
+    lines += ['', 'STATUTS INDÉPENDANTS', 'Création / copie : ' + axes['creation'],
+              'Intégrité des fichiers : ' + axes['integrity'], 'État du support : ' + axes['support'],
+              'Démarrage réel : ' + axes['boot'], 'Structure du système de fichiers : ' + axes['filesystem'],
+              'Stabilité des lectures : ' + axes['read_stability'], 'Capacité estimée : ' + axes['capacity_estimate'],
+              'Qualification exhaustive du support : ' + axes['exhaustive_support_test']]
+    audit = state.get('verification_audit')
+    if audit:
+        lines += ['', 'INVENTAIRE DE VÉRIFICATION (volumes logiques attendus, catégories disjointes)',
+                  'Arborescence : ' + ('parcourue' if audit['tree_complete'] else 'contrôle incomplet'),
+                  'Contrôle : ' + ('complet' if audit['complete'] else 'incomplet / en cours')]
+        for key in VERIFY_CATEGORIES:
+            row = audit['categories'][key]
+            lines.append(f'{VERIFY_LABELS[key]} : {row["files"]} fichiers — {volume(row["bytes"])}')
+        lines += [f'Dossiers manquants : {audit["missing_dirs"]}',
+                  f'Entrées supplémentaires : {audit["extra_entries"]} dont {audit["extra_files"]} fichiers — {volume(audit["extra_bytes"])} (taille constatée)',
+                  f'Entrées en conflit : {audit["conflict_entries"]} — {volume(audit["conflict_actual_bytes"])} (fichiers rencontrés en conflit)',
+                  f'Erreurs de parcours : {audit["tree_errors"]}',
+                  'Motif de fin / arrêt : ' + val(audit.get('stop_reason')),
+                  (f'Journal détaillé : {audit["journal"]} ({audit["issue_records"]} événements) ; aperçu SHA-256 borné.'
+                   if audit['issue_records'] else 'Aucun événement d’anomalie journalisé.')]
+    if state.get('prior_read_alert'):
+        lines += ['', 'ALERTE ANTÉRIEURE NON LEVÉE', val(state['prior_read_alert'].get('message')),
+                  'Une vérification ultérieure conforme ne réhabilite pas automatiquement le support.']
     if 'pause_seconds' in m:
         lines += ['', 'ORDONNANCEMENT MÉMOIRE', 'Pauses acquittées : ' + duration(m['pause_seconds']),
                   'Temps écoulé hors pauses : ' + duration(m['elapsed_excluding_pauses_seconds']),
@@ -1018,6 +1077,9 @@ class Reporter:
                       'disk': config['disk']['path'], 'model': config['disk'].get('model'), 'updated': time.time(),
                       'bars': [0, 0, 0], 'version': VERSION, 'started': time.time(),
                       'previous_job': config.get('previous_job')}
+        if config.get('prior_read_alert'):
+            self.state['prior_read_alert'] = dict(config['prior_read_alert'])
+            self.state['write_inhibited'] = True
         self.last = 0.0
         self.last_log = None
         self.metrics = None
@@ -1058,6 +1120,11 @@ class Reporter:
         self.metrics.previous = previous_metrics(self.job, config)
         self.state['started'] = self.metrics.started
         self.state['boot_validation'] = 'UEFI à tester'
+        self.state['creation_status'] = 'non applicable — vérification seule' if config['mode'] == 'verify' else 'en cours'
+        self.state['integrity'] = 'non contrôlée'
+        if config.get('prior_read_alert'):
+            self.state['prior_read_alert'] = dict(config['prior_read_alert'])
+            self.state['write_inhibited'] = True
 
     def emit(self, phase, percent, message, status='running', force=False, **metrics):
         now = time.monotonic()
@@ -1070,6 +1137,7 @@ class Reporter:
         if self.metrics is not None:
             self.state['metrics'] = self.metrics.snapshot()
         if self.state.get('metrics'):
+            self.state['qualification'] = qualification_axes(self.state)
             self.state['bilan'] = task_summary(self.state)
         atomic_json(self.job / 'state.json', self.state, 0o640, self.gid)
         # Persistent log: phase changes, pauses and final result. Progress stays in state.json.
@@ -1085,7 +1153,26 @@ class Reporter:
             print(line, flush=True)
             self.last_log = event
 
+    def verification_issue(self, event):
+        path = self.job / 'verification-issues.jsonl'
+        existed = path.exists()
+        line = (json.dumps(event, ensure_ascii=True, separators=(',', ':')) + '\n').encode('ascii')
+        if len(line) > 65536:
+            fail('Entrée du journal de vérification trop longue ; validation interdite.')
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o640)
+        with os.fdopen(fd, 'wb') as f:
+            os.fchown(f.fileno(), 0, self.gid)
+            os.fchmod(f.fileno(), 0o640)
+            f.write(line)
+            f.flush()
+            os.fsync(f.fileno())
+        if not existed:
+            fsync_dir(self.job)
+
     def finish(self, status, message):
+        if self.state.get('creation_status') == 'en cours':
+            self.state['creation_status'] = ('terminée' if status == 'success' else
+                                             'interrompue' if status in ('cancelled', 'interrupted') else 'échouée')
         if self.metrics is not None:
             self.metrics.finish()
         phase = self.state['phase']
@@ -1350,8 +1437,38 @@ HASH_DIAGNOSTIC_METHOD = ('Cible : démontage normal, purge ciblée des buffers 
                           'Lecture tamponnée ; caches internes/loop non garantis.')
 
 
+class VerificationHalt(RuntimeError):
+    def __init__(self, kind, message):
+        super().__init__(message)
+        self.kind = kind
+
+
+def read_alert_from(item):
+    attempt = (item.get('attempts') or [{}])[-1]
+    return dict(classification=item.get('classification'), path=item.get('path'),
+                timestamp=item.get('updated_at'), error_side=attempt.get('error_side'),
+                message=item.get('message'),
+                first_read=(item.get('attempts') or [{}])[0], last_read=attempt)
+
+
+def unresolved_read_alert(state):
+    # Preserve a linked attempt's unresolved warning. Legacy DEV4 records are
+    # also recognized. Stable mismatches alone are not a hardware diagnosis.
+    candidates = [dict(state[key]) for key in ('prior_read_alert', 'read_alert', 'pending_hash_alert')
+                  if isinstance(state.get(key), dict) and state[key]]
+    for item in reversed(state.get('hash_incidents') or []):
+        if isinstance(item, dict) and item.get('classification') in (
+                'pending', 'unstable_source', 'unstable_target', 'transient_match',
+                'read_error', 'length_changed', 'confirmation_failed'):
+            candidates.append(read_alert_from(item))
+    for alert in candidates:
+        if alert.get('classification') in ('unstable_target', 'transient_match'):
+            return alert
+    return candidates[0] if candidates else None
+
+
 def compare_file_hashes(src, dst, rel, size, guard, report, *, phase, recheck=None,
-                        tick=None, read_source=None, read_target=None):
+                        tick=None, read_source=None, read_target=None, audit=None, target_rel=None):
     """One normal comparison; at most one diagnostic retry on a mismatch.
 
     False means a stable mismatch only. Any uncertainty raises and prohibits
@@ -1362,14 +1479,28 @@ def compare_file_hashes(src, dst, rel, size, guard, report, *, phase, recheck=No
             'started_at': time.time(), 'attempts': [],
             'method': HASH_DIAGNOSTIC_METHOD if recheck is not None else 'Test fichiers ordinaires sans remontage'}
     incidents = report.state.setdefault('hash_incidents', [])
+    target_rel = rel if target_rel is None else target_rel
 
     def record(kind, message, inhibit=True):
         item.update(classification=kind, message=message, updated_at=time.time())
-        if not any(x is item for x in incidents):
+        # Keep a bounded preview in state; all final-verification samples go
+        # to a durable, independently archived JSONL. No resume behavior change.
+        if not any(x is item for x in incidents) and (audit is None or len(incidents) < HASH_INCIDENT_LIMIT):
             incidents.append(item)
-        report.state['write_inhibited'] = inhibit
+        if kind == 'pending':
+            report.state['pending_hash_alert'] = read_alert_from(item)
+        elif kind == 'stable_mismatch':
+            report.state.pop('pending_hash_alert', None)
+        else:
+            report.state.pop('pending_hash_alert', None)
+            report.state['read_alert'] = read_alert_from(item)
+        report.state['write_inhibited'] = inhibit or bool(report.state.get('prior_read_alert'))
         report.state['integrity'] = 'échec — vérification incomplète'
+        # Persist the warning before exporting the detail, even if the host
+        # journal fails or the service is interrupted during append.
         report.emit(phase, report.state.get('percent', 0), message, force=True)
+        if audit is not None:
+            audit.hash_event(item)
 
     def sample(retry=False):
         attempt = {'number': len(item['attempts']) + 1, 'timestamp': time.time(),
@@ -1385,7 +1516,8 @@ def compare_file_hashes(src, dst, rel, size, guard, report, *, phase, recheck=No
                     counts = report.metrics.counts
                     counts['hash_diagnostic_bytes'] = counts.get('hash_diagnostic_bytes', 0) + n
             try:
-                attempt[side + '_sha256'] = digest_file(root / rel, size, guard,
+                actual = rel if side == 'source' else target_rel
+                attempt[side + '_sha256'] = digest_file(root / actual, size, guard,
                     None if retry else tick, count).hex()
             except (OSError, DigestLengthError) as exc:
                 attempt.update(error_side=side, errno=getattr(exc, 'errno', None), error=str(exc))
@@ -1393,7 +1525,7 @@ def compare_file_hashes(src, dst, rel, size, guard, report, *, phase, recheck=No
                 label = 'source' if side == 'source' else 'cible'
                 message = f'Erreur de lecture/contrôle {label} : {rel} : {exc}. Écriture interdite ; diagnostic croisé conseillé.'
                 record(kind, message)
-                raise RuntimeError(message) from exc
+                raise VerificationHalt(kind, message) from exc
         return attempt['source_sha256'], attempt['target_sha256']
 
     # Limit only applies once a defect is observed; conforming files are cheap.
@@ -1414,9 +1546,10 @@ def compare_file_hashes(src, dst, rel, size, guard, report, *, phase, recheck=No
     except Exception as exc:
         if item['classification'] == 'pending':
             record('confirmation_failed', f'Confirmation SHA-256 impossible : {rel} : {exc}. Écriture interdite.')
+            raise VerificationHalt('confirmation_failed', item['message']) from exc
         raise
     if first == second:
-        limited = len(incidents) >= HASH_INCIDENT_LIMIT
+        limited = audit is None and len(incidents) >= HASH_INCIDENT_LIMIT
         record('stable_mismatch', f'Empreinte SHA-256 différente et reproductible : {rel}.' +
                (' Limite de divergences atteinte ; arrêt avant toute recopie.' if limited else ''),
                inhibit=limited or phase != 2)
@@ -1434,7 +1567,7 @@ def compare_file_hashes(src, dst, rel, size, guard, report, *, phase, recheck=No
         detail = 'Empreinte cible instable'
     message = f'{detail} : {rel}. Écriture interdite ; tester un autre port/ordinateur, la source et la mémoire si nécessaire.'
     record(kind, message)
-    fail(message)
+    raise VerificationHalt(kind, message)
 
 
 def incomplete_integrity(report):
@@ -1555,54 +1688,288 @@ def stage_copy(src, dst, dirs, files, guard, report, batch, resume, *, prepare_w
         metrics.final_sync_seconds = max(0.0, metrics.sync_seconds - before_sync)
         metrics.final_sync_active = False
     metrics.switch('verification_prepare')
+    report.state['creation_status'] = 'terminée'
     report.emit(2, 100, f'Copie terminée : {copied} copiés, {retained} conservés ; {gib(written)} écrits.',
                 force=True, total=total, done=total, written=written, copied=copied, retained=retained)
+
+
+VERIFY_CATEGORIES = ('conforming', 'divergent', 'missing', 'unreadable', 'unstable',
+                     'unconfirmed', 'conflict', 'unchecked')
+VERIFY_LABELS = {'conforming': 'Conformes', 'divergent': 'Divergents', 'missing': 'Manquants',
+                 'unreadable': 'Illisibles', 'unstable': 'Lectures instables / transitoires',
+                 'unconfirmed': 'Divergences non confirmées', 'conflict': 'En conflit',
+                 'unchecked': 'Non contrôlés'}
+
+
+class VerificationAudit:
+    """Disjoint expected-file categories, logical bytes and separate tree extras."""
+    def __init__(self, report, files, dirs):
+        self.report = report
+        self.metrics = report.metrics
+        self.total_files = len(files)
+        self.total_bytes = sum(size for _, size in files)
+        self.results = {k: {'files': 0, 'bytes': 0} for k in VERIFY_CATEGORIES}
+        self.results['unchecked'] = {'files': self.total_files, 'bytes': self.total_bytes}
+        self.data = dict(schema=1, expected_files=self.total_files, expected_bytes=self.total_bytes,
+                         expected_dirs=len(dirs), categories=self.results, tree_complete=False,
+                         complete=False, missing_dirs=0, extra_entries=0, extra_files=0,
+                         extra_bytes=0, conflict_entries=0, conflict_actual_bytes=0,
+                         tree_errors=0, issue_records=0, hash_events=0, stop_reason=None,
+                         journal='verification-issues.jsonl', started_at=time.time())
+        self.report.state['verification_audit'] = self.data
+        self.report.state['integrity'] = 'en cours'
+        # Reset only final-verification observations (resume counters stay intact).
+        for k in ('verified_files', 'verified_bytes', 'source_read_bytes', 'target_read_bytes',
+                  'missing_files_observed', 'missing_dirs_observed', 'divergent_files_observed',
+                  'extra_entries_observed', 'unreadable_files_observed', 'unstable_files_observed',
+                  'conflict_files_observed', 'unconfirmed_files_observed'):
+            self.metrics.counts[k] = 0
+        self.classified = set()
+        self.first_issue = True
+
+    def issue(self, kind, **fields):
+        event = dict(schema=1, kind=kind, timestamp=time.time(), **fields)
+        # The real Reporter persists it in the root-owned job directory. Tests
+        # use the same interface with ordinary files or an in-memory recorder.
+        try:
+            self.report.verification_issue(event)
+        except OSError as exc:
+            raise RuntimeError('Impossible de conserver le journal local de vérification : ' + str(exc)) from exc
+        self.data['issue_records'] += 1
+        if self.first_issue:
+            self.first_issue = False
+            self.report.state['integrity'] = 'anomalie constatée — vérification en cours'
+            self.report.emit(3, self.report.state.get('percent', 0),
+                             'Anomalie de vérification constatée ; voir le journal détaillé.', force=True)
+
+    def hash_event(self, item):
+        self.issue('hash_diagnostic', diagnostic=item)
+        self.data['hash_events'] += 1
+
+    def mark(self, rel, size, kind, **fields):
+        key = rel.as_posix().casefold()
+        if key in self.classified or kind == 'unchecked' or kind not in self.results:
+            fail('Comptage de vérification incohérent.')
+        self.classified.add(key)
+        self.results['unchecked']['files'] -= 1
+        self.results['unchecked']['bytes'] -= size
+        self.results[kind]['files'] += 1
+        self.results[kind]['bytes'] += size
+        keys = {'conforming': 'verified_files', 'missing': 'missing_files_observed',
+                'divergent': 'divergent_files_observed', 'unreadable': 'unreadable_files_observed',
+                'unstable': 'unstable_files_observed', 'conflict': 'conflict_files_observed',
+                'unconfirmed': 'unconfirmed_files_observed'}
+        # compare_file_hashes also counts observed SHA divergences. Use the
+        # disjoint final categories as the authoritative counters here.
+        self.metrics.counts[keys[kind]] = self.results[kind]['files']
+        self.metrics.counts['verified_bytes'] = self.results['conforming']['bytes']
+        if kind != 'conforming':
+            self.issue(kind, path=rel.as_posix(), expected_bytes=size, **fields)
+
+    def tree_issue(self, kind, path, *, actual_kind=None, actual_bytes=None, error=None):
+        if kind == 'missing_dir':
+            self.data['missing_dirs'] += 1
+            self.metrics.counts['missing_dirs_observed'] = self.data['missing_dirs']
+        elif kind == 'extra':
+            self.data['extra_entries'] += 1
+            if actual_kind == 'file':
+                self.data['extra_files'] += 1
+                self.data['extra_bytes'] += actual_bytes
+        elif kind == 'tree_conflict':
+            self.data['conflict_entries'] += 1
+            if actual_kind == 'file':
+                self.data['conflict_actual_bytes'] += actual_bytes
+        elif kind == 'tree_error':
+            self.data['tree_errors'] += 1
+        self.metrics.counts['extra_entries_observed'] = self.data['extra_entries'] + self.data['conflict_entries']
+        self.issue(kind, path=path, actual_kind=actual_kind, actual_bytes=actual_bytes, error=error)
+
+    def bad(self):
+        return (any(self.results[k]['files'] for k in VERIFY_CATEGORIES
+                    if k not in ('conforming', 'unchecked')) or
+                any(self.data[k] for k in ('missing_dirs', 'extra_entries', 'conflict_entries', 'tree_errors')) or
+                bool(self.report.state.get('pending_hash_alert')))
+
+    def progress(self, active=0):
+        done = self.total_bytes - self.results['unchecked']['bytes']
+        files = self.total_files - self.results['unchecked']['files']
+        return min(99, 100 * (done + files + active) / max(self.total_bytes + self.total_files, 1))
+
+    def publish(self, message, force=False, active=0):
+        self.report.emit(3, self.progress(active), message, force=force,
+                         verified=self.results['conforming']['files'])
+
+    def finish(self):
+        self.data['finished_at'] = time.time()
+        if (sum(x['files'] for x in self.results.values()) != self.total_files or
+                sum(x['bytes'] for x in self.results.values()) != self.total_bytes or
+                any(x['files'] < 0 or x['bytes'] < 0 for x in self.results.values())):
+            fail('Bilan de vérification incohérent ; validation interdite.')
+        self.metrics.counts['divergent_files_observed'] = self.results['divergent']['files']
+        if self.data['complete'] and self.bad():
+            status = 'échec — vérification complète'
+        elif self.data['complete'] and unresolved_read_alert(self.report.state):
+            status = 'contrôle conforme — alerte antérieure non levée'
+        elif self.data['complete']:
+            status = 'vérification complète — validation finale en attente'
+        elif self.bad():
+            status = 'échec — vérification incomplète'
+        else:
+            status = 'vérification incomplète'
+        self.report.state['integrity'] = status
+        if self.bad() or unresolved_read_alert(self.report.state):
+            self.report.state['write_inhibited'] = True
+        self.publish('Bilan SHA-256 : ' + status + ((' ; ' + self.data['stop_reason']) if self.data['stop_reason'] else '.'), force=True)
+
+
+def scan_verification_tree(dst, dirs, files, guard, audit):
+    """Read-only tree inventory; never traverse symlinks or read ambiguous files."""
+    want_dirs = {p.as_posix().casefold(): p for p in dirs}
+    want_files = {p.as_posix().casefold(): (p, size) for p, size in files}
+    seen, conflicts = {}, set()
+
+    def onerror(exc):
+        raise exc
+
+    try:
+        for parent, names, filenames in os.walk(dst, topdown=True, followlinks=False, onerror=onerror):
+            guard.check()
+            names.sort()
+            filenames.sort()
+            for name in names + filenames:
+                guard.check()
+                path = Path(parent) / name
+                rel = path.relative_to(dst)
+                key = rel.as_posix().casefold()
+                # lstat: never follow a link to a different file or device.
+                try:
+                    st = path.lstat()
+                except OSError as exc:
+                    if key in want_files:
+                        source_rel, size = want_files[key]
+                        audit.mark(source_rel, size, 'unreadable', error=str(exc), error_side='target')
+                    raise
+                actual = ('dir' if stat.S_ISDIR(st.st_mode) else 'file' if stat.S_ISREG(st.st_mode)
+                          else 'symlink' if stat.S_ISLNK(st.st_mode) else 'special')
+                size = st.st_size if actual == 'file' else None
+                if actual != 'dir' and name in names:
+                    names.remove(name)
+                expected = 'dir' if key in want_dirs else 'file' if key in want_files else None
+                if expected is None:
+                    audit.tree_issue('extra', rel.as_posix(), actual_kind=actual, actual_bytes=size)
+                elif key in seen or expected != actual:
+                    conflicts.add(key)
+                    audit.tree_issue('tree_conflict', rel.as_posix(), actual_kind=actual, actual_bytes=size)
+                    seen.setdefault(key, (rel, actual, size))
+                else:
+                    seen[key] = (rel, actual, size)
+            audit.publish('Inventaire de la destination en lecture seule ; anomalies journalisées.')
+    except OSError as exc:
+        audit.tree_issue('tree_error', str(getattr(exc, 'filename', None) or '.'), error=str(exc))
+        audit.report.state['read_alert'] = dict(classification='tree_read_error', error_side='target',
+                                              message=str(exc), timestamp=time.time())
+        raise VerificationHalt('read_error', 'Erreur E/S ou de parcours de la destination : ' + str(exc)) from exc
+    audit.data['tree_complete'] = True
+    for key, rel in want_dirs.items():
+        guard.check()
+        if key not in seen:
+            audit.tree_issue('missing_dir', rel.as_posix())
+    return seen, conflicts
 
 
 def stage_verify(src, dst, dirs, files, guard, report, *, recheck=None):
     metrics = report.metrics
     metrics.switch('verify')
-    total = sum(size for _, size in files)
+    audit = VerificationAudit(report, files, dirs)
     checked = 0
-    count = 0
-    incomplete_integrity(report)
-    report.emit(3, 0, 'Vérification indépendante SHA-256 : source et clé.', force=True)
-    try:
-        check_tree(dst, dirs, files, True, guard, metrics)
-    except (Cancelled, BatteryStop):
-        raise
-    except Exception:
-        if any(metrics.counts[k] for k in ('missing_files_observed', 'missing_dirs_observed', 'extra_entries_observed')):
-            report.state['integrity'] = 'échec — vérification incomplète'
-        raise
+    active_read = 0
+    current_size = 0
+    report.emit(3, 0, 'Inventaire et vérification exhaustive SHA-256 en lecture seule.', force=True)
 
     def tick(n):
-        nonlocal checked
+        nonlocal checked, active_read
         checked += n
-        report.emit(3, min(99, 100 * checked / max(2 * total, 1)),
-                    f'Lecture de contrôle {gib(checked)} / {gib(2*total)} ; {count}/{len(files)} fichiers',
-                    verified=count)
+        active_read += n
+        audit.publish(f'Lecture SHA-256 : {gib(checked)} ; '
+                      f'{audit.total_files-audit.results["unchecked"]["files"]}/{audit.total_files} fichiers classés ; '
+                      f'{audit.results["conforming"]["files"]} conformes.', active=min(current_size, active_read//2))
 
-    for rel, size in files:
+    def read_source(n):
+        metrics.counts['source_read_bytes'] += n
+
+    def read_target(n):
+        metrics.counts['target_read_bytes'] += n
+
+    try:
+        seen, conflicts = scan_verification_tree(dst, dirs, files, guard, audit)
+        # Classify structural defects before reading contents, so an early
+        # E/S failure does not hide missing files already proven by the tree.
+        for rel, size in files:
+            guard.check()
+            key = rel.as_posix().casefold()
+            if key in conflicts or any(p.as_posix().casefold() in conflicts for p in rel.parents if p != Path('.')):
+                audit.mark(rel, size, 'conflict', error='Entrée ou dossier parent ambigu / type incompatible.')
+            elif key not in seen:
+                audit.mark(rel, size, 'missing')
+        for rel, size in files:
+            guard.check()
+            current_size, active_read = size, 0
+            key = rel.as_posix().casefold()
+            if key not in audit.classified:
+                target_rel = seen[key][0]
+                try:
+                    st = (dst / target_rel).lstat()
+                except OSError as exc:
+                    audit.mark(rel, size, 'unreadable', error=str(exc), error_side='target')
+                    report.state['read_alert'] = dict(classification='read_error', path=rel.as_posix(),
+                                                      error_side='target', message=str(exc), timestamp=time.time())
+                    raise VerificationHalt('read_error', 'Erreur de lecture/contrôle cible : ' + str(exc)) from exc
+                if not stat.S_ISREG(st.st_mode):
+                    audit.mark(rel, size, 'conflict', error='Type de fichier modifié pendant le contrôle.')
+                    raise VerificationHalt('confirmation_failed', 'Arborescence modifiée pendant la vérification.')
+                if st.st_size != seen[key][2]:
+                    message = 'Taille cible instable entre inventaire et lecture : ' + rel.as_posix()
+                    report.state['read_alert'] = dict(classification='unstable_target', path=rel.as_posix(),
+                                                      error_side='target', message=message, timestamp=time.time())
+                    audit.mark(rel, size, 'unstable', actual_bytes=st.st_size,
+                               previous_actual_bytes=seen[key][2], reason='size_changed')
+                    raise VerificationHalt('unstable_target', message)
+                if st.st_size != size:
+                    audit.mark(rel, size, 'divergent', actual_bytes=st.st_size, reason='size_mismatch')
+                else:
+                    try:
+                        equal = compare_file_hashes(src, dst, rel, size, guard, report, phase=3,
+                                    recheck=recheck, tick=tick, read_source=read_source, read_target=read_target,
+                                    audit=audit, target_rel=target_rel)
+                    except VerificationHalt as exc:
+                        kind = ('unstable' if exc.kind in ('unstable_source', 'unstable_target', 'transient_match') else
+                                'unreadable' if exc.kind in ('read_error', 'length_changed') else 'unconfirmed')
+                        audit.mark(rel, size, kind, reason=exc.kind, error=str(exc))
+                        raise
+                    audit.mark(rel, size, 'conforming' if equal else 'divergent',
+                               **({} if equal else {'reason': 'stable_sha256_mismatch'}))
+            audit.publish(f'Vérification : {audit.total_files-audit.results["unchecked"]["files"]}/{audit.total_files} fichiers classés ; '
+                          f'{audit.results["conforming"]["files"]} conformes.')
         guard.check()
-        a, b = src / rel, dst / rel
-        if b.stat().st_size != size:
-            metrics.counts['divergent_files_observed'] += 1
-            report.state['integrity'] = 'échec — vérification incomplète'
-            fail(f'Taille incorrecte : {rel}')
-        def read_source(n):
-            metrics.counts['source_read_bytes'] += n
-        def read_target(n):
-            metrics.counts['target_read_bytes'] += n
-        if not compare_file_hashes(src, dst, rel, size, guard, report, phase=3,
-                                   recheck=recheck, tick=tick,
-                                   read_source=read_source, read_target=read_target):
-            fail(f'Empreinte SHA-256 différente : {rel}')
-        count += 1
-        metrics.counts['verified_files'] = count
-        metrics.counts['verified_bytes'] += size
+        audit.data['complete'] = audit.data['tree_complete'] and audit.results['unchecked']['files'] == 0
+        if not audit.data['complete']:
+            fail('Vérification incomplète ; validation interdite.')
+        if audit.bad():
+            fail('Échec de la vérification exhaustive : SHA-256 / tailles divergentes, entrées manquantes, supplémentaires ou en conflit ; voir le bilan.')
+        if unresolved_read_alert(report.state):
+            fail('Contrôle actuel conforme mais alerte antérieure non levée ; aucune réhabilitation automatique.')
+    except BaseException as exc:
+        audit.data['stop_reason'] = str(exc) or type(exc).__name__
+        if not audit.data['complete'] and not isinstance(exc, (Cancelled, BatteryStop)):
+            report.state['write_inhibited'] = True
+            if not unresolved_read_alert(report.state):
+                report.state['read_alert'] = dict(classification='verification_interrupted',
+                                                   message=str(exc), timestamp=time.time())
+        raise
+    finally:
+        audit.finish()
     metrics.switch('unmount_final')
-    report.emit(3, 99, f'{count} fichiers identiques ; démontage final.', force=True, verified=count)
+    report.emit(3, 99, f'{audit.total_files} fichiers identiques ; démontage final.', force=True, verified=audit.total_files)
 
 
 def partition(disk, expected_path=None):
@@ -3251,7 +3618,7 @@ def launch(mode, iso_name, expected_json, selected_major, selected_uuid, volume_
 
 
 def safe_recovery_mode(mode, state):
-    return 'verify' if mode == 'resume' and state.get('write_inhibited') else mode
+    return 'verify' if mode == 'resume' and (state.get('write_inhibited') or unresolved_read_alert(state)) else mode
 
 
 def recover_latest(ident):
@@ -3299,6 +3666,9 @@ def recover_latest(ident):
                       selected_major=part['maj:min'], selected_uuid=part['uuid'],
                       selected_partuuid=part['partuuid'], allow_unmounted=True,
                       expected_sha256=cp['iso_sha256'], previous_job=job.name)
+        alert = unresolved_read_alert(state)
+        if alert:
+            config['prior_read_alert'] = alert
         launch_locked(config, cp)
 
 
@@ -4429,6 +4799,9 @@ def gui_main(abnormal, log_event):
                     text += '\nReprise de la tentative ' + str(s['previous_job'])[:8] + ' ; anciens rapports et journaux archivés.'
                 if abnormal and busy:
                     text += '\nFermeture anormale précédente ; service retrouvé.'
+                if not busy and s.get('qualification'):
+                    q = s['qualification']
+                    text += '\nCréation : ' + q['creation'] + ' | Intégrité : ' + q['integrity'] + '\n' + q['support'] + '\nDémarrage : ' + q['boot']
                 if not busy and s.get('metrics'):
                     metrics = s['metrics']; c = metrics['counts']
                     def short_rate(value):
@@ -4947,6 +5320,10 @@ def self_test():
             self.state = {'phase': 2, 'percent': 0, 'message': ''}
             self.events = []
             self.metrics = SessionMetrics()
+            self.verification_events = []
+
+        def verification_issue(self, event):
+            self.verification_events.append(json.loads(json.dumps(event)))
 
         def emit(self, phase, percent, message, **kw):
             self.state.update(phase=phase, percent=percent, message=message, **kw)
@@ -7258,6 +7635,168 @@ def self_test():
             self.assertEqual(safe_recovery_mode('resume', {'write_inhibited': True}), 'verify')
             self.assertEqual(safe_recovery_mode('resume', {'write_inhibited': False}), 'resume')
             self.assertEqual(safe_recovery_mode('verify', {'write_inhibited': True}), 'verify')
+
+        def test_audit_exhaustive_mixed_categories(self):
+            self.copy()
+            (self.dst / 'SMS/valid.dat').unlink()
+            self.put(self.dst, 'SMS/corrupt.dat', b'XXXXX')
+            self.put(self.dst, 'SMS/partial.dat', b'x')
+            self.put(self.dst, 'extra.dat', b'extra')
+            (self.dst / 'emptydir').rmdir()
+            with self.assertRaisesRegex(RuntimeError, 'vérification exhaustive'):
+                self.verify()
+            a = self.report.state['verification_audit']; c = a['categories']
+            self.assertTrue(a['complete'])
+            self.assertEqual(c['divergent']['files'], 2)
+            self.assertEqual(c['missing']['files'], 1)
+            self.assertEqual(c['unchecked']['files'], 0)
+            self.assertEqual(c['conforming']['files'], len(self.files)-3)
+            self.assertEqual(a['extra_bytes'], 5)
+            self.assertEqual(a['missing_dirs'], 1)
+            self.assertEqual(sum(x['bytes'] for x in c.values()), sum(n for _, n in self.files))
+            self.assertEqual(self.report.state['integrity'], 'échec — vérification complète')
+            self.assertEqual((self.dst / 'SMS/corrupt.dat').read_bytes(), b'XXXXX')
+
+        def test_audit_complete_healthy(self):
+            self.copy(); self.verify()
+            a = self.report.state['verification_audit']
+            self.assertTrue(a['complete'])
+            self.assertEqual(a['categories']['conforming']['files'], len(self.files))
+            self.assertEqual(a['categories']['unchecked']['bytes'], 0)
+            self.assertEqual(a['issue_records'], 0)
+
+        def test_audit_stable_divergences_no_resume_limit(self):
+            self.copy()
+            self.put(self.dst, 'SMS/corrupt.dat', b'XXXXX')
+            self.put(self.dst, 'SMS/valid.dat', b'YYYYY')
+            with patch.object(module, 'HASH_INCIDENT_LIMIT', 1):
+                with self.assertRaisesRegex(RuntimeError, 'vérification exhaustive'):
+                    self.verify()
+            a = self.report.state['verification_audit']
+            self.assertTrue(a['complete'])
+            self.assertEqual(a['categories']['divergent']['files'], 2)
+            self.assertEqual(a['hash_events'], 4)
+            self.assertEqual(len(self.report.state['hash_incidents']), 1)
+            final = [x['diagnostic'] for x in self.report.verification_events if x['kind']=='hash_diagnostic' and x['diagnostic']['classification']=='stable_mismatch']
+            self.assertEqual(len(final), 2)
+            self.assertTrue(all(len(x['attempts'])==2 for x in final))
+
+        def test_audit_unstable_stops_with_unchecked(self):
+            self.copy()
+            target = self.dst / 'SMS/corrupt.dat'
+            target.write_bytes(b'XXXXX')
+            with self.assertRaisesRegex(RuntimeError, 'cible instable'):
+                stage_verify(self.src,self.dst,self.dirs,self.files,self.guard,self.report,recheck=lambda:target.write_bytes(b'YYYYY'))
+            a = self.report.state['verification_audit']; c=a['categories']
+            self.assertFalse(a['complete'])
+            self.assertEqual(c['unstable']['files'],1)
+            self.assertGreater(c['unchecked']['files'],0)
+            self.assertTrue(self.report.state['write_inhibited'])
+            self.assertIn('Support non fiable', qualification_axes(self.report.state)['support'])
+
+        def test_audit_eio_is_unreadable_not_divergent(self):
+            self.copy()
+            with patch.object(module,'digest_file',side_effect=[b'a'*32,OSError(5,'EIO')]):
+                with self.assertRaisesRegex(RuntimeError,'Erreur de lecture'):
+                    self.verify()
+            a = self.report.state['verification_audit']; c=a['categories']
+            self.assertEqual(c['unreadable']['files'],1)
+            self.assertEqual(c['divergent']['files'],0)
+            self.assertFalse(a['complete'])
+            self.assertEqual(unresolved_read_alert(self.report.state)['error_side'],'target')
+
+        def test_audit_conflict_never_follows_symlink(self):
+            self.copy()
+            target = self.dst/'SMS/valid.dat'; target.unlink()
+            target.symlink_to(self.src/'SMS/valid.dat')
+            with self.assertRaisesRegex(RuntimeError, 'vérification exhaustive'):
+                self.verify()
+            a=self.report.state['verification_audit']
+            self.assertTrue(a['complete'])
+            self.assertEqual(a['categories']['conflict']['files'],1)
+            self.assertTrue(target.is_symlink())
+
+        def test_audit_casefold_actual_file_and_conflict(self):
+            self.copy()
+            target=self.dst/'SMS/valid.dat'
+            target.rename(target.with_name('VALID.DAT'))
+            self.verify()
+            target.write_bytes(b'valid')
+            with self.assertRaisesRegex(RuntimeError, 'vérification exhaustive'):
+                self.verify()
+            self.assertEqual(self.report.state['verification_audit']['categories']['conflict']['files'],1)
+
+        def test_audit_cancel_keeps_unchecked(self):
+            self.copy()
+            self.guard.check.side_effect=Cancelled('annulé')
+            with self.assertRaises(Cancelled):
+                self.verify()
+            a=self.report.state['verification_audit']
+            self.assertFalse(a['complete'])
+            self.assertFalse(a['tree_complete'])
+            self.assertEqual(a['categories']['unchecked']['files'],len(self.files))
+            self.assertEqual(self.report.state['integrity'],'vérification incomplète')
+
+        def test_audit_prior_unstable_no_automatic_rehabilitation(self):
+            self.copy()
+            self.report.state['prior_read_alert']={'classification':'unstable_target','message':'lecture incohérente'}
+            with self.assertRaisesRegex(RuntimeError,'alerte antérieure non levée'):
+                self.verify()
+            a=self.report.state['verification_audit']
+            self.assertTrue(a['complete'])
+            self.assertEqual(a['categories']['conforming']['files'],len(self.files))
+            self.assertEqual(self.report.state['integrity'],'contrôle conforme — alerte antérieure non levée')
+            self.assertEqual(safe_recovery_mode('resume',self.report.state),'verify')
+            self.assertIn('Support non fiable',qualification_axes(self.report.state)['support'])
+
+        def test_audit_legacy_alert_distinct_from_stable_mismatch(self):
+            self.assertIsNone(unresolved_read_alert({'hash_incidents':[{'classification':'stable_mismatch'}]}))
+            old={'hash_incidents':[{'classification':'unstable_source','path':'x','attempts':[]}]}
+            self.assertEqual(unresolved_read_alert(old)['classification'],'unstable_source')
+            self.assertEqual(safe_recovery_mode('resume',old),'verify')
+            self.assertIn('source instable',qualification_axes(old)['support'])
+
+        def test_audit_tree_read_error_not_false_missing(self):
+            self.copy()
+            with patch.object(os,'walk',side_effect=OSError(5,'EIO')):
+                with self.assertRaisesRegex(RuntimeError,'Erreur E/S'):
+                    self.verify()
+            a=self.report.state['verification_audit']
+            self.assertFalse(a['tree_complete'])
+            self.assertFalse(a['complete'])
+            self.assertEqual(a['categories']['missing']['files'],0)
+            self.assertEqual(a['categories']['unchecked']['files'],len(self.files))
+            self.assertEqual(a['tree_errors'],1)
+
+        def test_audit_missing_known_before_read_error(self):
+            self.copy()
+            (self.dst/'SMS/missing.dat').unlink()
+            with patch.object(module, 'digest_file', side_effect=OSError(5,'EIO')):
+                with self.assertRaisesRegex(RuntimeError,'Erreur de lecture'):
+                    self.verify()
+            a=self.report.state['verification_audit']
+            self.assertTrue(a['tree_complete'])
+            self.assertFalse(a['complete'])
+            self.assertEqual(a['categories']['missing']['files'],1)
+            self.assertEqual(a['categories']['unreadable']['files'],1)
+
+        def test_audit_queued_inherited_alert(self):
+            alert={'classification':'unstable_target','message':'lecture incohérente'}
+            r=Reporter(self.root,{'gid':os.getgid(),'unit':'test','mode':'verify','iso':'ref.iso',
+                                  'disk':{'path':'/dev/test'},'prior_read_alert':alert})
+            self.assertEqual(r.state['prior_read_alert'],alert)
+            self.assertTrue(r.state['write_inhibited'])
+            self.assertEqual(unresolved_read_alert(dict(prior_read_alert={'classification':'unstable_source'},
+                                                        read_alert=alert)),alert)
+
+        def test_audit_protected_journal(self):
+            r=Reporter(self.root,{'gid':os.getgid(),'unit':'test','mode':'verify','iso':'ref.iso','disk':{'path':'/dev/test'}})
+            with patch.object(os,'fchown'):
+                r.verification_issue({'kind':'missing','path':'épreuve.dat'})
+                r.verification_issue({'kind':'divergent','path':'x'})
+            p=self.root/'verification-issues.jsonl'
+            self.assertEqual(stat.S_IMODE(p.stat().st_mode),0o640)
+            self.assertEqual([json.loads(x)['kind'] for x in p.read_text().splitlines()],['missing','divergent'])
 
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(Tests)
     return 0 if unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful() else 1

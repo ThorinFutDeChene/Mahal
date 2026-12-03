@@ -127,6 +127,7 @@ class Operation:
         self.json = folder / (self.name + '.json')
         self.history = self.root / 'Historique' / (self.name + '.json')
         self.io_log = self.root / 'Journaux' / (self.name + '_io.jsonl')
+        self.verification_log = self.root / 'Journaux' / (self.name + '_verification.jsonl')
         self.lock = self.index / (self.ident + '.lock')
         self.initial = dict(schema=1, id=self.ident, name=self.name, kind=kind, model=model or 'USB', iso=iso or None,
                             started=self.started, status='queued', message='Opération préparée.',
@@ -167,6 +168,10 @@ class Operation:
                 lines += ['', 'Surveillance / export E/S : ' + str(detail['io_error'])]
             if detail.get('io_journal'):
                 lines += ['Journal chronologique E/S : ' + detail['io_journal']]
+            if detail.get('verification_journal'):
+                lines += ['Journal détaillé de vérification : ' + detail['verification_journal']]
+            if detail.get('verification_export_error'):
+                lines += ['Export du journal de vérification : ' + str(detail['verification_export_error'])]
         atomic_text(self.report, '\n'.join(lines) + '\n')
         if record.get('engine') and isinstance(detail, dict) and detail.get('source_journal'):
             atomic_text(self.log.with_name(self.log.stem + '_service.log'), detail['source_journal'])
@@ -176,6 +181,8 @@ class Operation:
                            journal=str(self.log.relative_to(self.root)))
         if record.get('engine') and isinstance(detail,dict) and detail.get('io_journal'):
             index_entry['io_journal'] = str(self.io_log.relative_to(self.root))
+        if record.get('engine') and isinstance(detail,dict) and detail.get('verification_journal'):
+            index_entry['verification_journal'] = str(self.verification_log.relative_to(self.root))
         atomic_text(self.history, json.dumps(index_entry, ensure_ascii=False, indent=2) + '\n')
         atomic_text(self.record, json.dumps(record, ensure_ascii=False, indent=2) + '\n')
 
@@ -233,7 +240,7 @@ def reconcile_user(root=None, index=None, alive=process_token):
     return errors
 
 
-def append_io_journal(source, op):
+def append_io_journal(source, op, destination=None):
     """Export only new complete lines of the protected append-only series.
 
     Never root; serialize concurrent GUI and service exports. A partial write
@@ -242,7 +249,7 @@ def append_io_journal(source, op):
     """
     with op._locked(), source.open('rb') as src:
         limit = os.fstat(src.fileno()).st_size
-        fd = os.open(op.io_log, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        fd = os.open(op.io_log if destination is None else destination, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
         with os.fdopen(fd, 'r+b') as dst:
             end = dst.seek(0, os.SEEK_END)
             if end > limit:
@@ -323,7 +330,14 @@ def engine_sync(job, *, root=None, index=None, unit_state=None):
         detail['io_error'] = str(exc)
     if s.get('io_monitor_error'):
         detail['io_error'] = str(s['io_monitor_error']) + (' ; '+detail['io_error'] if detail.get('io_error') else '')
-    key = f'{s["updated"]}:{status}:{len(original)}:{io_updated}:{io_size}:{detail.get("io_error")}'
+    verification_size = None
+    try:
+        if (job/'verification-issues.jsonl').is_file():
+            verification_size = append_io_journal(job/'verification-issues.jsonl', op, op.verification_log)
+            detail['verification_journal'] = op.verification_log.name
+    except (OSError,ValueError) as exc:
+        detail['verification_export_error'] = str(exc)
+    key = f'{s["updated"]}:{status}:{len(original)}:{io_updated}:{io_size}:{detail.get("io_error")}:{verification_size}:{detail.get("verification_export_error")}'
     path = op.event(message, status, detail, engine=True, key=key, source_updated=s['updated'])
     return path, status
 
@@ -484,6 +498,34 @@ def self_test():
             with self.assertRaisesRegex(ValueError,'différent'):
                 append_io_journal(source,op)
             self.assertEqual(op.io_log.read_text(),'bad\n')
+
+        def test_verification_sidecar_live_and_archive(self):
+            job = Path(self.temp.name) / ('9'*32); job.mkdir()
+            atomic_text(job/'state.json',json.dumps(dict(mode='verify',iso='ref.iso',started=10,updated=11,
+                status='running',message='Contrôle',unit='a',bilan='Bilan existant')))
+            source=job/'verification-issues.jsonl'
+            atomic_text(source,'{"issue":1}\n{"issue":')
+            path,_=engine_sync(job,root=self.root,index=self.index)
+            journal=next((self.root/'Journaux').glob('*_verification.jsonl'))
+            self.assertEqual(journal.read_text(),'{"issue":1}\n')
+            with source.open('a') as f: f.write('2}\n')
+            engine_sync(job,root=self.root,index=self.index)
+            engine_sync(job,root=self.root,index=self.index)
+            self.assertEqual(journal.read_text(),'{"issue":1}\n{"issue":2}\n')
+            self.assertIn('Journal détaillé de vérification',path.read_text())
+            detail=read_json(path.with_suffix('.json'))['detail']
+            self.assertEqual(detail['verification_journal'],journal.name)
+            history=next((self.root/'Historique').glob('*.json'))
+            self.assertEqual(self.root/read_json(history)['verification_journal'],journal)
+
+        def test_verification_archive_conflict_not_overwritten(self):
+            op=self.op()
+            source=Path(self.temp.name)/'source.jsonl'
+            atomic_text(source,'one\ntwo\n')
+            atomic_text(op.verification_log,'bad\n')
+            with self.assertRaisesRegex(ValueError,'différent'):
+                append_io_journal(source,op,op.verification_log)
+            self.assertEqual(op.verification_log.read_text(),'bad\n')
 
         def test_no_duplicates_engine(self):
             job = Path(self.temp.name) / ('b'*32); job.mkdir()
