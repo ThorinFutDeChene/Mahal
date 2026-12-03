@@ -49,8 +49,26 @@ def test_size(value):
 
 
 
+def load_f3():
+    import importlib.util
+    import sys
+    name = 'mahal_f3_integrity'
+    if name not in sys.modules:
+        spec = importlib.util.spec_from_file_location(name, Path(__file__).with_name('f3_integrity.py'))
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[name] = module
+        try:
+            spec.loader.exec_module(module)
+        except BaseException:
+            sys.modules.pop(name, None)
+            raise
+    return sys.modules[name]
+
+
 def profile(value):
     """Strict allowlist shared by the root supervisor and unprivileged worker."""
+    if value == 'f3':
+        return 'f3-free-space', None  # resolved from the verified mounted volume
     if value == 'small':
         return 'small-files', sum(SMALL_SIZES) * SMALL_REPEAT
     if not isinstance(value, str) or value not in tuple(str(n) for n in SIZES):
@@ -525,14 +543,14 @@ def apply_battery_stop(report, reading):
     report['battery_stop'] = reading
     if report['status'] == 'cancelled':
         report['status'] = 'interrupted'
-        report['error'] = 'Batterie critique : benchmark arrêté sous 10 % hors secteur. Relancer le test sur secteur ; aucune reprise de benchmark.'
+        report['error'] = ('Batterie critique : F3 arrêté sous 10 % hors secteur. Les fichiers F3 sont conservés ; relancer le test sur un volume vide, sur secteur.' if report.get('profile') == 'f3-free-space' else 'Batterie critique : benchmark arrêté sous 10 % hors secteur. Relancer le test sur secteur ; aucune reprise de benchmark.')
 
 
 def emit_json(event):
     print(json.dumps(event, ensure_ascii=False), flush=True)
 
 
-def worker(engine, payload, selection):
+def worker(engine, payload, selection, lock_fd=None):
     require_user()
     kind, total = profile(selection)
     # Revalidate the selection AFTER privilege drop, using the existing engine protections.
@@ -543,6 +561,10 @@ def worker(engine, payload, selection):
         raise RuntimeError('La clé ou la partition a changé depuis la sélection.')
     if node.get('ro'):
         raise RuntimeError('Partition en lecture seule.')
+    if kind == 'f3-free-space':
+        load_f3().eligible(engine, disk, node, path)
+        # Revalidate the actual selected root, not just its advertised size.
+        total = 0
     # The descriptor pins the original directory; subsequent I/O cannot follow a new mount.
     dfd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
     stop = False
@@ -564,7 +586,7 @@ def worker(engine, payload, selection):
             if power_stop is not None:
                 stop = True
                 emit_json(dict(event='progress',phase='sync',bytes=0,total=total,mib_s=None,
-                               message='Batterie critique : arrêt du benchmark et nettoyage ciblé.'))
+                               message='Batterie critique : arrêt du test et synchronisation ciblée.'))
         # GUI closes the pipe on crash; EOF is cancellation, too. Never poll a terminal.
         if not stop and not os.isatty(0) and select.select([0], [], [], 0)[0]:
             os.read(0, 128)
@@ -582,15 +604,19 @@ def worker(engine, payload, selection):
     try:
         guard = MountGuard(path, dfd, node['maj:min'], payload['disk'])
         usb = engine.load_diagnostics().usb_details(engine.load_diagnostics().block_sysfs(disk['kname']))
-        report = (run_small_files(dfd, guard, cancelled, emit) if kind == "small-files"
-                  else run_io(dfd, total, guard, cancelled, emit))
+        if kind == 'f3-free-space':
+            report = load_f3().run(dfd, guard, cancelled, emit, fd_mount=fd_mount, lock_fd=lock_fd)
+        else:
+            report = (run_small_files(dfd, guard, cancelled, emit) if kind == "small-files"
+                      else run_io(dfd, total, guard, cancelled, emit))
         apply_battery_stop(report, power_stop)
+        f3_limits = report.get('limitations') if kind == 'f3-free-space' else None
         report.update(schema=2, profile=kind, mahal_version=engine.VERSION,
                       environment=dict(kernel=os.uname().release,machine=engine.history_machine()), timestamp=dt.datetime.now(dt.timezone.utc).isoformat(),
                       disk=payload['disk'], volume=dict(path=path, uuid=node.get('uuid'),
-                      partuuid=node.get('partuuid'), filesystem=guard.record['filesystem'],
+                      partuuid=node.get('partuuid'), capacity_bytes=node.get('size'), filesystem=guard.record['filesystem'],
                       mount_options=guard.record['options'], super_options=guard.record['super_options']),
-                      usb=usb, limitations=['Débit applicatif : génération aléatoire et SHA-256 inclus.',
+                      usb=usb, limitations=f3_limits or ['Débit applicatif : génération aléatoire et SHA-256 inclus.',
                       ('Fsync par fichier, latences applicatives ; les caches internes restent actifs.' if kind == 'small-files' else 'Fsync tous les 64 Mio et à la fin ; les caches internes du support restent actifs.'),
                       'O_DIRECT est demandé lorsque possible ; le mode tamponné ne garantit pas une lecture sans cache.',
                       'Un test partiel ne certifie ni la capacité réelle ni la fiabilité de toute la mémoire.'])
@@ -620,6 +646,8 @@ def save_report(report, base=None):
 
 
 def summary(report):
+    if report.get('profile') == 'f3-free-space':
+        return load_f3().summary(report)
     lines = [f"Résultat : {dict(success='réussi', cancelled='annulé', interrupted='interrompu', error='échec').get(report['status'], report['status'])}",
              f"Taille : {report['bytes']/MIB:g} Mio"]
     if report.get('profile') == 'small-files':
@@ -681,6 +709,7 @@ def show_dialog(parent, payload, executable, reports):
     for n in SIZES:
         size.append(str(n), f'{n} Mio' if n < 1024 else (f'{n//1024} Gio — prolongé' if n == 3072 else f'{n//1024} Gio'))
     size.append('small', '2 000 petits fichiers — latences (166 Mio)')
+    size.append('f3', 'F3 — capacité de l’espace libre (volume vide uniquement)')
     size.set_active_id(str(DEFAULT_SIZE))
     start = Gtk.Button(label='Lancer le benchmark')
     cancel = Gtk.Button(label='Annuler le test')
@@ -717,6 +746,9 @@ def show_dialog(parent, payload, executable, reports):
             fraction = min(1.0, data['bytes'] / max(1, data['total']))
             bars[phase].set_fraction(fraction)
             bars[phase].set_text(f'{fraction*100:.0f} %')
+        if data.get('phase') == 'read' and data.get('bytes') == 0 and size.get_active_id() == 'f3':
+            bars['read'].pulse()
+            bars['read'].set_text('Validation F3 en cours')
         info.set_text(data['message'] + (f" — {data['mib_s']:.1f} Mio/s" if data.get('mib_s') is not None else ''))
         return False
 
@@ -741,7 +773,11 @@ def show_dialog(parent, payload, executable, reports):
         if report is None:
             info.set_text('Benchmark indisponible : ' + (error or 'Aucun résultat ; vérifier le support.'))
         else:
-            info.set_text(summary(report) + ('\n' + error if error else ''))
+            message = summary(report) + ('\n' + error if error else '')
+            if report.get('profile') == 'f3-free-space' and report.get('status') != 'success':
+                info.set_markup('<span foreground="#b00020" weight="bold">' + GLib.markup_escape_text(message) + '</span>')
+            else:
+                info.set_text(message)
         sensitivity()
         return False
 
@@ -750,17 +786,18 @@ def show_dialog(parent, payload, executable, reports):
             return
         selection = size.get_active_id()
         kind,total = profile(selection)
-        description = f'{total/MIB:.2f} Mio' + (' répartis en 2 000 fichiers synchronisés individuellement' if kind == 'small-files' else ' dans un fichier')
+        is_f3 = kind == 'f3-free-space'
+        description = ('Remplissage et vérification de tout l’espace libre (F3)' if is_f3 else f'{total/MIB:.2f} Mio' + (' répartis en 2 000 fichiers synchronisés individuellement' if kind == 'small-files' else ' dans un fichier'))
         confirm = Gtk.MessageDialog(transient_for=dialog, modal=True, message_type=Gtk.MessageType.WARNING,
-                                    buttons=Gtk.ButtonsType.OK_CANCEL, text='Confirmer le test d’écriture ?')
-        confirm.format_secondary_text(f'{description} seront écrits puis relus sur {payload["path"]}. Utiliser uniquement un support sauvegardé.')
+                                    buttons=Gtk.ButtonsType.OK_CANCEL, text='Confirmer le test F3 ?' if is_f3 else 'Confirmer le test d’écriture ?')
+        confirm.format_secondary_text((f'F3 remplira l’espace libre de {payload["path"]}. Le test exige un volume vide, unique et sauvegardé. Une clé contrefaite peut corrompre tout son contenu. Le test peut durer plusieurs heures ; brancher le PC au secteur. Les fichiers F3 seront conservés en cas d’échec ou d’arrêt.' if is_f3 else f'{description} seront écrits puis relus sur {payload["path"]}. Utiliser uniquement un support sauvegardé.'))
         confirm.set_default_response(Gtk.ResponseType.CANCEL)
         accepted = confirm.run() == Gtk.ResponseType.OK
         confirm.destroy()
         if not accepted:
             return
         try:
-            operation = reports.Operation({'small-files':'benchmark-petits-fichiers','prolonged':'benchmark-prolonge','sequential':'benchmark-sequentiel'}[kind], payload['disk'].get('model') or 'USB')
+            operation = reports.Operation({'small-files':'benchmark-petits-fichiers','prolonged':'benchmark-prolonge','sequential':'benchmark-sequentiel','f3-free-space':'integrite-f3'}[kind], payload['disk'].get('model') or 'USB')
             operation.event(f'Test de {description} demandé ; autorisation et contrôle du volume.')
         except Exception as exc:
             info.set_text('Rapport non initialisé : ' + str(exc))
@@ -1021,6 +1058,7 @@ def self_test():
             return run_small_files(self.fd,self.guard,cancelled,lambda *e: self.events.append(e),repeat=1,**kwargs)
 
         def test_profiles_allowlist(self):
+            self.assertEqual(profile('f3'),('f3-free-space',None))
             self.assertEqual(profile('small'),('small-files',174080000))
             self.assertEqual(profile('3072'),('prolonged',3*2**30))
             self.assertEqual(profile('256'),('sequential',256*MIB))

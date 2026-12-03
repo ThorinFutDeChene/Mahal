@@ -1,3 +1,9 @@
+## 2.0.0-rc4-dev1
+
+- Profil Intégrité F3 : `f3write`/`f3read` dans un volume USB vide, identité stable, montage unique, exécution sans root et verrou exclusif.
+- Validation stricte des tailles et compteurs de secteurs, conservation des fichiers en cas d'échec ou arrêt, nettoyage ciblé en cas de conformité, rapports automatiques et historique F3 hors classement de débit.
+- 19 tests supplémentaires (383 au total), dont 18 F3 et 1 historique. Dépendance Ubuntu `f3`. Recette réelle F3, GTK et USB non réalisée dans le conteneur. Pas de f3probe/f3fix. RC3 non promue en stable.
+
 ## 2.0.0-rc3-dev21
 
 - Consolidation RC3 : contrôle SWAP pour toutes les reprises, contrôle supplémentaire des montages visibles et validation de l’identité de partition aux limites destructives. Refus des ISO dans les montages de la cible, y compris FUSE.

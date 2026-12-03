@@ -2,7 +2,7 @@
 
 Logiciel de Thorinux Systems pour Ubuntu, développé en Python 3 / GTK 3.
 
-**État : développement 2.0.0-rc3-dev21.** Consolidation RC3 : contrôles SWAP étendus aux reprises, montages et identités revalidés avant partitionnement/formatage, refus des ISO situées sur un montage de la cible, nouveau contrôle batterie avant APT. Voir `AUDIT_RC3.md` pour les constats et la recette à réaliser. Historique comparatif en lecture seule des benchmarks et des créations, par profil, clé, port et format. Protection batterie : arrêt préventif sous 10 % hors secteur, synchronisation ciblée, démontage normal, conservation des points de reprise. Reprise explicite depuis chaque onglet interrompu, sans proposition automatique au lancement ; une reprise réutilise le même onglet et archive la tentative précédente. Benchmark de 2 000 petits fichiers, latences applicatives et profil prolongé de 3 Gio. Sélection directe des volumes USB, sans recherche du dossier racine. Les annulations volontaires suivent le cycle des onglets terminés ; reprise explicite depuis Nouvelle tâche. Retrait sécurisé automatique après annulation volontaire et propre. Fermeture automatique des onglets terminés, refus de capacité en rouge et gras, tentative de retrait sécurisé après refus de capacité. Suivi individuel et graphique des E/S bloc conservés. Les deux tâches simultanées, priorités et contrôles de la DEV11 restent intégrés. La branche `main` reste réservée aux versions stables après validation.
+**État : développement 2.0.0-rc4-dev1.** Nouveau profil F3 pour le contrôle de l’espace libre d’un volume USB vide ; historique d’intégrité distinct des benchmarks. La recette matérielle RC3 reste à terminer. Consolidation RC3 : contrôles SWAP étendus aux reprises, montages et identités revalidés avant partitionnement/formatage, refus des ISO situées sur un montage de la cible, nouveau contrôle batterie avant APT. Voir `AUDIT_RC3.md` pour les constats et la recette à réaliser. Historique comparatif en lecture seule des benchmarks et des créations, par profil, clé, port et format. Protection batterie : arrêt préventif sous 10 % hors secteur, synchronisation ciblée, démontage normal, conservation des points de reprise. Reprise explicite depuis chaque onglet interrompu, sans proposition automatique au lancement ; une reprise réutilise le même onglet et archive la tentative précédente. Benchmark de 2 000 petits fichiers, latences applicatives et profil prolongé de 3 Gio. Sélection directe des volumes USB, sans recherche du dossier racine. Les annulations volontaires suivent le cycle des onglets terminés ; reprise explicite depuis Nouvelle tâche. Retrait sécurisé automatique après annulation volontaire et propre. Fermeture automatique des onglets terminés, refus de capacité en rouge et gras, tentative de retrait sécurisé après refus de capacité. Suivi individuel et graphique des E/S bloc conservés. Les deux tâches simultanées, priorités et contrôles de la DEV11 restent intégrés. La branche `main` reste réservée aux versions stables après validation.
 
 ## Périmètre actuel
 
@@ -76,7 +76,7 @@ Le bouton **Benchmark USB** permet de mesurer l'écriture puis la lecture d'un f
 - Comparaison SHA-256 du contenu écrit et relu. Le fichier exclusif est supprimé à la fin, y compris en cas d'erreur ou d'annulation lorsque possible. En cas d'arrêt brutal, de coupure ou de retrait du support, un fichier caché `.mahal-benchmark-*.tmp` peut rester sur la clé : le vérifier manuellement, aucune suppression automatique d'un ancien fichier.
 - Résultats automatiques dans `Documents/Mahal/Rapports` et journal dans `Documents/Mahal/Journaux`, y compris en cas d'échec après démarrage. Ils incluent identité du disque, système de fichiers, options de montage, vitesse USB et méthode de lecture, horodatage, volumes, durées et intégrité. Ces données peuvent être sensibles : ne pas les publier sans contrôle.
 
-Le test ne certifie pas la capacité physique ni la fiabilité de toute la mémoire ; Le contrôle F3 fera l'objet d'une version ultérieure.
+Les benchmarks partiels ne certifient pas la capacité physique ni la fiabilité de toute la mémoire. Utiliser le profil F3 décrit ci-dessous pour tester l’espace libre d’un volume vide.
 
 ## Rapports et journaux automatiques (RC3-dev5)
 
@@ -200,13 +200,28 @@ Le bouton **Comparatif des performances** ouvre les archives locales, sans sudo,
 - Les nouvelles mesures enregistrent le noyau et, si disponible, une empreinte pseudonyme locale de la machine. Aucun envoi réseau, aucune modification des rapports anciens. Les débits sont homogénéisés en Mio/s (1 Mio = 2^20 octets) ; le débit de vérification logique n’est pas le débit physique USB.
 - `mahal --comparison-json` donne le même inventaire normalisé et les erreurs en JSON, en utilisateur non privilégié. Les rapports restent la source de référence.
 
+## Intégrité F3 — espace libre (RC4-dev1)
+
+Le bouton **Benchmark USB / Intégrité F3** ouvre le sélecteur de volume existant. Sélectionner **F3 — capacité de l’espace libre (volume vide uniquement)**, puis confirmer le test. Le paquet Debian dépend de `f3`, installé par APT depuis les dépôts Ubuntu (composant universe si nécessaire). Mahal n'installe pas de binaire tiers depuis une URL externe.
+
+**Avertissement : utiliser exclusivement une clé de recette vide et sauvegardée.** Une clé frauduleuse ou défaillante peut corrompre l’ensemble de son contenu, y compris les métadonnées. Le profil refuse toute entrée existante, y compris les fichiers cachés, ainsi que les disques multi-partitions, plusieurs montages, les identités non vérifiables, le SWAP, les périphériques USB composites/multi-unités et les montages complexes ou non accessibles. Aucun formatage ni changement de partition n'est réalisé par F3. Le volume doit être monté en écriture et présenter au moins 64 Mio libres. Ne pas utiliser simultanément le support depuis une autre application ; le verrou est propre à Mahal.
+
+- Le superviseur réutilise le verrou système exclusif des benchmarks (aucune création, autre benchmark ou mise à jour simultanée). Les commandes `/usr/bin/f3write` et `/usr/bin/f3read` sont exécutées avec les droits de l'utilisateur, dans un répertoire neuf `.mahal-f3-<id>` sur le volume épinglé par descripteur. Le verrou est transmis au processus enfant. Pas de shell, `f3probe`, `f3fix` ni accès brut au disque.
+- F3 remplit l'espace libre initial avec des fichiers `N.h2w`. Mahal contrôle la série de fichiers, les octets écrits, le volume libre résiduel, la couverture (au moins 99 % et marge d'allocation de 16 Mio maximum sauf granularité supérieure), synchronise les fichiers et dossiers et demande une libération ciblée des pages de cache. F3 relit ensuite les fichiers ; la lecture n'est pas déclarée O_DIRECT. Aucun vidage global du cache ni débranchement/rebranchement forcé. Une mesure incomplète ne vaut pas validation.
+- Le bilan F3 contient les compteurs exacts de secteurs de 512 octets (conformes, perdus, corrompus, modifiés et écrasés), contrôlés entre eux et contre les tailles des fichiers. Un code de sortie nul seul ne suffit pas. Verdicts : aucune anomalie détectée sur l'espace testé, pertes de données détectées, non concluant. La présence de pertes peut indiquer une contrefaçon ou une défaillance ; elle ne permet pas à elle seule de déterminer la cause ou la capacité matérielle réelle. Le rapport indique la couverture, la taille annoncée du disque et du volume, les limites de la méthode et les extraits finaux de sortie F3 (128 Kio maximum par commande).
+- En cas de résultat conforme, suppression des seuls fichiers de la série inventoriée et du dossier créé pour ce test, après revalidation. Pas de suppression récursive. En cas d'échec ou d'arrêt, les fichiers de test sont conservés pour diagnostic ; une annulation demande la fin du processus F3 puis une synchronisation ciblée si l'identité est encore vérifiable. Les fichiers conservés ne sont pas automatiquement supprimés lors du prochain test. La protection batterie s'applique ; aucune reprise automatique de F3. Une E/S bloquée ou une coupure brutale peut empêcher la finalisation. Utiliser le bouton d'éjection de Mahal après le test, jamais retirer le support pendant les E/S.
+- Rapports TXT/JSON dans `Documents/Mahal/Rapports`, journal en cours dans `Journaux`, index dans `Historique`. Le type **Intégrité F3** est consultable dans le comparatif, mais n'entre pas dans un classement des débits. Aucun choix de destination.
+- Limites : test de l'espace libre du système de fichiers, pas du disque entier ; ni garantie de la fiabilité à long terme, ni preuve absolue de capacité physique. Pas de réinitialisation des caches internes du support entre les passes. Le contrôle intégral sur périphérique bloc et la validation par reconnexion constituent un chantier distinct. Voir la documentation F3 : https://fight-flash-fraud.readthedocs.io/en/latest/usage.html.
+
+Recette physique : volume dédié vide, sur secteur, puis résultat conforme et archivage ; vérifier refus d'un volume occupé, annulation et retrait sécurisé, et comparer avec un support de test connu défectueux si disponible. Les tests intégrés utilisent des fichiers temporaires et des sorties F3 simulées, avec un test de lancement d'un faux exécutable ; ils ne prouvent pas le fonctionnement de F3 réel sur USB.
+
 ## Installation sur Ubuntu MATE
 
 Télécharger le paquet et `SHA256SUMS.txt` depuis la publication GitHub, vérifier les empreintes des fichiers téléchargés puis :
 
 ```sh
 sha256sum --check SHA256SUMS.txt
-sudo apt install ./mahal_2.0.0-rc3-dev21_all.deb
+sudo apt install ./mahal_2.0.0-rc4-dev1_all.deb
 mahal --version
 mahal --self-test
 ```
@@ -219,13 +234,14 @@ Lancer ensuite **Mahal** depuis le menu des applications ou avec `mahal` (sans s
 bash build.sh
 ```
 
-La construction exécute les 364 tests unitaires sur fichiers temporaires et simulations (191 moteur, superviseurs, retrait, mesures, capacité, nettoyage, parallélisme et cycle des onglets, 15 diagnostic, 27 mise à jour et parcours de démarrage, 17 ports USB, 37 benchmark, 22 rapports, 16 surveillance bloc/noyau, 16 progression et graphiques, 23 comparatif) avant de générer le paquet dans `dist/`. Aucun disque USB n'est utilisé par ces tests. Le paquet est indépendant de l'architecture CPU, mais le média produit est destiné au démarrage UEFI x86-64.
+La construction exécute les 383 tests unitaires sur fichiers temporaires et simulations (191 moteur, superviseurs, retrait, mesures, capacité, nettoyage, parallélisme et cycle des onglets, 15 diagnostic, 27 mise à jour et parcours de démarrage, 17 ports USB, 37 benchmark, 22 rapports, 16 surveillance bloc/noyau, 16 progression et graphiques, 24 comparatif, 18 F3) avant de générer le paquet dans `dist/`. Aucun disque USB n'est utilisé par ces tests. Le paquet est indépendant de l'architecture CPU, mais le média produit est destiné au démarrage UEFI x86-64.
 
 ## Implantation
 
 - `/opt/mahal/mahal.py` : code installé, appartenant à root.
 - `/opt/mahal/usb_diagnostics.py` : module de diagnostic en lecture seule.
 - `/opt/mahal/usb_ports.py` : test rapide et cartographie des ports.
+- `/opt/mahal/f3_integrity.py` : contrôle F3 de l’espace libre.
 - `/opt/mahal/usb_benchmark.py` : benchmarks séquentiel, petits fichiers et prolongé.
 - `/opt/mahal/io_monitor.py` : surveillance bloc/noyau, copiée dans le snapshot protégé de chaque nouvelle tâche.
 - `/opt/mahal/reports.py` : export automatique des rapports et journaux sans privilèges.
@@ -241,7 +257,7 @@ La construction exécute les 364 tests unitaires sur fichiers temporaires et sim
 
 ## Validation et feuille de route
 
-Les tests unitaires intégrés ne constituent pas une validation matérielle ou un audit de sécurité. Avant de promouvoir en stable : installer sur Ubuntu MATE, valider Polkit, tester création/reprise après arrêt/redémarrage sur une clé USB dédiée et confirmer l'amorçage UEFI. Tester aussi le diagnostic sur des ports USB 2 et USB 3, des supports montés et non montés, et un journal inaccessible. Le benchmark séquentiel doit être validé sur des supports physiques (lecture directe, repli tamponné, verrou Polkit, annulation et retrait). Les créations simultanées et les graphiques par tâche restent à valider sur deux supports réels. Le contrôle F3 et l’écran d’accueil ne sont pas inclus. L’historique comparatif nécessite une recette graphique et une vérification sur les véritables archives de la session. Le nouveau profil petits fichiers et le test de 3 Gio nécessitent aussi une recette matérielle. La mise à jour doit encore être validée en conditions réelles (GTK, Polkit, APT et redémarrage).
+Les tests unitaires intégrés ne constituent pas une validation matérielle ou un audit de sécurité. Avant de promouvoir en stable : installer sur Ubuntu MATE, valider Polkit, tester création/reprise après arrêt/redémarrage sur une clé USB dédiée et confirmer l'amorçage UEFI. Tester aussi le diagnostic sur des ports USB 2 et USB 3, des supports montés et non montés, et un journal inaccessible. Le benchmark séquentiel doit être validé sur des supports physiques (lecture directe, repli tamponné, verrou Polkit, annulation et retrait). Les créations simultanées et les graphiques par tâche restent à valider sur deux supports réels. Le contrôle F3 de l’espace libre est inclus ; sa recette matérielle, le test bloc intégral et l’écran d’accueil restent à réaliser. L’historique comparatif nécessite une recette graphique et une vérification sur les véritables archives de la session. Le nouveau profil petits fichiers et le test de 3 Gio nécessitent aussi une recette matérielle. La mise à jour doit encore être validée en conditions réelles (GTK, Polkit, APT et redémarrage).
 
 ## Licence
 

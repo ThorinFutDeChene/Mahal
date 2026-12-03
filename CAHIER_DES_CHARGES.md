@@ -229,7 +229,7 @@ Afficher dans l'interface et les rapports :
 | 2.0.0-rc3-dev20 | Comparatif par clé/port/FS/méthode | Publiée — recette matérielle requise |
 | 2.0.0-rc3-dev21 | Consolidation : SWAP, montages, identité, alimentation avant APT | Développée — recette matérielle requise |
 | 2.0.0-rc3 | Recette consolidée des lots précédents | À valider |
-| 2.0.0-rc4 | F3 et historique avancé | À développer |
+| 2.0.0-rc4 | F3 et historique avancé | RC4-dev1 : premier profil ; recette et test intégral à venir |
 | 2.0.0-rc5 | Refonte graphique, aide contextuelle ⓘ, logo, écran d'accueil, exports | À développer — priorité 2 |
 | 2.0.0-rc6 | Sécurité, signature des mises à jour, recette complète | À développer |
 | 2.0.0 STABLE | Première version stable après validation | À valider |
@@ -329,3 +329,12 @@ La répartition des lots est une proposition et ne constitue pas un engagement d
 - Revalider identité de disque et de volume, absence de SWAP et montages visibles (`lsblk` et `mountinfo`) avant partitionnement/formatage. Refuser une ISO dans l’arborescence d’un montage de la cible, même si FUSE expose un autre numéro de périphérique. Ces contrôles ne suppriment pas toute course externe.
 - Recontrôler le seuil batterie après téléchargement du paquet et avant APT. Ne pas interrompre une installation APT engagée.
 - Conserver tous les modules des 20 DEV et les données de reprise. Documenter les constats, tests et limites dans `AUDIT_RC3.md`. Recette réelle avant clôture de la RC3 ; signature indépendante et audit de sécurité approfondi avant STABLE.
+
+
+## 23. RC4-dev1 — Intégrité F3 sur espace libre
+
+- Profil F3 accessible depuis Benchmark USB / Intégrité F3, sélection directe d'un volume USB monté en écriture. Première DEV volontairement limitée à un disque à volume unique et vide (y compris fichiers cachés) et sauvegardé, confirmation explicite, aucun formatage automatique. Refus SWAP, montages complexes, périphériques composites ou multi-unités, identité incertaine ; capacité annoncée distincte du volume testé. Dépendance Ubuntu `f3` ; pas de binaire téléchargé hors APT.
+- Verrou système exclusif et privilèges abandonnés avant I/O. `f3write` et `f3read` dans un dossier neuf épinglé par descripteur, commandes fixes sans shell, contrôles d'identité pendant les traitements. Ne pas modifier le disque depuis un autre logiciel pendant F3. Aucune commande f3probe ou f3fix.
+- Contrôler l'inventaire des fichiers N.h2w, la taille et la couverture de l'espace libre, synchroniser puis demander une libération ciblée du cache. Relecture F3 et compteurs exacts de secteurs de 512 octets : valider la somme des catégories et la couverture, ne pas déduire le succès du seul code de sortie. Distinguer aucune anomalie sur l'espace testé, pertes détectées et non concluant. Ne jamais certifier toute la capacité physique ni attribuer toute perte à une contrefaçon ; les caches internes ne sont pas réinitialisés.
+- Nettoyage uniquement des fichiers identifiés du test réussi. Conserver les fichiers F3 en cas de pertes, erreur ou annulation ; arrêt du processus enfant, synchronisation ciblée en cas d'annulation et d'identité valide. Protection batterie, aucun redémarrage automatique du test, aucun retrait autorisé sans éjection. Rapports TXT/JSON, journal pendant l'opération et index automatiques ; historique F3 distinct et non classé avec les benchmarks de débit.
+- Recette : F3 sur volume dédié vide, refus de support non vide ou multi-volume, annulation et retrait, anomalie simulée et réelle si support de recette disponible. Les tests automatisés portent sur les commandes, les sorties simulées et la finalisation sur fichiers temporaires, pas le matériel. La RC3 reste à valider physiquement ; test F3 intégral et reconnexion seront traités séparément avant clôture RC4.

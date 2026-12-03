@@ -1,5 +1,8 @@
-# Mahal 2.0.0-rc3-dev21 — Consolidation RC3
+# Mahal 2.0.0-rc4-dev1 — Intégrité F3
 
-Préversion DEV construite sur DEV20. Contrôle SWAP étendu aux reprises historiques ; validation des montages et de la partition avant GPT/FAT32 ; protection des ISO sur les montages de la cible, même FUSE ; contrôle batterie avant APT après téléchargement. 364 tests automatisés, aucun disque physique utilisé. Les rapports et points de reprise sont préservés.
+- Profil F3 dans Benchmark USB / Intégrité F3 : remplissage et validation de l'espace libre d'un volume USB vide et sauvegardé.
+- Dépendance Ubuntu `f3`, exécution non privilégiée des deux outils, verrou commun ; pas de formatage ou d'écriture brute.
+- Compteurs exacts, verdict distinct, archives automatiques, historique d'intégrité hors classement de débit. En cas d'échec, fichiers de test conservés.
+- 383 tests automatisés. F3 réel, GTK et matériel USB à valider. Test intégral et vérification après reconnexion non inclus. RC3 matérielle non clôturée.
 
-Voir `AUDIT_RC3.md` pour les constats, limites et plan de recette. Installer seulement lorsqu’aucune tâche USB n’est active. Les tests matériels et GTK restent requis avant clôture RC3. La mise à jour dépend encore de HTTPS et des empreintes de la release, sans signature indépendante.
+Installer via le gestionnaire de mises à jour DEV après la fin des tâches en cours.

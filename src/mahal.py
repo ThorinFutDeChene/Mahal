@@ -298,7 +298,7 @@ def volume_label(src, files, iso):
     return label or fallback
 
 
-VERSION = '2.0.0-rc3-dev21'
+VERSION = '2.0.0-rc4-dev1'
 # Keep the original root-owned job store and global lock for RC1/RC2 compatibility.
 # Changing it would hide earlier checkpoints and permit concurrent legacy workers.
 BASE = Path('/var/lib/thorinux-cle-usb-v2')
@@ -3234,7 +3234,7 @@ def benchmark_worker(payload, size, fd_text):
         fail('Verrou de benchmark absent ou invalide.')
     fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     try:
-        return module.worker(sys.modules[__name__], json.loads(payload), size)
+        return module.worker(sys.modules[__name__], json.loads(payload), size, lock_fd=fd)
     finally:
         os.close(fd)
 
@@ -3314,7 +3314,7 @@ def gui_main(abnormal, log_event):
     recovery_box = Gtk.Box(spacing=8)
     ports_button = Gtk.Button(label='Tester les ports USB')
     recovery_box.pack_start(ports_button, True, True, 0)
-    benchmark_button = Gtk.Button(label='Benchmark USB')
+    benchmark_button = Gtk.Button(label='Benchmark USB / Intégrité F3')
     recovery_box.pack_start(benchmark_button, True, True, 0)
     box.pack_start(recovery_box, False, False, 0)
     recover_button = Gtk.Button(label='Reprendre cette tâche')
@@ -6645,11 +6645,12 @@ if __name__ == '__main__':
             update_result = load_updates().self_test()
             ports_result = load_ports().self_test()
             benchmark_result = load_benchmark().self_test()
+            f3_result = load_benchmark().load_f3().self_test()
             reports_result = load_reports().self_test()
             monitor_result = load_io_monitor().self_test()
             progress_result = load_progress().self_test()
             comparison_result = load_comparison().self_test()
-            sys.exit(1 if engine_result or diagnostic_result or update_result or ports_result or benchmark_result or reports_result or monitor_result or progress_result or comparison_result else 0)
+            sys.exit(1 if engine_result or diagnostic_result or update_result or ports_result or benchmark_result or f3_result or reports_result or monitor_result or progress_result or comparison_result else 0)
         elif len(sys.argv) == 4 and sys.argv[1] == '--benchmark':
             sys.exit(privileged_benchmark(*sys.argv[2:]))
         elif len(sys.argv) == 5 and sys.argv[1] == '--benchmark-worker':
