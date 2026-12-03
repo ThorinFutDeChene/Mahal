@@ -316,7 +316,7 @@ def volume_label(src, files, iso):
     return label or fallback
 
 
-VERSION = '2.0.0-rc4-dev9'
+VERSION = '2.0.0-rc4-dev10'
 # Keep the original root-owned job store and global lock for RC1/RC2 compatibility.
 # Changing it would hide earlier checkpoints and permit concurrent legacy workers.
 BASE = Path('/var/lib/thorinux-cle-usb-v2')
@@ -5223,6 +5223,7 @@ def gui_main(abnormal, log_event):
             d.add_button('Fermer', Gtk.ResponseType.CLOSE)
             d.add_button('Copier les paramètres', 1)
             d.add_button('Enregistrer la référence', 2)
+            d.add_button('Exporter pour un autre PC', 3)
             d.add_button('Lancer deux lectures RO', Gtk.ResponseType.OK)
             d.set_default_response(Gtk.ResponseType.CLOSE)
             area = d.get_content_area()
@@ -5252,6 +5253,7 @@ def gui_main(abnormal, log_event):
                 view.get_buffer().set_text(module.reference_text(ref) if ref else '')
                 d.set_response_sensitive(1, ref is not None)
                 d.set_response_sensitive(2, ref is not None)
+                d.set_response_sensitive(3, bool(ref and ref.get('expected_sha256')))
                 d.set_response_sensitive(Gtk.ResponseType.OK, ref is not None and not global_busy)
             tree.get_selection().connect('changed', changed)
             tree.get_selection().select_path(Gtk.TreePath.new_from_indices([0]))
@@ -5274,6 +5276,12 @@ def gui_main(abnormal, log_event):
                             f.flush()
                             os.fsync(f.fileno())
                         dialog('Référence enregistrée', str(dest))
+                    elif response == 3 and ref:
+                        try:
+                            dest = load_qualification_history().load_exchange().export_bundle(reports.ensure_folders(), ref)
+                            dialog('Kit de diagnostic exporté', str(dest) + '\n\nCopier ce dossier sur le disque interne du second ordinateur. Voir LISEZ-MOI.txt. Les identifiants USB et empreintes sont des données de diagnostic ; ne pas les publier.')
+                        except (OSError,ValueError,TypeError,KeyError,RuntimeError) as exc:
+                            dialog('Export refusé', str(exc), Gtk.MessageType.WARNING)
                     elif response == Gtk.ResponseType.OK and ref:
                         if not load_qualification_history().show_selection_warning(d, reports, ref['support'], 'file-diagnostic', user_dir(uid)):
                             continue
@@ -8788,8 +8796,10 @@ if __name__ == '__main__':
             monitor_result = load_io_monitor().self_test()
             progress_result = load_progress().self_test()
             comparison_result = load_comparison().self_test()
-            qualification_result = load_qualification_history().self_test()
-            sys.exit(1 if engine_result or diagnostic_result or file_diagnostic_result or update_result or ports_result or benchmark_result or f3_result or raw_result or reports_result or monitor_result or progress_result or comparison_result or qualification_result else 0)
+            qualification_module = load_qualification_history()
+            qualification_result = qualification_module.self_test()
+            exchange_result = qualification_module.load_exchange().self_test(qualification_module)
+            sys.exit(1 if engine_result or diagnostic_result or file_diagnostic_result or update_result or ports_result or benchmark_result or f3_result or raw_result or reports_result or monitor_result or progress_result or comparison_result or qualification_result or exchange_result else 0)
         elif len(sys.argv) == 4 and sys.argv[1] == '--benchmark':
             sys.exit(privileged_benchmark(*sys.argv[2:]))
         elif len(sys.argv) == 5 and sys.argv[1] == '--benchmark-worker':
@@ -8813,6 +8823,25 @@ if __name__ == '__main__':
             local = module.selection_assessment(module.load_history(reports.documents_root(), *module.legacy_paths()), support, 'create')
             protected = module.selection_assessment(module.protected_history(user_dir(os.getuid())), support, 'create')
             print(json.dumps(dict(schema=1, local=local, protected=protected), ensure_ascii=False, indent=2, allow_nan=False))
+        elif len(sys.argv) == 4 and sys.argv[1] == '--export-file-diagnostic':
+            reports = load_reports(); reports.require_user()
+            job = job_by_id(os.getuid(), sys.argv[2])
+            refs = load_file_diagnostic().archived_refs(sys.modules[__name__], job)
+            matches = [r for r in refs if r.get('path') == sys.argv[3]]
+            if len(matches) != 1:
+                fail('Référence de fichier archivée absente ou ambiguë.')
+            print(load_qualification_history().load_exchange().export_bundle(reports.ensure_folders(), matches[0]))
+        elif len(sys.argv) == 3 and sys.argv[1] == '--preview-usb-diagnostic':
+            reports = load_reports(); reports.require_user()
+            exchange = load_qualification_history().load_exchange()
+            print(exchange.preview(exchange.read_json(sys.argv[2])))
+        elif len(sys.argv) == 4 and sys.argv[1] == '--import-usb-diagnostic' and sys.argv[3] == '--confirm':
+            reports = load_reports(); reports.require_user()
+            exchange = load_qualification_history().load_exchange()
+            value = exchange.read_json(sys.argv[2])
+            print(exchange.preview(value))
+            path, created = exchange.import_result(reports.ensure_folders(), value)
+            print(('Import enregistré : ' if created else 'Déjà importé : ') + str(path))
         elif sys.argv[1:] == ['--qualification-history-json']:
             load_reports().require_user()
             module = load_qualification_history()

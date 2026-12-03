@@ -318,10 +318,74 @@ def group_rows(rows):
     return sorted(groups.values(),key=lambda g:(g['identity']['model'].casefold(),g['id'])), unassigned
 
 
+def load_exchange():
+    # Only the unprivileged archive/import code uses this module. The root
+    # protected_history() path never reads, loads or interprets external data.
+    import importlib.util
+    import sys
+    name='mahal_diagnostic_exchange'
+    if name not in sys.modules:
+        spec=importlib.util.spec_from_file_location(name,Path(__file__).with_name('diagnostic_exchange.py'))
+        module=importlib.util.module_from_spec(spec)
+        sys.modules[name]=module
+        try:
+            spec.loader.exec_module(module)
+        except BaseException:
+            sys.modules.pop(name,None)
+            raise
+    return sys.modules[name]
+
+
+def normalize_import(value,source):
+    exchange=load_exchange()
+    if isinstance(value,dict) and value.get('type')==exchange.NOTE_TYPE:
+        note=exchange.validate_note(value)
+        i=identity_fields(note['support'])
+        if identity_key(i) is None or i!=note['support']:
+            raise ValueError('Identité du relevé externe non vérifiable.')
+        row=dict(id=value['sha256'][:32],kind='f3probe-externe',status='importé — non interprété',date=note['observed_at'],
+                 updated=None,identity=i,group=identity_key(i),model_label=i['model'],machine=note['machine'],kernel=None,
+                 version=None,port=None,link_mbps=None,filesystem=None,iso=None,observations=[],sources=[str(source)],
+                 provenance='relevé externe déclaré — non authentifié',message='Sortie F3probe conservée sans interprétation ; aucun verdict de capacité.',
+                 scope='sortie texte F3probe externe',expected_bytes=None,tested_bytes=None,
+                 identity_basis='association manuelle à une identité archivée',operation_warning=False,journals={},
+                 external_output=note['output'],exchange_sha256=value['sha256'])
+        # Do not turn a raw text log (or its exit-code claims) into a verdict.
+        observation(row,'capacity','warning','Relevé F3probe externe non interprété ; résultat de capacité non établi dans Mahal.')
+    else:
+        r,verdict=exchange.validate_result(value); ref=r['reference']; samples=r['samples']; i=identity_fields(ref['support'])
+        if identity_key(i) is None or i!=ref['support']:
+            raise ValueError('Identité du diagnostic externe non vérifiable.')
+        # Keep a partial pass separate; incompatible final records of the
+        # same session retain the same id so the history detects a conflict.
+        ident=digest([r['session'],len(samples)])[:32]
+        row=dict(id=ident,kind='diagnostic-externe',status='success' if verdict=='conforming' else
+                 'interrupted' if verdict in ('interrupted','inconclusive') else 'error',date=samples[-1]['date'],
+                 updated=None,identity=i,group=identity_key(i),model_label=i['model'],machine=r['machine'],kernel=r['kernel'],
+                 version=r['reader_version'],port=samples[-1]['port'],link_mbps=samples[-1]['link_mbps'],filesystem='FAT32 (déclaré)',iso=None,
+                 observations=[],sources=[str(source)],provenance='diagnostic externe déclaré — non authentifié',
+                 message=exchange.LABELS[verdict],scope='un fichier — '+ref['path'],expected_bytes=ref['expected_bytes'],
+                 tested_bytes=sum(x['bytes_read'] for x in samples),identity_basis='identifiants déclarés dans le fichier d’échange',
+                 origin_job=ref['source_job'],samples=samples,reference=ref,exchange_sha256=value['sha256'],
+                 session=r['session'],protocol=r['protocol'],operation_warning=False,journals={})
+        if verdict=='conforming':
+            observation(row,'content','positive','Deux lectures externes déclarées conformes ; un fichier seulement, aucun verdict global.')
+        elif verdict in ('unstable_target','transient_match'):
+            observation(row,'stability','negative','Lectures cibles variables dans un diagnostic externe déclaré ; résultat non authentifié.')
+        elif verdict in ('stable_mismatch','missing'):
+            observation(row,'content','negative','Fichier divergent ou absent selon les lectures externes déclarées.')
+        else:
+            observation(row,'stability','warning','Diagnostic externe non concluant : '+exchange.LABELS[verdict])
+    row['payload_fingerprint']=value['sha256']
+    row['fingerprint']=digest({k:v for k,v in row.items() if k!='sources'})
+    return row
+
+
 def load_history(root, legacy_benchmark=None, legacy_diagnostic=None):
     root = Path(root)
     folders = [(root/'Rapports',False),(root/'Benchmarks',False)]
     folders += [(Path(p),True) for p in (legacy_benchmark,legacy_diagnostic) if p is not None]
+    folders.append((root/'Imports USB','external'))
     rows, errors, n, total = [], [], 0, 0
     by_id, payloads = {}, {}
     limited = False
@@ -339,12 +403,18 @@ def load_history(root, legacy_benchmark=None, legacy_diagnostic=None):
             if n > MAX_REPORTS or total >= MAX_TOTAL_BYTES:
                 limited = True; break
             try:
-                rec, size = read_archive(path)
+                if legacy == 'external':
+                    # No path from the incoming JSON is opened. Revalidate on
+                    # every scan, including copies manually placed in Imports.
+                    rec,size=load_exchange().read_json(path,with_size=True)
+                    row=normalize_import(rec,path)
+                else:
+                    rec, size = read_archive(path)
+                    row = normalize(rec,path,legacy)
                 total += size
-                row = normalize(rec,path,legacy)
                 if row is None:
                     continue
-                if legacy and row['payload_fingerprint'] and row['payload_fingerprint'] in payloads:
+                if legacy is True and row['payload_fingerprint'] and row['payload_fingerprint'] in payloads:
                     payloads[row['payload_fingerprint']]['sources'].extend(row['sources']); continue
                 candidates = by_id.setdefault(row['id'],[])
                 exact = next((r for r in candidates if r['fingerprint']==row['fingerprint']),None)
@@ -413,8 +483,12 @@ def show_dialog(parent, root, legacy_benchmark=None, legacy_diagnostic=None):
         raise RuntimeError('Consulter l’historique sans sudo.')
     d=Gtk.Dialog(title='Mahal — Historique de qualification USB',transient_for=parent,modal=True)
     d.set_default_size(1100,650); d.add_button('Fermer',Gtk.ResponseType.CLOSE)
+    import_button=d.add_button('Importer diagnostic USB',1)
+    note_button=d.add_button('Importer F3probe (texte)',2)
+    import_button.set_sensitive(False); note_button.set_sensitive(False)
+    d.set_default_response(Gtk.ResponseType.CLOSE)
     box=d.get_content_area(); box.set_spacing(8); box.set_border_width(10)
-    note=Gtk.Label(label='Archives locales : résultats indépendants, aucune certification du support.',xalign=0); note.set_line_wrap(True); box.pack_start(note,False,False,0)
+    note=Gtk.Label(label='Archives locales et imports externes déclarés : résultats indépendants, aucune certification du support.',xalign=0); note.set_line_wrap(True); box.pack_start(note,False,False,0)
     combo=Gtk.ComboBoxText(); combo.append('all','Tous les supports'); combo.set_active(0)
     search=Gtk.SearchEntry(); search.set_placeholder_text('Filtrer : modèle, série, machine, port, test…')
     line=Gtk.Box(spacing=8); line.pack_start(combo,True,True,0); line.pack_start(search,True,True,0); box.pack_start(line,False,False,0)
@@ -429,8 +503,10 @@ def show_dialog(parent, root, legacy_benchmark=None, legacy_diagnostic=None):
     data={'alive':True,'history':None,'shown':[]}
     def refill(*_):
         h=data['history']; store.clear(); data['shown']=[]
-        if not h: return
+        if not h:
+            note_button.set_sensitive(False); return
         gid=combo.get_active_id(); q=search.get_text().casefold(); selected=next((g for g in h['groups'] if g['id']==gid),None)
+        note_button.set_sensitive(bool(selected) and import_button.get_sensitive())
         rows=(selected['records'] if selected else h['unassigned'] if gid=='unknown' else [r for g in h['groups'] for r in g['records']]+h['unassigned'])
         rows=sorted(rows,key=lambda r:(r['date'] or 0,r['id']),reverse=True)
         matches=[r for r in rows if q in ' '.join(str(r.get(k) or '') for k in ('identity','model_label','machine','port','kind','status','message','id')).casefold()]
@@ -459,16 +535,36 @@ def show_dialog(parent, root, legacy_benchmark=None, legacy_diagnostic=None):
     tree.get_selection().connect('changed',chosen); combo.connect('changed',refill); search.connect('search-changed',refill)
     def done(h,error):
         if not data['alive']: return False
+        import_button.set_sensitive(True)
         if error: status.set_text('Historique indisponible : '+error); return False
         data['history']=h
+        previous=combo.get_active_id()
+        combo.remove_all(); combo.append('all','Tous les supports')
         for g in h['groups']:
             combo.append(g['id'],support_label(g['identity'])+(' — identité ambiguë' if g['ambiguous_identity'] else ''))
-        combo.append('unknown','Identité insuffisante / non regroupée'); refill(); return False
+        combo.append('unknown','Identité insuffisante / non regroupée')
+        if not previous or not combo.set_active_id(previous): combo.set_active_id('all')
+        refill(); return False
     def work():
         try: GLib.idle_add(done,load_history(root,legacy_benchmark,legacy_diagnostic),None)
         except Exception as exc: GLib.idle_add(done,None,str(exc))
     d.show_all(); threading.Thread(target=work,daemon=True).start()
-    try: d.run()
+    try:
+        while True:
+            response=d.run()
+            if response not in (1,2): break
+            if response==2:
+                h=data['history'] or {}; gid=combo.get_active_id()
+                selected=next((g for g in h.get('groups',[]) if g['id']==gid),None)
+                if selected is None: continue
+                accepted=load_exchange().import_dialog(d,root,note_support=selected['identity'])
+            else:
+                accepted=load_exchange().import_dialog(d,root)
+            if accepted:
+                data['history']=None; store.clear(); data['shown']=[]
+                import_button.set_sensitive(False); note_button.set_sensitive(False)
+                status.set_text('Actualisation des rapports après import…')
+                threading.Thread(target=work,daemon=True).start()
     finally: data['alive']=False; d.destroy()
 
 
