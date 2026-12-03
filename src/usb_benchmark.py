@@ -84,9 +84,9 @@ def profile(value):
         return 'raw-full', None
     if value == 'probe':
         return 'f3probe', None
-    if value in ('raw-read','f3-read'):
+    if value in ('raw-read','f3-read','f3-clean'):
         return value, None
-    if value in ('f3','f3-keep'):
+    if value in ('f3','f3-keep','f3-cold'):
         return 'f3-free-space', None  # resolved from the verified mounted volume
     if value == 'small':
         return 'small-files', sum(SMALL_SIZES) * SMALL_REPEAT
@@ -572,7 +572,7 @@ def emit_json(event):
 def worker(engine, payload, selection, lock_fd=None):
     require_user()
     kind, total = profile(selection)
-    if kind in ('raw-full','f3probe','raw-read','f3-read'):
+    if kind in ('raw-full','f3probe','raw-read','f3-read','f3-clean') or selection=='f3-cold':
         raise RuntimeError('Ce profil exige son propre worker autorisé.')
     # Revalidate the selection AFTER privilege drop, using the existing engine protections.
     user = engine.pwd.getpwuid(os.getuid()).pw_name
@@ -669,6 +669,11 @@ def save_report(report, base=None):
 
 
 def summary(report):
+    if report.get('profile')=='f3-clean':
+        import importlib.util
+        spec=importlib.util.spec_from_file_location('mahal_f3_cold_summary',Path(__file__).with_name('f3_cold.py'))
+        module=importlib.util.module_from_spec(spec); spec.loader.exec_module(module)
+        return module.summary(report)
     if report.get('profile') == 'f3probe':
         return load_probe().summary(report)
     if report.get('profile') == 'raw-full':
@@ -716,12 +721,12 @@ def summary(report):
     return '\n'.join(lines)
 
 
-def show_dialog(parent, payload, executable, reports, *, raw=False, history_context=None):
+def show_dialog(parent, payload, executable, reports, *, raw=False, history_context=None, cleanup=False):
     require_user()
     import gi
     gi.require_version('Gtk', '3.0')
     from gi.repository import Gtk, GLib
-    dialog = Gtk.Dialog(title='Mahal — Capacité et qualification brute (destructif)' if raw else 'Mahal — Benchmark USB', transient_for=parent, modal=True)
+    dialog = Gtk.Dialog(title='Mahal — Nettoyage ciblé F3' if cleanup else 'Mahal — Capacité et qualification brute (destructif)' if raw else 'Mahal — Benchmark USB', transient_for=parent, modal=True)
     dialog.set_default_size(790, 560)
     dialog.add_button('Éjecter la clé USB', 1)
     dialog.add_button('Fermer', Gtk.ResponseType.CLOSE)
@@ -735,6 +740,7 @@ def show_dialog(parent, payload, executable, reports, *, raw=False, history_cont
     warning = Gtk.Label(label='Écriture et relecture de fichiers temporaires. Aucun formatage. Sauvegarder la clé : un support défectueux ou contrefait peut corrompre ses données existantes.', xalign=0)
     if raw:
         warning.set_markup('<span foreground="#b00020" weight="bold">ATTENTION : les données et partitions peuvent être détruites. F3probe estime la capacité par un test rapide ; le contrôle brut écrit et relit tout le disque. Sauvegarde obligatoire ; aucun formatage ni restauration automatique.</span>')
+    if cleanup: warning.set_text('Supprime uniquement les fichiers F3 du manifeste sélectionné, après contrôle complet. Aucun formatage. Une interruption peut laisser un nettoyage partiel. Le volume doit être remonté RW manuellement.')
     warning.set_line_wrap(True)
     area.pack_start(warning, False, False, 0)
     row = Gtk.Box(spacing=8)
@@ -744,21 +750,24 @@ def show_dialog(parent, payload, executable, reports, *, raw=False, history_cont
     size.append('small', '2 000 petits fichiers — latences (166 Mio)')
     size.append('f3', 'F3 — espace libre (nettoyage après réussite)')
     size.append('f3-keep', 'F3 — conserver pour relecture (FAT32/exFAT)')
-    if raw:
+    size.append('f3-cold','F3 à froid — démontage, FSCK, purge, lecture RO et rétention')
+    if cleanup:
+        size.remove_all(); size.append('f3-clean','Nettoyage ciblé du manifeste F3'); size.set_active_id('f3-clean')
+    elif raw:
         size.remove_all()
         size.append('probe','F3probe — contrôle rapide de capacité (DESTRUCTIF)')
         size.append('raw','Contrôle intégral du disque (DESTRUCTIF)')
         size.set_active_id('probe')
     else:
         size.set_active_id(str(DEFAULT_SIZE))
-    start = Gtk.Button(label='Lancer le contrôle destructif' if raw else 'Lancer le benchmark')
+    start = Gtk.Button(label='Supprimer les fichiers F3' if cleanup else 'Lancer le contrôle destructif' if raw else 'Lancer le benchmark')
     cancel = Gtk.Button(label='Annuler le test')
     row.pack_start(Gtk.Label(label='Profil :'), False, False, 0)
     for w in (size, start, cancel):
         row.pack_start(w, False, False, 0)
     area.pack_start(row, False, False, 0)
     bars = {}
-    for phase, label in [('write', 'Écriture'), ('read', 'Lecture et vérification')]:
+    for phase, label in [('write', 'Suppression ciblée' if cleanup else 'Écriture'), ('read', 'Pas de relecture' if cleanup else 'Lecture et vérification')]:
         area.pack_start(Gtk.Label(label=label, xalign=0), False, False, 0)
         bar = Gtk.ProgressBar(show_text=True)
         bar.set_text('0 %')
@@ -773,7 +782,7 @@ def show_dialog(parent, payload, executable, reports, *, raw=False, history_cont
 
     def sensitivity():
         start.set_sensitive(not state['busy'])
-        size.set_sensitive(not state['busy'])
+        size.set_sensitive(not state['busy'] and not cleanup)
         cancel.set_sensitive(state['busy'] and not state['stop'])
         dialog.set_response_sensitive(Gtk.ResponseType.CLOSE, not state['busy'])
         dialog.set_response_sensitive(1, not state['busy'])
@@ -790,7 +799,7 @@ def show_dialog(parent, payload, executable, reports, *, raw=False, history_cont
             fraction = min(1.0, data['bytes'] / max(1, data['total']))
             bars[phase].set_fraction(fraction)
             bars[phase].set_text(f'{fraction*100:.0f} %')
-        if data.get('phase') == 'read' and data.get('bytes') == 0 and size.get_active_id() in ('f3','f3-keep'):
+        if data.get('phase') == 'read' and data.get('bytes') == 0 and size.get_active_id() in ('f3','f3-keep','f3-cold'):
             bars['read'].pulse()
             bars['read'].set_text('Validation F3 en cours')
         info.set_text(data['message'] + (f" — {data['mib_s']:.1f} Mio/s" if data.get('mib_s') is not None else ''))
@@ -838,7 +847,18 @@ def show_dialog(parent, payload, executable, reports, *, raw=False, history_cont
         selection = size.get_active_id()
         kind,total = profile(selection)
         is_f3 = kind == 'f3-free-space'
-        if raw:
+        if cleanup:
+            description='nettoyage ciblé du manifeste F3'
+            confirm=Gtk.MessageDialog(transient_for=dialog,modal=True,message_type=Gtk.MessageType.WARNING,buttons=Gtk.ButtonsType.OK_CANCEL,text='Supprimer définitivement les fichiers F3 ?')
+            ref=payload['reference']
+            confirm.format_secondary_text(payload['path']+' — '+ref['directory']+' — '+str(ref['count'])+' fichiers, '+str(ref['bytes'])+' octets. Saisissez NETTOYER-F3. Cette opération supprime uniquement les fichiers de test validés ; aucune remise en état des données.')
+            entry=Gtk.Entry(); confirm.get_content_area().pack_start(entry,False,False,4); entry.show()
+            confirm.set_default_response(Gtk.ResponseType.CANCEL); confirm.set_response_sensitive(Gtk.ResponseType.OK,False)
+            entry.connect('changed',lambda w:confirm.set_response_sensitive(Gtk.ResponseType.OK,w.get_text()=='NETTOYER-F3'))
+            accepted=confirm.run()==Gtk.ResponseType.OK and entry.get_text()=='NETTOYER-F3'; confirm.destroy()
+            if not accepted: return
+            payload['confirmation']='NETTOYER-F3'
+        elif raw:
             is_probe = kind == 'f3probe'
             confirmation = 'F3PROBE' if is_probe else 'EFFACER'
             description = ('contrôle F3probe destructif de ' if is_probe else 'contrôle destructif intégral de ') + str(payload['disk']['size']) + ' octets'
@@ -864,16 +884,21 @@ def show_dialog(parent, payload, executable, reports, *, raw=False, history_cont
             description = ('Remplissage et vérification de tout l’espace libre (F3)' if is_f3 else f'{total/MIB:.2f} Mio' + (' répartis en 2 000 fichiers synchronisés individuellement' if kind == 'small-files' else ' dans un fichier'))
             confirm = Gtk.MessageDialog(transient_for=dialog, modal=True, message_type=Gtk.MessageType.WARNING,
                                         buttons=Gtk.ButtonsType.OK_CANCEL, text='Confirmer le test F3 ?' if is_f3 else 'Confirmer le test d’écriture ?')
-            confirm.format_secondary_text((f'F3 remplira l’espace libre de {payload["path"]}. Le test exige un volume vide, unique et sauvegardé. Une clé contrefaite peut corrompre tout son contenu. Le test peut durer plusieurs heures ; brancher le PC au secteur. Les fichiers F3 seront conservés en cas d’échec ou d’arrêt.' + (' Les fichiers seront aussi conservés après réussite : le volume restera rempli pour les prochaines passes RO.' if selection=='f3-keep' else '') if is_f3 else f'{description} seront écrits puis relus sur {payload["path"]}. Utiliser uniquement un support sauvegardé.'))
+            confirm.format_secondary_text((f'F3 remplira l’espace libre de {payload["path"]}. Le test exige un volume vide, unique et sauvegardé. Une clé contrefaite peut corrompre tout son contenu. Le test peut durer plusieurs heures ; brancher le PC au secteur. Les fichiers F3 seront conservés en cas d’échec ou d’arrêt.' + (' Les fichiers seront aussi conservés après réussite : le volume restera rempli pour les prochaines passes RO.' if selection=='f3-keep' else ' Démontage normal, FSCK sans réparation, purge ciblée et remontage RO automatiques ; fichiers conservés. UDisks peut refuser la transition : aucune lecture ne sera déclarée réussie. Volume FAT/exFAT déjà formaté, vide et sauvegardé requis.' if selection=='f3-cold' else '') if is_f3 else f'{description} seront écrits puis relus sur {payload["path"]}. Utiliser uniquement un support sauvegardé.'))
             confirm.set_default_response(Gtk.ResponseType.CANCEL)
             accepted = confirm.run() == Gtk.ResponseType.OK
             confirm.destroy()
             if not accepted:
                 return
+        if selection=='f3-cold':
+            payload.update(confirmation='F3FROID',boot_id=Path('/proc/sys/kernel/random/boot_id').read_text().strip())
         try:
-            operation = reports.Operation({'small-files':'benchmark-petits-fichiers','prolonged':'benchmark-prolonge','sequential':'benchmark-sequentiel','f3-free-space':'integrite-f3','raw-full':'integrite-bloc','f3probe':'capacite-f3probe'}[kind], payload['disk'].get('model') or 'USB')
+            operation = reports.Operation({'small-files':'benchmark-petits-fichiers','prolonged':'benchmark-prolonge','sequential':'benchmark-sequentiel','f3-free-space':'integrite-f3','raw-full':'integrite-bloc','f3probe':'capacite-f3probe','f3-clean':'nettoyage-f3'}[kind], payload['disk'].get('model') or 'USB')
+            if selection=='f3-cold': payload['operation_id']=operation.ident
             progress_detail = dict(history_context or {})
             progress_detail.update(profile=kind, disk=dict(payload['disk']), status='running', verdict='inconclusive')
+            if selection=='f3-cold': progress_detail['protocol']='f3-cold-v1'
+            if cleanup: progress_detail.update(reference=payload['reference'],origin_report=payload['reference']['origin'])
             operation.event(f'Test de {description} demandé ; autorisation et contrôle du volume.',detail=progress_detail)
         except Exception as exc:
             info.set_text('Rapport non initialisé : ' + str(exc))
@@ -920,6 +945,10 @@ def show_dialog(parent, payload, executable, reports, *, raw=False, history_cont
                                         journal_error = str(exc)
                                     last_record = now
                                     last_phase = data.get('phase')
+                            elif data.get('event') == 'checkpoint' and selection=='f3-cold':
+                                progress_detail.update(data['report'])
+                                try: operation.event('Écriture F3 synchronisée ; manifeste enregistré, lecture RO en attente.',detail=progress_detail)
+                                except Exception as exc: journal_error=str(exc)
                             elif data.get('event') == 'result':
                                 report = data['report']
                         except (ValueError, AttributeError, KeyError, TypeError):
@@ -927,6 +956,8 @@ def show_dialog(parent, payload, executable, reports, *, raw=False, history_cont
                             tail = tail[-10:]
                     proc.wait()
                 if report is not None:
+                    if (proc.returncode==0)!=(report.get('status')=='success'):
+                        report.update(status='error',integrity=None,verdict='inconclusive',error='Code de retour et résultat du worker contradictoires.')
                     try:
                         path = operation.event(summary(report), report['status'], report)
                         error = 'Rapport : ' + str(path)
@@ -936,7 +967,11 @@ def show_dialog(parent, payload, executable, reports, *, raw=False, history_cont
                         error = 'Rapport non enregistré : ' + str(exc)
                 else:
                     error = '\n'.join(tail) or 'Service interrompu avant résultat.'
-                    operation.event(error, 'cancelled' if state['stop'] else ('error' if proc.returncode else 'interrupted'))
+                    terminal='cancelled' if state['stop'] else ('error' if proc.returncode else 'interrupted')
+                    if selection=='f3-cold':
+                        progress_detail.update(status=terminal,integrity=None,verdict='inconclusive',error=error)
+                        operation.event(error,terminal,progress_detail)
+                    else: operation.event(error,terminal)
             except Exception as exc:
                 error = str(exc)
                 try:
@@ -1142,6 +1177,8 @@ def self_test():
         def test_profiles_allowlist(self):
             self.assertEqual(profile('f3'),('f3-free-space',None))
             self.assertEqual(profile('f3-keep'),('f3-free-space',None))
+            self.assertEqual(profile('f3-cold'),('f3-free-space',None))
+            self.assertEqual(profile('f3-clean'),('f3-clean',None))
             self.assertEqual(profile('raw-read'),('raw-read',None))
             self.assertEqual(profile('f3-read'),('f3-read',None))
             self.assertEqual(profile('small'),('small-files',174080000))

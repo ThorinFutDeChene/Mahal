@@ -172,6 +172,15 @@ def test_observations(row, data, kind):
     row['written_bytes'] = integer(data.get('written_bytes'))
     row['lost_bytes'] = integer(data.get('lost_bytes'))
     row['method'] = txt(data.get('method')) or txt(data.get('profile'))
+    if data.get('protocol')=='f3-cold-v1':
+        row['protocol']='f3-cold-v1'
+        t=obj(data.get('cold_transition'))
+        if t.get('unmounted') is True and type(t.get('fsck_exit')) is int and t['fsck_exit']==0:
+            observation(row,'filesystem','positive','FSCK sans réparation : aucune anomalie signalée ; structure seulement.')
+        elif t.get('unmounted') is True and type(t.get('fsck_exit')) is int and t['fsck_exit']==1 and obj(data.get('volume')).get('filesystem')=='vfat':
+            observation(row,'filesystem','negative','FSCK FAT : anomalie structurelle signalée ; aucune réparation.')
+        elif row['status'] in TERMINAL:
+            observation(row,'filesystem','warning','Contrôle structurel à froid non confirmé.')
     row['write_seconds'] = first(number(data.get('write_seconds')), number(obj(data.get('write')).get('seconds')))
     row['read_seconds'] = first(number(data.get('read_seconds')), number(obj(data.get('read')).get('seconds')))
     row['write_mib_s'] = number(obj(data.get('write')).get('mib_s'))
@@ -191,6 +200,13 @@ def test_observations(row, data, kind):
             full = (full and free is not None and free > 0 and tolerance is not None and remaining is not None and
                     row['expected_bytes'] <= free and free-row['expected_bytes'] <= tolerance and remaining <= tolerance and
                     row['expected_bytes']*100 >= free*99)
+            if data.get('protocol')=='f3-cold-v1':
+                t=obj(data.get('cold_transition'))
+                full=full and t.get('unmounted') is True and t.get('flush_confirmed') is True and t.get('mounted_ro') is True and type(t.get('fsck_exit')) is int and t['fsck_exit']==0 and isinstance(t.get('initial_mount'),str) and isinstance(t.get('final_mount'),str) and t['initial_mount']!=t['final_mount'] and data.get('f3read_exit')==0
+                try:
+                    values=load_reconnect().parse_f3_counters(data.get('f3read_output_tail'),row['expected_bytes'])
+                    full=full and all(data.get(k)==v for k,v in values.items())
+                except (ValueError,TypeError,RuntimeError,KeyError): full=False
             row['free_before_bytes'] = free
             row['coverage_tolerance_bytes'] = tolerance
             row['free_after_write_bytes'] = remaining
@@ -279,7 +295,7 @@ def normalize(record, source, legacy=False):
             return None
         ident = 'ancien-' + digest(data)
         status = data.get('status') or 'success'
-    elif kind and (kind in ENGINE_KINDS or kind == 'diagnostic' or kind.startswith('benchmark') or kind in ('integrite-f3','integrite-bloc','capacite-f3probe','relecture-brute','relecture-f3') or (state and state.get('file_diagnostic'))):
+    elif kind and (kind in ENGINE_KINDS or kind == 'diagnostic' or kind.startswith('benchmark') or kind in ('integrite-f3','integrite-bloc','capacite-f3probe','relecture-brute','relecture-f3','nettoyage-f3') or (state and state.get('file_diagnostic'))):
         ident = txt(record.get('id'))
         if not ident or not re.fullmatch(r'[0-9a-f]{32}', ident):
             raise ValueError('Identifiant de rapport invalide.')
@@ -313,6 +329,10 @@ def normalize(record, source, legacy=False):
     elif kind in ('relecture-brute','relecture-f3'):
         import sys
         load_reconnect().history_result(row,data,sys.modules[__name__])
+    elif kind=='nettoyage-f3':
+        row['scope']='suppression ciblée des fichiers de test, aucune qualification'
+        row['origin_job']=txt(data.get('origin_report'))
+        row['removed_files']=integer(data.get('removed_files')); row['removed_bytes']=integer(data.get('removed_bytes'))
     elif kind=='capacite-f3probe':
         probe_observations(row,data)
     elif kind.startswith('benchmark') or kind in ('integrite-f3','integrite-bloc'):
@@ -548,6 +568,18 @@ def row_text(row):
     return '\n'.join(lines)
 
 
+def load_cold():
+    import importlib.util
+    import sys
+    name='mahal_f3_cold'
+    if name not in sys.modules:
+        spec=importlib.util.spec_from_file_location(name,Path(__file__).with_name('f3_cold.py'))
+        module=importlib.util.module_from_spec(spec); sys.modules[name]=module
+        try: spec.loader.exec_module(module)
+        except BaseException: sys.modules.pop(name,None); raise
+    return sys.modules[name]
+
+
 def show_dialog(parent, root, legacy_benchmark=None, legacy_diagnostic=None):
     import threading
     from gi.repository import Gtk, GLib
@@ -592,6 +624,7 @@ def show_dialog(parent, root, legacy_benchmark=None, legacy_diagnostic=None):
         if selected:
             detail += f"\n{selected['negative_records']} rapport(s) avec anomalie ; {selected['warning_records']} avec alerte."
             if selected['ambiguous_identity']: detail += '\nNuméro de série partagé entre des identités différentes ; association prudente.'
+            detail += '\n\nSynthèse des essais de qualification :\n'+load_cold().cold_summary(selected)
             detail += '\n\nDernier résultat enregistré / historique par axe :'
             for axis in AXES:
                 latest=selected['last_by_axis'][axis]; counts=selected['history_by_axis'][axis]

@@ -189,7 +189,7 @@ def run_tool(tool, tfd, count, check, emit, phase, total, lock_fd=None):
         proc.stdout.close()
 
 
-def run(dfd, guard, cancelled, emit, *, fd_mount, lock_fd=None, retain=False):
+def run(dfd, guard, cancelled, emit, *, fd_mount, lock_fd=None, retain=False, write_only=False):
     report = dict(profile='f3-free-space',status='error',integrity=None,
                   verdict='inconclusive',bytes=0,cleanup='not-created',
                   method='f3write + fsync ciblé + f3read ; sans reconnexion',
@@ -249,11 +249,16 @@ def run(dfd, guard, cancelled, emit, *, fd_mount, lock_fd=None, retain=False):
         if total>free or free-total>tolerance or report['free_after_write_bytes']>tolerance or total*100<free*99:
             raise RuntimeError('F3 n’a pas couvert suffisamment l’espace libre ; résultat non concluant.')
         emit('sync',total,total,None,'F3 : synchronisation et demande de libération des caches.')
+        sync_start=time.monotonic()
         report['cache_drop_requested']=synchronize(dfd,tfd,items,check)
+        report['sync_seconds']=time.monotonic()-sync_start
         check()
         before=signature(items)
-        if retain:
+        if retain or write_only:
             report['reconnect_manifest']=dict(directory=name,count=len(items),last_bytes=items[-1][2].st_size,sync_confirmed=True)
+        if write_only:
+            report.update(write_ready=True,status='interrupted',integrity=None,verdict='inconclusive',error='Écriture synchronisée ; lecture RO non encore réalisée.')
+            return report
         emit('read',0,total,None,'F3 : relecture et contrôle des secteurs écrits.')
         start=time.monotonic()
         rc,output=run_tool(F3_READ,tfd,len(items),check,emit,'read',total,lock_fd)
@@ -337,6 +342,10 @@ def summary(r):
         lines.append('Fichiers de test supprimés et nettoyage synchronisé.')
     if r.get('battery_stop'):
         lines.append('Arrêt lié à la batterie ; relancer le test sur secteur.')
+    if r.get('protocol')=='f3-cold-v1':
+        t=r.get('cold_transition') or {}
+        lines.append('Cycle à froid : démontage '+str(t.get('unmounted'))+' ; FSCK -n '+str(t.get('fsck_exit'))+' ; purge '+str(t.get('flush_confirmed'))+' ; montage RO '+str(t.get('mounted_ro'))+'.')
+        if t.get('seconds') is not None: lines.append(f"Transition : {t['seconds']:.2f} s")
     lines.append('Test de volume, pas de certification de toute la mémoire. Pas de reconnexion entre écriture et lecture.')
     return '\n'.join(lines)
 
@@ -415,6 +424,22 @@ def self_test():
         def test_retained_failure_before_sync_no_manifest(self):
             with patch.object(os,'fsync',side_effect=OSError('I/O error')):
                 r=self.run_fixture(retain=True)
+            self.assertNotIn('reconnect_manifest',r)
+            self.assertEqual(r['status'],'error')
+
+        def test_cold_write_only_preserves_synced_manifest_without_read(self):
+            r=self.run_fixture(write_only=True,retain=True)
+            self.assertEqual(self.calls,[F3_WRITE])
+            self.assertTrue(r['write_ready'])
+            self.assertEqual(r['status'],'interrupted')
+            self.assertIsNone(r['integrity'])
+            self.assertTrue(r['reconnect_manifest']['sync_confirmed'])
+            self.assertEqual(r['cleanup'],'retained')
+
+        def test_cold_write_only_sync_failure_no_ready(self):
+            with patch.object(os,'fsync',side_effect=OSError('I/O error')):
+                r=self.run_fixture(write_only=True,retain=True)
+            self.assertNotIn('write_ready',r)
             self.assertNotIn('reconnect_manifest',r)
             self.assertEqual(r['status'],'error')
 

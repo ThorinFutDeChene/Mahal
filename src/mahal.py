@@ -316,7 +316,7 @@ def volume_label(src, files, iso):
     return label or fallback
 
 
-VERSION = '2.0.0-rc4-dev12'
+VERSION = '2.0.0-rc4-dev13'
 # Keep the original root-owned job store and global lock for RC1/RC2 compatibility.
 # Changing it would hide earlier checkpoints and permit concurrent legacy workers.
 BASE = Path('/var/lib/thorinux-cle-usb-v2')
@@ -4283,6 +4283,18 @@ def load_raw_integrity():
     return sys.modules[name]
 
 
+def load_f3_cold():
+    import importlib.util
+    name='mahal_f3_cold'
+    if name not in sys.modules:
+        spec=importlib.util.spec_from_file_location(name,Path(__file__).with_name('f3_cold.py'))
+        module=importlib.util.module_from_spec(spec); sys.modules[name]=module
+        try: spec.loader.exec_module(module)
+        except BaseException:
+            sys.modules.pop(name,None); raise
+    return sys.modules[name]
+
+
 def load_reconnect_check():
     import importlib.util
     name = 'mahal_reconnect_check'
@@ -4491,6 +4503,12 @@ def privileged_benchmark(payload, size):
             fail('Une opération ou une mise à jour Mahal est déjà en cours.')
         ensure_idle()
         require_safe_power()
+        if size == 'f3-cold':
+            return load_f3_cold().supervise(sys.modules[__name__],uid,gid,json.loads(payload),fd)
+        if kind == 'f3-clean':
+            local_block_path(documents_for_uid(uid))
+            local_block_path(pwd.getpwuid(uid).pw_dir)
+            load_f3_cold().cleanup_request(sys.modules[__name__],json.loads(payload),pwd.getpwuid(uid).pw_name)
         if kind == 'raw-read':
             request = json.loads(payload)
             load_reconnect_check().request_check(sys.modules[__name__], request, kind)
@@ -4555,11 +4573,32 @@ def benchmark_worker(payload, size, fd_text):
         fail('Verrou de benchmark absent ou invalide.')
     fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     try:
+        if size == 'f3-clean':
+            return load_f3_cold().clean_worker(sys.modules[__name__],json.loads(payload),fd)
         if size == 'f3-read':
             return load_reconnect_check().worker(sys.modules[__name__], json.loads(payload), fd)
         return module.worker(sys.modules[__name__], json.loads(payload), size, lock_fd=fd)
     finally:
         os.close(fd)
+
+
+def f3_cold_worker(payload, fd_text, socket_text):
+    import socket
+    load_benchmark().require_user()
+    if not installed_location(): fail('Worker réservé au paquet Debian installé.')
+    fd,sfd=int(fd_text),int(socket_text)
+    if fd==sfd: fail('Descripteurs invalides.')
+    st=os.fstat(fd); expected=(BASE/'launch.lock').stat()
+    if (st.st_uid!=0 or not stat.S_ISREG(st.st_mode) or st.st_mode&0o022 or
+            (st.st_dev,st.st_ino)!=(expected.st_dev,expected.st_ino)):
+        fail('Verrou système absent ou invalide.')
+    fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+    try:
+        with socket.socket(fileno=sfd) as channel:
+            if channel.family!=socket.AF_UNIX or channel.getsockopt(socket.SOL_SOCKET,socket.SO_TYPE)!=socket.SOCK_SEQPACKET:
+                fail('Canal de transition invalide.')
+            return load_f3_cold().worker(sys.modules[__name__],json.loads(payload),fd,channel)
+    finally: os.close(fd)
 
 
 def raw_worker(payload, raw_fd_text, lock_fd_text, *, probe=False, reread=False):
@@ -4673,6 +4712,8 @@ def gui_main(abnormal, log_event):
     recovery_box.pack_start(raw_button, True, True, 0)
     reread_button = Gtk.Button(label='Relire après reconnexion')
     recovery_box.pack_start(reread_button, True, True, 0)
+    f3_clean_button=Gtk.Button(label='Nettoyer F3')
+    recovery_box.pack_start(f3_clean_button,True,True,0)
     box.pack_start(recovery_box, False, False, 0)
     recover_button = Gtk.Button(label='Reprendre cette tâche')
     journal_button = Gtk.Button(label='Consulter le journal')
@@ -5706,13 +5747,14 @@ def gui_main(abnormal, log_event):
             benchmark_button.set_sensitive(ready and not global_busy and not launching and not low_power)
             raw_button.set_sensitive(ready and not global_busy and not launching and not low_power)
             reread_button.set_sensitive(ready and not global_busy and not launching and not low_power)
+            f3_clean_button.set_sensitive(ready and not global_busy and not launching and not low_power)
             update_idle = not global_busy and not launching and not error
             channel.set_sensitive(ready and not update_flow.checking and not launching)
             check_button.set_sensitive(ready and not update_flow.checking and not launching)
             install_button.set_sensitive(ready and bool(update_candidate) and update_idle and not update_flow.checking and not low_power)
         except Exception as exc:
             update_idle = False
-            for b in (*buttons.values(), pause,cancel,clean,priority,eject_button,recover_button,install_button,benchmark_button,raw_button,ports_button,comparison_button,file_diag_button,qualification_button,reread_button):
+            for b in (*buttons.values(), pause,cancel,clean,priority,eject_button,recover_button,install_button,benchmark_button,raw_button,ports_button,comparison_button,file_diag_button,qualification_button,reread_button,f3_clean_button):
                 b.set_sensitive(False)
             pages[None]['info'].set_text('État indisponible : '+str(exc))
         finally:
@@ -5987,6 +6029,19 @@ def gui_main(abnormal, log_event):
             refresh()
 
     reread_button.connect('clicked', open_reread)
+
+    def open_f3_cleanup(*_):
+        nonlocal launching
+        refresh()
+        if update_flow.blocked or not update_idle: return
+        request=None
+        launching=True; refresh()
+        try: request=load_f3_cold().cleanup_dialog(window,sys.modules[__name__],reports,user)
+        except Exception as exc: dialog('Nettoyage F3 indisponible',str(exc),Gtk.MessageType.ERROR)
+        finally: launching=False; refresh()
+        if request: open_eject(preferred=request)
+
+    f3_clean_button.connect('clicked',open_f3_cleanup)
 
     def open_eject(*_, preferred=None, task_id=None):
         nonlocal launching, manual_ejecting, manual_ejecting_for
@@ -8916,12 +8971,15 @@ if __name__ == '__main__':
             qualification_result = qualification_module.self_test()
             exchange_result = qualification_module.load_exchange().self_test(qualification_module)
             probe_result = load_benchmark().load_probe().self_test(qualification_module)
+            cold_result = load_f3_cold().self_test(load_benchmark().load_f3(),load_benchmark(),qualification_module)
             reread_result = load_reconnect_check().self_test(qualification_module, load_raw_integrity(), load_benchmark().load_f3(), load_benchmark())
-            sys.exit(1 if engine_result or diagnostic_result or file_diagnostic_result or update_result or ports_result or benchmark_result or f3_result or raw_result or reports_result or monitor_result or progress_result or comparison_result or qualification_result or exchange_result or probe_result or reread_result else 0)
+            sys.exit(1 if engine_result or diagnostic_result or file_diagnostic_result or update_result or ports_result or benchmark_result or f3_result or raw_result or reports_result or monitor_result or progress_result or comparison_result or qualification_result or exchange_result or probe_result or reread_result or cold_result else 0)
         elif len(sys.argv) == 4 and sys.argv[1] == '--benchmark':
             sys.exit(privileged_benchmark(*sys.argv[2:]))
         elif len(sys.argv) == 5 and sys.argv[1] == '--benchmark-worker':
             sys.exit(benchmark_worker(*sys.argv[2:]))
+        elif len(sys.argv) == 5 and sys.argv[1] == '--f3-cold-worker':
+            sys.exit(f3_cold_worker(*sys.argv[2:]))
         elif len(sys.argv) == 5 and sys.argv[1] in ('--raw-worker','--probe-worker','--raw-read-worker'):
             sys.exit(raw_worker(*sys.argv[2:], probe=sys.argv[1]=='--probe-worker', reread=sys.argv[1]=='--raw-read-worker'))
         elif len(sys.argv) == 3 and sys.argv[1] == '--check-update':
