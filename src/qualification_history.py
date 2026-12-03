@@ -204,6 +204,50 @@ def test_observations(row, data, kind):
         observation(row, 'qualification', 'warning', 'Nettoyage ou synchronisation non confirmé.')
 
 
+def load_probe():
+    import importlib.util
+    import sys
+    name='mahal_f3probe_capacity'
+    if name not in sys.modules:
+        spec=importlib.util.spec_from_file_location(name,Path(__file__).with_name('f3probe_capacity.py'))
+        module=importlib.util.module_from_spec(spec);sys.modules[name]=module
+        try: spec.loader.exec_module(module)
+        except BaseException:
+            sys.modules.pop(name,None);raise
+    return sys.modules[name]
+
+
+def probe_observations(row,data):
+    # Reparse native evidence, never trust a bare status or a claimed verdict.
+    # User archives remain advisory data, not privileged evidence.
+    row['scope']='échantillonnage algorithmique F3probe du disque entier — non exhaustif'
+    row['expected_bytes']=row['identity']['capacity_bytes']
+    row['method']='F3probe rapide, sans reset USB'
+    if row['status'] in ACTIVE:
+        return
+    try:
+        if (data.get('profile')!='f3probe' or data.get('status')!=row['status'] or
+                row['status'] not in ('success','error') or data.get('announced_bytes')!=row['expected_bytes'] or
+                not all(data.get(k) is True for k in ('probe_started','descriptor_bound','output_complete','sync_ok')) or
+                type(data.get('returncode')) is not int or data.get('sector_bytes') not in (512,4096) or data.get('error')):
+            raise ValueError('Fin du test ou descripteur non confirmé.')
+        p=load_probe().parse_output(data['raw_output'],row['expected_bytes'],sector=data['sector_bytes'],
+              returncode=data['returncode'],expected_version=data['tool_version'],target=load_probe().MAGIC)
+        if p!=data.get('capacity_result') or p['verdict']!=data.get('verdict') or (row['status']=='success')!=(p['verdict']=='no_capacity_deficit'):
+            raise ValueError('Verdict archivé contradictoire.')
+        row['capacity_result']=p
+        row['written_bytes']=p['operations']['write']['cumulative_bytes']
+        row['read_cumulative_bytes']=p['operations']['read']['cumulative_bytes']
+        row['duration_seconds']=number(data.get('elapsed_probe_seconds'))
+        row['tool_version']=p['tool_version']
+        if p['verdict']=='no_capacity_deficit':
+            observation(row,'capacity','positive','Aucune capacité falsifiée détectée par F3probe ; estimation seulement, aucun verdict de fiabilité.')
+        else:
+            observation(row,'capacity','negative',load_probe().LABELS[p['verdict']]+' ; pas de déploiement recommandé.')
+    except (ValueError,TypeError,KeyError,AttributeError,OverflowError) as exc:
+        observation(row,'capacity','warning','F3probe non concluant : '+str(exc))
+
+
 def normalize(record, source, legacy=False):
     if not isinstance(record,dict):
         raise ValueError('Objet JSON attendu.')
@@ -215,12 +259,12 @@ def normalize(record, source, legacy=False):
         if obj(data.get('identity')) and 'volumes' in data:
             kind = 'diagnostic'
         elif obj(data.get('disk')) and 'bytes' in data and data.get('status') in TERMINAL:
-            kind = {'f3-free-space':'integrite-f3','raw-full':'integrite-bloc'}.get(data.get('profile'), 'benchmark-ancien')
+            kind = {'f3-free-space':'integrite-f3','raw-full':'integrite-bloc','f3probe':'capacite-f3probe'}.get(data.get('profile'), 'benchmark-ancien')
         else:
             return None
         ident = 'ancien-' + digest(data)
         status = data.get('status') or 'success'
-    elif kind and (kind in ENGINE_KINDS or kind == 'diagnostic' or kind.startswith('benchmark') or kind in ('integrite-f3','integrite-bloc') or (state and state.get('file_diagnostic'))):
+    elif kind and (kind in ENGINE_KINDS or kind == 'diagnostic' or kind.startswith('benchmark') or kind in ('integrite-f3','integrite-bloc','capacite-f3probe') or (state and state.get('file_diagnostic'))):
         ident = txt(record.get('id'))
         if not ident or not re.fullmatch(r'[0-9a-f]{32}', ident):
             raise ValueError('Identifiant de rapport invalide.')
@@ -251,6 +295,8 @@ def normalize(record, source, legacy=False):
     if state:
         engine_observations(row,state)
         row['kernel_events'] = integer(obj(obj(data.get('io_monitor')).get('total')).get('kernel_events'))
+    elif kind=='capacite-f3probe':
+        probe_observations(row,data)
     elif kind.startswith('benchmark') or kind in ('integrite-f3','integrite-bloc'):
         test_observations(row,data,kind)
     row['operation_warning'] = status in ('error','cancelled','interrupted') and not row['observations']
@@ -350,8 +396,16 @@ def normalize_import(value,source):
                  scope='sortie texte F3probe externe',expected_bytes=None,tested_bytes=None,
                  identity_basis='association manuelle à une identité archivée',operation_warning=False,journals={},
                  external_output=note['output'],exchange_sha256=value['sha256'])
-        # Do not turn a raw text log (or its exit-code claims) into a verdict.
-        observation(row,'capacity','warning','Relevé F3probe externe non interprété ; résultat de capacité non établi dans Mahal.')
+        # A manually associated text log has no authenticated exit code,
+        # descriptor binding or sync result. Parse exact counters, but never
+        # promote it to a native verified verdict or erase earlier warnings.
+        try:
+            p=load_probe().parse_output(note['output'],i['capacity_bytes'])
+            row.update(status='importé — estimation déclarée',capacity_result=p,tool_version=p['tool_version'],
+                       message=load_probe().LABELS[p['verdict']]+' — résultat externe déclaré, code retour non vérifié.')
+            observation(row,'capacity','warning',row['message'])
+        except (ValueError,TypeError,KeyError,OverflowError) as exc:
+            observation(row,'capacity','warning','Relevé F3probe externe non interprétable : '+str(exc))
     else:
         r,verdict=exchange.validate_result(value); ref=r['reference']; samples=r['samples']; i=identity_fields(ref['support'])
         if identity_key(i) is None or i!=ref['support']:
@@ -570,7 +624,7 @@ def show_dialog(parent, root, legacy_benchmark=None, legacy_diagnostic=None):
 
 # Selection policy: the history is evidence, not proof of hardware identity.
 WRITE_DEPLOYMENT = frozenset(('create', 'resume', 'repair'))
-SEVERE_AXES = frozenset(('stability', 'qualification'))
+SEVERE_AXES = frozenset(('stability', 'qualification', 'capacity'))
 
 
 def selection_assessment(history, support, action):

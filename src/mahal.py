@@ -316,7 +316,7 @@ def volume_label(src, files, iso):
     return label or fallback
 
 
-VERSION = '2.0.0-rc4-dev10'
+VERSION = '2.0.0-rc4-dev11'
 # Keep the original root-owned job store and global lock for RC1/RC2 compatibility.
 # Changing it would hide earlier checkpoints and permit concurrent legacy workers.
 BASE = Path('/var/lib/thorinux-cle-usb-v2')
@@ -4476,21 +4476,25 @@ def privileged_benchmark(payload, size):
             fail('Une opération ou une mise à jour Mahal est déjà en cours.')
         ensure_idle()
         require_safe_power()
-        if kind == 'raw-full':
+        if kind in ('raw-full', 'f3probe'):
             request = json.loads(payload)
-            if request.get('confirmation') != 'EFFACER' or request.get('boot_id') != boot_id():
+            required_confirmation = 'F3PROBE' if kind == 'f3probe' else 'EFFACER'
+            if request.get('confirmation') != required_confirmation or request.get('boot_id') != boot_id():
                 fail('Confirmation destructive ou identité de démarrage manquante.')
             # Never write privileged reports to user-controlled paths. Keep user
             # files on a verified non-USB filesystem during this destructive test.
             local_block_path(documents_for_uid(uid))
             local_block_path(pwd.getpwuid(uid).pw_dir)
+            if kind == 'f3probe':
+                load_benchmark().load_probe().prerequisites()
             expected = request['disk']
             rawfd = load_raw_integrity().open_target(sys.modules[__name__], expected, pwd.getpwuid(uid).pw_name)
             try:
                 argv = ['/usr/bin/setpriv', '--reuid=' + str(uid), '--regid=' + str(gid),
                         '--init-groups', '--no-new-privs', '--inh-caps=-all', '--ambient-caps=-all',
                         '--bounding-set=-all', '--reset-env', '/usr/bin/python3', '-I', '-B',
-                        str(Path(__file__).resolve()), '--raw-worker', json.dumps(expected), str(rawfd), str(fd)]
+                        str(Path(__file__).resolve()), '--probe-worker' if kind == 'f3probe' else '--raw-worker',
+                        json.dumps(expected), str(rawfd), str(fd)]
                 require_safe_power()
                 return subprocess.run(argv, pass_fds=(rawfd,fd), check=False).returncode
             finally:
@@ -4524,7 +4528,7 @@ def benchmark_worker(payload, size, fd_text):
         os.close(fd)
 
 
-def raw_worker(payload, raw_fd_text, lock_fd_text):
+def raw_worker(payload, raw_fd_text, lock_fd_text, *, probe=False):
     load_benchmark().require_user()
     if not installed_location():
         fail('Worker réservé au paquet Debian installé.')
@@ -4538,6 +4542,12 @@ def raw_worker(payload, raw_fd_text, lock_fd_text):
         fail('Verrou système absent ou invalide.')
     fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     try:
+        if probe:
+            module=load_benchmark().load_probe()
+            result=module.run(sys.modules[__name__], json.loads(payload), fd, lock_fd,
+                lambda phase,n,total,speed,message: load_benchmark().emit_json(dict(event='progress',phase=phase,bytes=n,total=total,mib_s=speed,message=message)))
+            load_benchmark().emit_json(dict(event='result',report=result))
+            return 0 if result['status']=='success' else 1
         return load_raw_integrity().worker(sys.modules[__name__], json.loads(payload), fd)
     finally:
         os.close(fd)
@@ -4623,7 +4633,7 @@ def gui_main(abnormal, log_event):
     recovery_box.pack_start(ports_button, True, True, 0)
     benchmark_button = Gtk.Button(label='Benchmark USB / Intégrité F3')
     recovery_box.pack_start(benchmark_button, True, True, 0)
-    raw_button = Gtk.Button(label='Intégrité disque entier (effacer)')
+    raw_button = Gtk.Button(label='Capacité / disque entier (effacer)')
     recovery_box.pack_start(raw_button, True, True, 0)
     box.pack_start(recovery_box, False, False, 0)
     recover_button = Gtk.Button(label='Reprendre cette tâche')
@@ -4904,7 +4914,7 @@ def gui_main(abnormal, log_event):
     def choose_usb_volume(mode):
         titles = {'create': 'Choisir la clé à créer', 'resume': 'Choisir le volume à reprendre',
                   'verify': 'Choisir le volume à vérifier', 'benchmark': 'Choisir le volume à tester',
-                  'raw': 'Choisir le disque USB entier — TEST DESTRUCTIF'}
+                  'raw': 'Choisir le disque USB entier — TEST DESTRUCTIF (F3probe / intégral)'}
         d = Gtk.Dialog(title=titles[mode], transient_for=window, modal=True)
         d.set_default_size(850, 380)
         d.add_button('Annuler', Gtk.ResponseType.CANCEL)
@@ -4916,7 +4926,7 @@ def gui_main(abnormal, log_event):
         if mode == 'create':
             intro.set_text('Choisissez un volume ou un disque USB non partitionné. La création effacera le DISQUE ENTIER après confirmation et contrôles.')
         elif mode == 'raw':
-            intro.set_text('Test destructif du disque entier. Démontez toutes les partitions dans Disques, sans éjecter la clé. Sauvegardez toutes les données. Le test écrit puis relit toute la capacité ; aucun formatage automatique.')
+            intro.set_text('Test destructif du disque entier. Démontez toutes les partitions dans Disques, sans éjecter la clé. Sauvegardez toutes les données. F3probe estime la capacité ; le test intégral écrit puis relit toute la capacité. Aucun formatage automatique.')
         elif mode == 'benchmark':
             intro.set_text('Volumes USB montés en écriture et vérifiables uniquement. Si nécessaire, montez le volume dans Disques puis cliquez sur Actualiser.')
         else:
@@ -8773,6 +8783,56 @@ def self_test():
                 copy_file(self.src / 'SMS/valid.dat', dest, 5, self.guard, self.batch, lambda n: None, exclusive=True)
             self.assertEqual(dest.read_bytes(), b'old')
 
+        def test_probe_supervisor_confirmation_distinct(self):
+            with patch.object(module, 'BASE', self.root), patch.object(module,'auth_uid',return_value=1000), \
+                    patch.object(module,'installed_location',return_value=True), patch.object(module,'protected_dir'), \
+                    patch.object(module,'ensure_idle'), patch.object(module,'require_safe_power'), \
+                    patch.object(module.pwd,'getpwuid',return_value=Mock(pw_gid=1000)), \
+                    patch.object(os,'fstat',return_value=Mock(st_uid=0,st_mode=stat.S_IFREG|0o600)), \
+                    patch.object(module,'boot_id',return_value='boot'), patch.object(module,'load_raw_integrity') as raw:
+                for request,profile in (({'confirmation':'EFFACER','boot_id':'boot'},'probe'),
+                        ({'confirmation':'F3PROBE','boot_id':'old'},'probe'),
+                        ({'confirmation':'F3PROBE','boot_id':'boot'},'raw')):
+                    with self.assertRaisesRegex(RuntimeError,'Confirmation'):
+                        privileged_benchmark(json.dumps(request),profile)
+                raw.assert_not_called()
+
+        def test_probe_supervisor_preflight_and_unprivileged_descriptor(self):
+            benchmark=load_benchmark(); probe=Mock()
+            with patch.object(module, 'BASE', self.root), patch.object(module,'auth_uid',return_value=1000), \
+                    patch.object(module,'installed_location',return_value=True), patch.object(module,'protected_dir'), \
+                    patch.object(module,'ensure_idle'), patch.object(module,'require_safe_power') as power, \
+                    patch.object(module.pwd,'getpwuid',return_value=Mock(pw_gid=1000,pw_name='user',pw_dir='/home/user')), \
+                    patch.object(os,'fstat',return_value=Mock(st_uid=0,st_mode=stat.S_IFREG|0o600)), \
+                    patch.object(module,'boot_id',return_value='boot'), patch.object(module,'local_block_path'), \
+                    patch.object(module,'documents_for_uid',return_value=self.root), \
+                    patch.object(benchmark,'load_probe',return_value=probe), \
+                    patch.object(module,'load_raw_integrity') as raw, patch.object(subprocess,'run',return_value=Mock(returncode=0)) as run:
+                raw.return_value.open_target.return_value=os.open('/dev/null',os.O_RDONLY)
+                self.assertEqual(privileged_benchmark(json.dumps({'confirmation':'F3PROBE','boot_id':'boot','disk':{'path':'/dev/sda'}}),'probe'),0)
+                probe.prerequisites.assert_called_once()
+                argv=run.call_args.args[0]
+                self.assertIn('--probe-worker',argv)
+                self.assertIn('--no-new-privs',argv)
+                self.assertIn('--bounding-set=-all',argv)
+                self.assertEqual(run.call_args.kwargs['pass_fds'],tuple(map(int,argv[-2:])))
+                self.assertEqual(power.call_count,2)
+
+        def test_probe_supervisor_missing_compiler_never_opens_disk(self):
+            benchmark=load_benchmark(); probe=Mock(); probe.prerequisites.side_effect=RuntimeError('Compilateur absent')
+            with patch.object(module, 'BASE', self.root), patch.object(module,'auth_uid',return_value=1000), \
+                    patch.object(module,'installed_location',return_value=True), patch.object(module,'protected_dir'), \
+                    patch.object(module,'ensure_idle'), patch.object(module,'require_safe_power'), \
+                    patch.object(module.pwd,'getpwuid',return_value=Mock(pw_gid=1000,pw_name='user',pw_dir='/home/user')), \
+                    patch.object(os,'fstat',return_value=Mock(st_uid=0,st_mode=stat.S_IFREG|0o600)), \
+                    patch.object(module,'boot_id',return_value='boot'), patch.object(module,'local_block_path'), \
+                    patch.object(module,'documents_for_uid',return_value=self.root), \
+                    patch.object(benchmark,'load_probe',return_value=probe), \
+                    patch.object(module,'load_raw_integrity') as raw:
+                with self.assertRaisesRegex(RuntimeError,'Compilateur absent'):
+                    privileged_benchmark(json.dumps({'confirmation':'F3PROBE','boot_id':'boot','disk':{'path':'/dev/sda'}}),'probe')
+                raw.assert_not_called()
+
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(Tests)
     return 0 if unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful() else 1
 
@@ -8799,13 +8859,14 @@ if __name__ == '__main__':
             qualification_module = load_qualification_history()
             qualification_result = qualification_module.self_test()
             exchange_result = qualification_module.load_exchange().self_test(qualification_module)
-            sys.exit(1 if engine_result or diagnostic_result or file_diagnostic_result or update_result or ports_result or benchmark_result or f3_result or raw_result or reports_result or monitor_result or progress_result or comparison_result or qualification_result or exchange_result else 0)
+            probe_result = load_benchmark().load_probe().self_test(qualification_module)
+            sys.exit(1 if engine_result or diagnostic_result or file_diagnostic_result or update_result or ports_result or benchmark_result or f3_result or raw_result or reports_result or monitor_result or progress_result or comparison_result or qualification_result or exchange_result or probe_result else 0)
         elif len(sys.argv) == 4 and sys.argv[1] == '--benchmark':
             sys.exit(privileged_benchmark(*sys.argv[2:]))
         elif len(sys.argv) == 5 and sys.argv[1] == '--benchmark-worker':
             sys.exit(benchmark_worker(*sys.argv[2:]))
-        elif len(sys.argv) == 5 and sys.argv[1] == '--raw-worker':
-            sys.exit(raw_worker(*sys.argv[2:]))
+        elif len(sys.argv) == 5 and sys.argv[1] in ('--raw-worker','--probe-worker'):
+            sys.exit(raw_worker(*sys.argv[2:], probe=sys.argv[1]=='--probe-worker'))
         elif len(sys.argv) == 3 and sys.argv[1] == '--check-update':
             print(json.dumps(load_updates().check(sys.argv[2]), ensure_ascii=False, indent=2))
         elif len(sys.argv) == 7 and sys.argv[1] == '--install-update':

@@ -295,7 +295,7 @@ def preview(value):
         return ('Relevé F3probe externe — association déclarée, sortie non interprétée\n'+
                 f"{s['model']} | {s['serial'] or s['usb_serial']} | {s['capacity_bytes']} octets | {s['vid']}:{s['pid']}\n"+
                 'Date du test et machine : '+('renseignées dans la note' if n['observed_at'] is not None and n['machine'] else 'non entièrement renseignées')+
-                '\nAucun verdict de capacité, aucune qualification, aucune autorité privilégiée.\n\n'+n['output'])
+                '\nAucun verdict de capacité authentifié ; le registre peut interpréter les compteurs d’un format F3 8/9 reconnu à titre déclaratif. Aucune qualification globale, aucune autorité privilégiée.\n\n'+n['output'])
     r,verdict=validate_result(value); ref=r['reference']; s=ref['support']
     lines=['Résultat externe déclaré — non authentifié',f"{s['model']} | {s['serial'] or s['usb_serial']} | {s['capacity_bytes']} octets | {s['vid']}:{s['pid']}",
            'Fichier : '+ref['path'],'SHA-256 de référence : '+ref['expected_sha256'],

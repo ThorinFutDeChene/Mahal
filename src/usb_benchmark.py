@@ -65,10 +65,25 @@ def load_f3():
     return sys.modules[name]
 
 
+def load_probe():
+    import importlib.util
+    import sys
+    name='mahal_f3probe_capacity'
+    if name not in sys.modules:
+        spec=importlib.util.spec_from_file_location(name,Path(__file__).with_name('f3probe_capacity.py'))
+        module=importlib.util.module_from_spec(spec);sys.modules[name]=module
+        try: spec.loader.exec_module(module)
+        except BaseException:
+            sys.modules.pop(name,None);raise
+    return sys.modules[name]
+
+
 def profile(value):
     """Strict allowlist shared by the root supervisor and unprivileged worker."""
     if value == 'raw':
         return 'raw-full', None
+    if value == 'probe':
+        return 'f3probe', None
     if value == 'f3':
         return 'f3-free-space', None  # resolved from the verified mounted volume
     if value == 'small':
@@ -650,6 +665,8 @@ def save_report(report, base=None):
 
 
 def summary(report):
+    if report.get('profile') == 'f3probe':
+        return load_probe().summary(report)
     if report.get('profile') == 'raw-full':
         import importlib.util
         spec = importlib.util.spec_from_file_location('mahal_raw_integrity_summary',Path(__file__).with_name('raw_integrity.py'))
@@ -700,7 +717,7 @@ def show_dialog(parent, payload, executable, reports, *, raw=False, history_cont
     import gi
     gi.require_version('Gtk', '3.0')
     from gi.repository import Gtk, GLib
-    dialog = Gtk.Dialog(title='Mahal — Contrôle destructif du disque entier' if raw else 'Mahal — Benchmark USB', transient_for=parent, modal=True)
+    dialog = Gtk.Dialog(title='Mahal — Capacité et qualification brute (destructif)' if raw else 'Mahal — Benchmark USB', transient_for=parent, modal=True)
     dialog.set_default_size(790, 560)
     dialog.add_button('Éjecter la clé USB', 1)
     dialog.add_button('Fermer', Gtk.ResponseType.CLOSE)
@@ -713,7 +730,7 @@ def show_dialog(parent, payload, executable, reports, *, raw=False, history_cont
     area.pack_start(desc, False, False, 0)
     warning = Gtk.Label(label='Écriture et relecture de fichiers temporaires. Aucun formatage. Sauvegarder la clé : un support défectueux ou contrefait peut corrompre ses données existantes.', xalign=0)
     if raw:
-        warning.set_markup('<span foreground="#b00020" weight="bold">ATTENTION : toutes les données du disque seront détruites. Écriture et relecture intégrales. Sauvegarde obligatoire ; aucun formatage ni restauration automatique.</span>')
+        warning.set_markup('<span foreground="#b00020" weight="bold">ATTENTION : les données et partitions peuvent être détruites. F3probe estime la capacité par un test rapide ; le contrôle brut écrit et relit tout le disque. Sauvegarde obligatoire ; aucun formatage ni restauration automatique.</span>')
     warning.set_line_wrap(True)
     area.pack_start(warning, False, False, 0)
     row = Gtk.Box(spacing=8)
@@ -724,8 +741,9 @@ def show_dialog(parent, payload, executable, reports, *, raw=False, history_cont
     size.append('f3', 'F3 — capacité de l’espace libre (volume vide uniquement)')
     if raw:
         size.remove_all()
+        size.append('probe','F3probe — contrôle rapide de capacité (DESTRUCTIF)')
         size.append('raw','Contrôle intégral du disque (DESTRUCTIF)')
-        size.set_active_id('raw')
+        size.set_active_id('probe')
     else:
         size.set_active_id(str(DEFAULT_SIZE))
     start = Gtk.Button(label='Lancer le contrôle destructif' if raw else 'Lancer le benchmark')
@@ -750,13 +768,17 @@ def show_dialog(parent, payload, executable, reports, *, raw=False, history_cont
 
     def sensitivity():
         start.set_sensitive(not state['busy'])
-        size.set_sensitive(not state['busy'] and not raw)
+        size.set_sensitive(not state['busy'])
         cancel.set_sensitive(state['busy'] and not state['stop'])
         dialog.set_response_sensitive(Gtk.ResponseType.CLOSE, not state['busy'])
         dialog.set_response_sensitive(1, not state['busy'])
 
     def event(data):
         phase = data['phase']
+        if phase == 'probe':
+            bars['write'].pulse();bars['write'].set_text('F3probe : progression inconnue')
+            bars['read'].set_text('Écriture / lecture combinées')
+            info.set_text(data['message']);return False
         if phase == 'sync':
             phase = 'write'
         if phase in bars:
@@ -795,7 +817,10 @@ def show_dialog(parent, payload, executable, reports, *, raw=False, history_cont
                 info.set_text(message)
         else:
             message = summary(report) + ('\n' + error if error else '')
-            if report.get('profile') in ('f3-free-space','raw-full') and report.get('status') != 'success':
+            if report.get('profile')=='f3probe':
+                bars['write'].set_fraction(0);bars['write'].set_text('Test rapide terminé')
+                bars['read'].set_fraction(0);bars['read'].set_text('Couverture exhaustive non mesurée')
+            if report.get('profile') in ('f3-free-space','raw-full','f3probe') and report.get('status') != 'success':
                 info.set_markup('<span foreground="#b00020" weight="bold">' + GLib.markup_escape_text(message) + '</span>')
             else:
                 info.set_text(message)
@@ -809,21 +834,27 @@ def show_dialog(parent, payload, executable, reports, *, raw=False, history_cont
         kind,total = profile(selection)
         is_f3 = kind == 'f3-free-space'
         if raw:
-            description = 'contrôle destructif intégral de ' + str(payload['disk']['size']) + ' octets'
+            is_probe = kind == 'f3probe'
+            confirmation = 'F3PROBE' if is_probe else 'EFFACER'
+            description = ('contrôle F3probe destructif de ' if is_probe else 'contrôle destructif intégral de ') + str(payload['disk']['size']) + ' octets'
+            if is_probe:
+                try: load_probe().prerequisites()
+                except (OSError,RuntimeError) as exc:
+                    info.set_text(str(exc)+' — F3 8/9 et gcc/libc6-dev requis.');return
             confirm = Gtk.MessageDialog(transient_for=dialog, modal=True, message_type=Gtk.MessageType.WARNING,
-                                        buttons=Gtk.ButtonsType.OK_CANCEL, text='EFFACER TOUT LE DISQUE USB ?')
-            confirm.format_secondary_text(f"{payload['disk'].get('model') or 'USB'} — {payload['disk']['path']} — {payload['disk']['size']/2**30:.2f} Gio\nSérie : {payload['disk'].get('serial') or 'inconnue'}\nPartitions et fichiers seront détruits. Saisissez EFFACER pour confirmer.")
+                                        buttons=Gtk.ButtonsType.OK_CANCEL, text='F3PROBE DESTRUCTIF ?' if is_probe else 'EFFACER TOUT LE DISQUE USB ?')
+            confirm.format_secondary_text(f"{payload['disk'].get('model') or 'USB'} — {payload['disk']['path']} — {payload['disk']['size']/2**30:.2f} Gio\nSérie : {payload['disk'].get('serial') or 'inconnue'}\nPartitions et fichiers peuvent être détruits. Saisissez {confirmation} pour confirmer." + ('\nEstimation rapide, durée variable (parfois plus de 15 minutes). Aucune garantie de fiabilité ni préparation automatique d’un volume.' if is_probe else ''))
             entry = Gtk.Entry()
             confirm.get_content_area().pack_start(entry,False,False,4)
             entry.show()
             confirm.set_default_response(Gtk.ResponseType.CANCEL)
             confirm.set_response_sensitive(Gtk.ResponseType.OK,False)
-            entry.connect('changed',lambda w:confirm.set_response_sensitive(Gtk.ResponseType.OK,w.get_text()=='EFFACER'))
-            accepted = confirm.run()==Gtk.ResponseType.OK and entry.get_text()=='EFFACER'
+            entry.connect('changed',lambda w:confirm.set_response_sensitive(Gtk.ResponseType.OK,w.get_text()==confirmation))
+            accepted = confirm.run()==Gtk.ResponseType.OK and entry.get_text()==confirmation
             confirm.destroy()
             if not accepted:
                 return
-            payload['confirmation']='EFFACER'
+            payload['confirmation']=confirmation
         else:
             description = ('Remplissage et vérification de tout l’espace libre (F3)' if is_f3 else f'{total/MIB:.2f} Mio' + (' répartis en 2 000 fichiers synchronisés individuellement' if kind == 'small-files' else ' dans un fichier'))
             confirm = Gtk.MessageDialog(transient_for=dialog, modal=True, message_type=Gtk.MessageType.WARNING,
@@ -835,7 +866,7 @@ def show_dialog(parent, payload, executable, reports, *, raw=False, history_cont
             if not accepted:
                 return
         try:
-            operation = reports.Operation({'small-files':'benchmark-petits-fichiers','prolonged':'benchmark-prolonge','sequential':'benchmark-sequentiel','f3-free-space':'integrite-f3','raw-full':'integrite-bloc'}[kind], payload['disk'].get('model') or 'USB')
+            operation = reports.Operation({'small-files':'benchmark-petits-fichiers','prolonged':'benchmark-prolonge','sequential':'benchmark-sequentiel','f3-free-space':'integrite-f3','raw-full':'integrite-bloc','f3probe':'capacite-f3probe'}[kind], payload['disk'].get('model') or 'USB')
             progress_detail = dict(history_context or {})
             progress_detail.update(profile=kind, disk=dict(payload['disk']), status='running', verdict='inconclusive')
             operation.event(f'Test de {description} demandé ; autorisation et contrôle du volume.',detail=progress_detail)
@@ -873,7 +904,7 @@ def show_dialog(parent, payload, executable, reports, *, raw=False, history_cont
                                 now = time.monotonic()
                                 if data.get('phase') != last_phase or now - last_record >= 3:
                                     try:
-                                        if raw:
+                                        if kind == 'raw-full':
                                             if data['phase'] in ('write','sync'):
                                                 progress_detail['written_bytes']=data['bytes']
                                             elif data['phase']=='read':
