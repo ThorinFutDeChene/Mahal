@@ -1,8 +1,9 @@
-# Mahal 2.0.0-rc4-dev5 — Vérification exhaustive et statuts d'intégrité
+# Mahal 2.0.0-rc4-dev6 — Réparation ciblée sans formatage
 
-- Vérification RO exhaustive en présence de divergences stables, fichiers manquants et conflits ; arrêt au premier défaut de lecture ou instabilité. Comptage disjoint, couverture explicite, journal détaillé des anomalies archivé.
-- Statuts de copie, intégrité, état du support et démarrage indépendants. Une vérification conforme après une alerte non résolue dans une chaîne de reprises ne réhabilite pas le support. Pas encore d'historique global par clé.
-- La protection FAT32, le SHA-256 obligatoire, la limite de 16 divergences pour la reprise en écriture et les arrêts batterie sont conservés. Aucune nouvelle fonction de réparation en DEV5.
-- Recette physique et tests GTK/Polkit avant promotion. Voir issue #1 pour les compléments de qualification USB/F3.
+- Action distincte depuis une vérification DEV5 complète en échec, uniquement si les anomalies sont réparables (manquants, tailles divergentes, SHA-256 stable, dossiers manquants). Confirmation explicite ; limite de 16 entrées et une tentative par chaîne liée. Aucun formatage ni réparation FAT32 automatique.
+- Liste exacte reconstruite depuis le journal protégé. Nouveau contrôle intégral RO, identité, ISO et FAT32 validés ; deux lectures des fichiers autorisés avec remontage RO entre les lectures, confirmation des hashes antérieurs lorsqu'ils existent. Tout nouveau défaut, conflit, variation, lecture impossible ou espace temporaire insuffisant bloque la réparation. Les protections batterie, SWAP, réservation et montages restent actives.
+- Après validation, création exclusive de fichiers temporaires, synchronisation ciblée, relecture SHA-256 avec conseil de libération du cache, recontrôle de l'original puis remplacement et synchronisation. Les conformes restent intacts ; résidus éventuels conservés en cas d'interruption, aucune suppression automatique. Le renommage FAT32 n'est pas une garantie transactionnelle en cas de coupure électrique. Vérification finale intégrale après démontage/purge ciblée/remontage RO obligatoire.
+- Bilan de réparation, empreintes et événements durables dans les rapports existants. Une réparation échouée ou interrompue n'est pas relancée en écriture dans la même chaîne. Aucun succès de déploiement sans intégrité validée ; démarrage réel et qualification du support restent distincts.
+- 14 tests supplémentaires prévus, dont plan exact, maintien des fichiers conformes, refus sur modification, espace, instabilité, annulation et copie temporaire corrompue. Recette USB, FAT32, GTK et Polkit indispensable.
 
 Installer via la mise à jour DEV après la fin des tâches en cours.

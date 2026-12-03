@@ -309,7 +309,7 @@ def volume_label(src, files, iso):
     return label or fallback
 
 
-VERSION = '2.0.0-rc4-dev5'
+VERSION = '2.0.0-rc4-dev6'
 # Keep the original root-owned job store and global lock for RC1/RC2 compatibility.
 # Changing it would hide earlier checkpoints and permit concurrent legacy workers.
 BASE = Path('/var/lib/thorinux-cle-usb-v2')
@@ -975,6 +975,25 @@ def task_summary(state):
                   'Motif de fin / arrêt : ' + val(audit.get('stop_reason')),
                   (f'Journal détaillé : {audit["journal"]} ({audit["issue_records"]} événements) ; aperçu SHA-256 borné.'
                    if audit['issue_records'] else 'Aucun événement d’anomalie journalisé.')]
+    repair = state.get('repair')
+    if repair:
+        auth = repair.get('authorized') or {}
+        lines += ['', 'RÉPARATION CIBLÉE — une tentative explicite, sans formatage',
+                  'État : ' + val(repair.get('status')),
+                  f'Autorisés : {len(auth.get("files", {}))} fichiers et {len(auth.get("dirs", []))} dossiers',
+                  'Nouveau contrôle RO complet : ' + ('Oui' if repair.get('preflight_complete') else 'Non confirmé'),
+                  'Espace temporaire requis : ' + volume(repair.get('required_free_bytes')),
+                  'Lecture du plan RO : ' + volume(c.get('repair_preflight_read_bytes')),
+                  'Relectures avant remplacement : ' + volume(c.get('repair_write_check_bytes')),
+                  'Fichiers remplacés et synchronisés : ' + str(len(repair.get('completed', []))),
+                  'Vérification finale intégrale : ' + ('Conforme' if repair.get('final_verified') else 'Non validée'),
+                  'Fichier temporaire éventuellement présent : ' + val(repair.get('pending_temp')),
+                  'Remplacement en attente / non confirmé : ' + val(repair.get('pending_replace')),
+                  'Motif de fin / arrêt : ' + val(repair.get('error')),
+                  'Les fichiers conformes ne sont pas recopiés. Aucun nettoyage automatique des résidus.',
+                  'Événements détaillés : verification-issues.jsonl (repair_*).']
+        for item in repair.get('completed', []):
+            lines.append(item['path'] + ' — ' + volume(item['bytes']) + ' — SHA-256 ' + item['sha256'])
     if state.get('prior_read_alert'):
         lines += ['', 'ALERTE ANTÉRIEURE NON LEVÉE', val(state['prior_read_alert'].get('message')),
                   'Une vérification ultérieure conforme ne réhabilite pas automatiquement le support.']
@@ -1080,6 +1099,11 @@ class Reporter:
         if config.get('prior_read_alert'):
             self.state['prior_read_alert'] = dict(config['prior_read_alert'])
             self.state['write_inhibited'] = True
+        if config.get('repair_attempted') or config.get('repair_plan') is not None:
+            self.state['repair_attempted'] = True
+        if config.get('repair_plan') is not None:
+            self.state['repair'] = dict(status='queued', authorized=config['repair_plan'], completed=[],
+                                        pending_temp=None, pending_replace=None, attempts=0)
         self.last = 0.0
         self.last_log = None
         self.metrics = None
@@ -1170,6 +1194,11 @@ class Reporter:
             fsync_dir(self.job)
 
     def finish(self, status, message):
+        repair = self.state.get('repair')
+        if repair and status != 'success' and repair.get('status') not in ('failed', 'interrupted'):
+            repair.update(status='interrupted' if status in ('cancelled', 'interrupted') else 'failed',
+                          error=message, finished_at=time.time())
+            self.state['write_inhibited'] = True
         if self.state.get('creation_status') == 'en cours':
             self.state['creation_status'] = ('terminée' if status == 'success' else
                                              'interrompue' if status in ('cancelled', 'interrupted') else 'échouée')
@@ -1358,12 +1387,12 @@ def digest_file(path, size, guard, tick=None, read_count=None):
     return h.digest()
 
 
-def copy_file(source, target, size, guard, batch, tick):
+def copy_file(source, target, size, guard, batch, tick, *, exclusive=False):
     done = flushed = 0
     metrics = getattr(batch, 'metrics', None)
     # Replace only a missing or previously demonstrated incorrect file.
     # Interrupted files may remain partial; resume always verifies their full hash.
-    with source.open('rb', buffering=0) as rf, target.open('wb', buffering=0) as wf:
+    with source.open('rb', buffering=0) as rf, target.open('xb' if exclusive else 'wb', buffering=0) as wf:
         advise(rf, sequential=True)
 
         def flush_current():
@@ -1972,6 +2001,407 @@ def stage_verify(src, dst, dirs, files, guard, report, *, recheck=None):
     report.emit(3, 99, f'{audit.total_files} fichiers identiques ; démontage final.', force=True, verified=audit.total_files)
 
 
+# The dedicated repair path is intentionally distinct from ordinary resume.
+REPAIR_LIMIT = 16  # files + missing directories; one attempt per linked chain
+
+
+def repair_counts(state):
+    """UI eligibility only; the privileged launcher also validates the journal."""
+    try:
+        a = state['verification_audit']
+        c = a['categories']
+        if (state.get('status') != 'error' or state.get('repair_attempted') or
+                state.get('integrity') != 'échec — vérification complète' or
+                unresolved_read_alert(state) or a.get('schema') != 1 or
+                a.get('complete') is not True or a.get('tree_complete') is not True or
+                any(a[k] != 0 for k in ('extra_entries', 'conflict_entries', 'tree_errors')) or
+                set(c) != set(VERIFY_CATEGORIES)):
+            return None
+        for row in c.values():
+            if any(type(row[k]) is not int or row[k] < 0 for k in ('files', 'bytes')):
+                return None
+        if (sum(row['files'] for row in c.values()) != a['expected_files'] or
+                sum(row['bytes'] for row in c.values()) != a['expected_bytes'] or
+                any(c[k]['files'] or c[k]['bytes'] for k in ('unreadable', 'unstable', 'unconfirmed', 'conflict', 'unchecked'))):
+            return None
+        n = c['missing']['files'] + c['divergent']['files']
+        d = a['missing_dirs']
+        if type(d) is not int or d < 0 or not 1 <= n + d <= REPAIR_LIMIT:
+            return None
+        return dict(files=n, dirs=d, bytes=c['missing']['bytes'] + c['divergent']['bytes'])
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return None
+
+
+def repair_relative(value):
+    if not isinstance(value, str) or not value or any(ord(x) < 32 or x in '\\' for x in value):
+        fail('Chemin de réparation invalide.')
+    p = Path(value)
+    if p.is_absolute() or p == Path('.') or '..' in p.parts or p.as_posix() != value:
+        fail('Chemin de réparation invalide.')
+    return p
+
+
+def repair_authorization(job, state):
+    """Reconstruct the exact authorized list from the protected DEV5 audit."""
+    counts = repair_counts(state)
+    if counts is None:
+        fail('Réparation refusée : diagnostic incomplet, instable, non éligible ou limite dépassée.')
+    audit = state['verification_audit']
+    plan, dirs, hashes, pending = {}, [], {}, {}
+    path = job / 'verification-issues.jsonl'
+    records = hash_events = 0
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    with os.fdopen(fd, 'rb') as f:
+        st = os.fstat(f.fileno())
+        if not stat.S_ISREG(st.st_mode) or st.st_size > 4 * 1024 * 1024:
+            fail('Journal de réparation non valide ou trop volumineux.')
+        while line := f.readline(65537):
+            if len(line) > 65536 or not line.endswith(b'\n'):
+                fail('Journal de réparation incomplet.')
+            e = json.loads(line)
+            records += 1
+            if e.get('schema') != 1:
+                fail('Version du journal de réparation inconnue.')
+            kind = e.get('kind')
+            if kind == 'hash_diagnostic':
+                hash_events += 1
+                item = e['diagnostic']
+                rel = repair_relative(item['path']).as_posix()
+                if item.get('phase') != 'verify':
+                    fail('Diagnostic de réparation hors vérification finale.')
+                attempts = item['attempts']
+                if item.get('classification') == 'pending':
+                    if rel in pending or len(attempts) != 1:
+                        fail('Confirmation de divergence ambiguë.')
+                    pending[rel] = attempts[0]
+                    continue
+                if item.get('classification') != 'stable_mismatch' or len(attempts) != 2 or pending.pop(rel, None) != attempts[0] or rel in hashes:
+                    fail('Divergence non stable ou journal ambigu.')
+                size = item['expected_bytes']
+                pair = tuple(attempts[0][k] for k in ('source_sha256', 'target_sha256'))
+                if (type(size) is not int or not 0 <= size <= FAT_MAX or pair[0] == pair[1] or
+                        any(not isinstance(h, str) or not re.fullmatch(r'[0-9a-f]{64}', h) for h in pair) or
+                        any(tuple(a[k] for k in ('source_sha256', 'target_sha256')) != pair or
+                            a.get('source_bytes_read') != size or a.get('target_bytes_read') != size or a.get('error')
+                            for a in attempts)):
+                    fail('Empreintes de réparation non confirmées.')
+                hashes[rel] = (size, *pair)
+                continue
+            rel = repair_relative(e['path']).as_posix()
+            if kind == 'missing_dir':
+                if rel in dirs:
+                    fail('Dossier de réparation dupliqué.')
+                dirs.append(rel)
+                continue
+            if kind not in ('missing', 'divergent') or rel in plan:
+                fail('Anomalie non autorisée ou dupliquée dans le journal.')
+            size = e['expected_bytes']
+            if type(size) is not int or not 0 <= size <= FAT_MAX:
+                fail('Taille de réparation invalide.')
+            row = dict(kind=kind, expected_bytes=size, actual_bytes=None)
+            if kind == 'divergent':
+                reason = e.get('reason')
+                if reason == 'stable_sha256_mismatch':
+                    if rel not in hashes or hashes[rel][0] != size:
+                        fail('Preuve SHA-256 stable manquante.')
+                    _, source_hash, target_hash = hashes.pop(rel)
+                    row.update(actual_bytes=size, source_sha256=source_hash, target_sha256=target_hash)
+                elif reason == 'size_mismatch':
+                    actual = e.get('actual_bytes')
+                    if type(actual) is not int or not 0 <= actual <= FAT_MAX or actual == size:
+                        fail('Taille divergente non valide.')
+                    row['actual_bytes'] = actual
+                else:
+                    fail('Motif de divergence non autorisé.')
+            plan[rel] = row
+            if len(plan) + len(dirs) > REPAIR_LIMIT:
+                fail('Limite de réparation dépassée.')
+    if pending or hashes or records != audit['issue_records'] or hash_events != audit['hash_events']:
+        fail('Journal et bilan de réparation incohérents.')
+    for kind in ('missing', 'divergent'):
+        rows = [v for v in plan.values() if v['kind'] == kind]
+        if len(rows) != audit['categories'][kind]['files'] or sum(v['expected_bytes'] for v in rows) != audit['categories'][kind]['bytes']:
+            fail('Liste de réparation différente du bilan de vérification.')
+    if len(dirs) != counts['dirs'] or len({p.casefold() for p in list(plan) + dirs}) != len(plan) + len(dirs):
+        fail('Arborescence de réparation ambiguë.')
+    return dict(schema=1, files=plan, dirs=dirs)
+
+
+def repair_inventory(dst, dirs, files, guard):
+    """Strict RO inventory: extras, links, duplicate casefolds and conflicts block repair."""
+    want_dirs, want_files = expected_tree(dirs, files)
+    actual_dirs, actual_files = {}, {}
+    def onerror(exc):
+        raise exc
+    guard.check(force=True)
+    for parent, names, filenames in os.walk(dst, topdown=True, followlinks=False, onerror=onerror):
+        guard.check()
+        for name in names + filenames:
+            guard.check()
+            p = Path(parent) / name
+            rel = p.relative_to(dst)
+            key = rel.as_posix().casefold()
+            st = p.lstat()
+            if key in actual_dirs or key in actual_files:
+                fail('Conflit de noms pendant la réparation : ' + rel.as_posix())
+            if stat.S_ISDIR(st.st_mode) and key in want_dirs:
+                actual_dirs[key] = rel
+            elif stat.S_ISREG(st.st_mode) and key in want_files:
+                actual_files[key] = (rel, st.st_size)
+            else:
+                fail('Entrée supplémentaire, lien ou conflit : ' + rel.as_posix())
+    guard.check(force=True)
+    return actual_dirs, actual_files
+
+
+def repair_target(rel, actual_dirs, actual_files):
+    key = rel.as_posix().casefold()
+    if key in actual_files:
+        return actual_files[key][0]
+    if key in actual_dirs:
+        return actual_dirs[key]
+    if rel.parent == Path('.'):
+        return rel
+    return repair_target(rel.parent, actual_dirs, actual_files) / rel.name
+
+
+def repair_read(path, size, guard, *, absent=False, read_count=None):
+    """No links or surprising sizes; missing is an explicit observation."""
+    try:
+        st = path.lstat()
+    except FileNotFoundError:
+        if absent:
+            return None
+        raise
+    if absent or not stat.S_ISREG(st.st_mode) or st.st_size != size:
+        fail('Présence, type ou taille modifiés : ' + path.name)
+    return digest_file(path, size, guard, read_count=read_count).hex()
+
+
+def repair_space(dst, planned, missing_dirs):
+    cluster = os.statvfs(dst).f_frsize
+    if cluster <= 0:
+        fail('Allocation du volume non confirmée.')
+    def alloc(size):
+        return ((size + cluster - 1) // cluster) * cluster
+    net = peak = 0
+    for row in planned:
+        new = alloc(row['expected_bytes'])
+        old = alloc(row['actual_bytes'] or 0)
+        peak = max(peak, net + new)
+        net += new - old
+    # Conservative directory allocation / metadata allowance; never truncate
+    # the old file to make room. Recheck actual space before each temporary.
+    needed = peak + (missing_dirs + len(planned)) * max(cluster, 65536)
+    if shutil.disk_usage(dst).free < needed:
+        fail('Espace libre insuffisant pour la réparation par fichier temporaire ; aucun écrasement direct.')
+    return needed
+
+
+def stage_repair(src, dst, dirs, files, guard, report, batch, authorization, *, prepare_write, recheck):
+    """Fresh exhaustive RO preflight, exact prior authorization, one staged replacement each."""
+    metrics = report.metrics
+    state = report.state
+    state['repair_attempted'] = True
+    result = dict(status='preflight', authorized=authorization, completed=[], pending_temp=None,
+                  pending_replace=None, attempts=0, preflight_complete=False, started_at=time.time())
+    state['repair'] = result
+    state['creation_status'] = 'en cours'
+    metrics.switch('resume_check')
+    report.emit(2, 0, 'Réparation : nouveau contrôle intégral en lecture seule.', force=True)
+
+    def event(kind, **fields):
+        report.verification_issue(dict(schema=1, kind='repair_' + kind, timestamp=time.time(), **fields))
+
+    def alert(kind, rel, message, side=None):
+        state['read_alert'] = dict(classification=kind, path=rel, message=message,
+                                   error_side=side, timestamp=time.time())
+        state['write_inhibited'] = True
+        report.emit(2, state.get('percent', 0), message, force=True)
+        fail(message)
+
+    def count_read(n):
+        key = 'repair_preflight_read_bytes' if not result['preflight_complete'] else 'repair_write_check_bytes'
+        metrics.counts[key] = metrics.counts.get(key, 0) + n
+        if not result['preflight_complete']:
+            metrics.counts['resume_read_bytes'] += n
+
+    def sample(rel, target, size, actual):
+        for side, path, length in (('source', src / rel, size), ('target', dst / target, actual)):
+            try:
+                value = repair_read(path, length, guard, absent=side == 'target' and actual is None, read_count=count_read)
+            except (OSError, DigestLengthError) as exc:
+                alert('read_error', rel.as_posix(), 'Erreur de lecture en réparation : ' + str(exc), side)
+            if side == 'source':
+                source_hash = value
+            else:
+                target_hash = value
+        return source_hash, target_hash
+
+    try:
+        if (authorization.get('schema') != 1 or not callable(prepare_write) or not callable(recheck) or
+                unresolved_read_alert(state) or state.get('write_inhibited')):
+            fail('Autorisation de réparation non valide ou alerte de lecture non levée.')
+        allowed = authorization['files']
+        authorized_dirs = set(authorization['dirs'])
+        if not 1 <= len(allowed) + len(authorized_dirs) <= REPAIR_LIMIT:
+            fail('Limite de réparation dépassée.')
+        file_sizes = {rel.as_posix(): size for rel, size in files}
+        if (any(p not in file_sizes or v['expected_bytes'] != file_sizes[p] for p, v in allowed.items()) or
+                not authorized_dirs.issubset({p.as_posix() for p in dirs})):
+            fail('La liste autorisée ne correspond plus à la source.')
+        initial = repair_inventory(dst, dirs, files, guard)
+        ad, af = initial
+        missing_dirs = [p for p in dirs if p.as_posix().casefold() not in ad]
+        if {p.as_posix() for p in missing_dirs} != authorized_dirs:
+            fail('Les dossiers manquants ont changé ; nouvelle vérification nécessaire.')
+        planned = []
+        retained = retained_bytes = 0
+        for index, (rel, size) in enumerate(files):
+            guard.check()
+            key = rel.as_posix().casefold()
+            actual = af.get(key, (None, None))[1]
+            target = repair_target(rel, ad, af)
+            row = allowed.get(rel.as_posix())
+            if row is None:
+                if actual != size:
+                    fail('Nouveau fichier manquant ou divergent, hors autorisation : ' + rel.as_posix())
+                first = sample(rel, target, size, actual)
+                if first[0] != first[1]:
+                    event('new_mismatch', path=rel.as_posix(), source_sha256=first[0], target_sha256=first[1])
+                    fail('Nouvelle divergence SHA-256 hors autorisation : ' + rel.as_posix())
+                retained += 1
+                retained_bytes += size
+            else:
+                if actual != row['actual_bytes'] or (row['kind'] == 'missing') != (actual is None):
+                    fail('Le fichier autorisé a changé ; nouvelle vérification nécessaire : ' + rel.as_posix())
+                first = sample(rel, target, size, actual)
+                event('sample', path=rel.as_posix(), number=1, source_sha256=first[0], target_sha256=first[1],
+                      expected_bytes=size, actual_bytes=actual)
+                if row.get('source_sha256') and first[0] != row['source_sha256']:
+                    alert('unstable_source', rel.as_posix(), 'Empreinte source différente du diagnostic précédent : ' + rel.as_posix(), 'source')
+                if row.get('target_sha256') and first[1] != row['target_sha256']:
+                    alert('unstable_target', rel.as_posix(), 'Empreinte cible différente du diagnostic précédent : ' + rel.as_posix(), 'target')
+                try:
+                    recheck()
+                    guard.check(force=True)
+                    second = sample(rel, target, size, actual)
+                except (Cancelled, BatteryStop):
+                    raise
+                except Exception as exc:
+                    if not unresolved_read_alert(state):
+                        alert('confirmation_failed', rel.as_posix(), 'Confirmation de réparation impossible : ' + str(exc))
+                    raise
+                event('sample', path=rel.as_posix(), number=2, source_sha256=second[0], target_sha256=second[1],
+                      expected_bytes=size, actual_bytes=actual)
+                if first != second:
+                    side = 'source' if first[0] != second[0] else 'target'
+                    alert('unstable_' + side, rel.as_posix(), 'Lectures instables ; réparation refusée : ' + rel.as_posix(), side)
+                if actual == size and first[0] == first[1]:
+                    alert('transient_match', rel.as_posix(), 'Fichier redevenu conforme après divergence : ' + rel.as_posix(), 'target')
+                planned.append(dict(path=rel.as_posix(), target=target.as_posix(), expected_bytes=size,
+                                    actual_bytes=actual, source_sha256=first[0], target_sha256=first[1]))
+            report.emit(2, min(49, 50 * (index + 1) / max(len(files), 1)),
+                        f'Réparation : {index+1}/{len(files)} fichiers contrôlés en RO.')
+        if len(planned) != len(allowed) or repair_inventory(dst, dirs, files, guard) != initial:
+            fail('Inventaire changé pendant la préparation ; aucune réparation autorisée.')
+        result['required_free_bytes'] = repair_space(dst, planned, len(missing_dirs))
+        result['plan'] = planned
+        result['preflight_complete'] = True
+        result['status'] = 'writing'
+        metrics.counts.update(retained_files=retained, retained_bytes=retained_bytes)
+        metrics.metadata.update(planned_files=len(planned), planned_bytes=sum(r['expected_bytes'] for r in planned))
+        event('plan', files=planned, dirs=sorted(authorized_dirs))
+        report.emit(2, 50, f'Plan confirmé : {len(planned)} fichiers et {len(missing_dirs)} dossiers ; {retained} fichiers conservés.', force=True)
+        guard.check(force=True)
+        prepare_write()  # identity, partition, ISO, power, mount boundary
+        if repair_inventory(dst, dirs, files, guard) != initial:
+            fail('Inventaire changé au passage en écriture ; aucun fichier modifié.')
+        metrics.switch('copy')
+        for rel in sorted(missing_dirs, key=lambda p: len(p.parts)):
+            guard.check(force=True)
+            target = repair_target(rel, ad, af)
+            (dst / target).mkdir()  # no exist_ok: refuse concurrent additions
+            batch.add(0)
+            batch.flush()
+            event('directory_created', path=rel.as_posix(), target=target.as_posix())
+        total = sum(r['expected_bytes'] for r in planned)
+        written = 0
+        def tick(n):
+            nonlocal written
+            written += n
+            report.emit(2, min(99, 50 + 50 * written / max(total, 1)),
+                        f'Réparation : {gib(written)} / {gib(total)} écrits.', written=written)
+        for index, row in enumerate(planned):
+            rel, target = repair_relative(row['path']), repair_relative(row['target'])
+            size, actual = row['expected_bytes'], row['actual_bytes']
+            guard.check(force=True)
+            # Never overwrite an unexpected object; recheck old data after remount.
+            if sample(rel, target, size, actual) != (row['source_sha256'], row['target_sha256']):
+                alert('confirmation_failed', rel.as_posix(), 'Données modifiées avant écriture ; réparation arrêtée.')
+            repair_space(dst, [row], 0)
+            temp = target.parent / ('.mahal-repair-' + uuid.uuid4().hex + '.tmp')
+            result['attempts'] += 1
+            result['pending_temp'] = temp.as_posix()
+            event('temporary_planned', path=rel.as_posix(), temporary=temp.as_posix())
+            report.emit(2, state.get('percent', 50), 'Écriture temporaire : ' + rel.as_posix(), force=True)
+            copy_file(src / rel, dst / temp, size, guard, batch, tick, exclusive=True)
+            batch.flush()
+            # Best-effort targeted cache advice; the final cold pass is mandatory.
+            with (dst / temp).open('rb', buffering=0) as f:
+                advise(f)
+            if repair_read(dst / temp, size, guard, read_count=count_read) != row['source_sha256']:
+                alert('confirmation_failed', rel.as_posix(), 'Empreinte du fichier temporaire incorrecte ; original conservé.', 'target')
+            if repair_read(dst / target, actual, guard, absent=actual is None, read_count=count_read) != row['target_sha256']:
+                alert('unstable_target', rel.as_posix(), 'Données cible modifiées avant remplacement ; original conservé.', 'target')
+            result['pending_replace'] = row['target']
+            event('replace_pending', path=rel.as_posix(), temporary=temp.as_posix(), expected_sha256=row['source_sha256'])
+            report.emit(2, state.get('percent', 50), 'Fichier temporaire vérifié ; remplacement ciblé.', force=True)
+            guard.check(force=True)
+            batch.check_mount()
+            os.replace(dst / temp, dst / target)
+            batch.add(0)
+            batch.flush()
+            result['completed'].append(dict(path=rel.as_posix(), bytes=size, sha256=row['source_sha256']))
+            result['pending_temp'] = result['pending_replace'] = None
+            metrics.counts['copied_files'] = len(result['completed'])
+            event('replaced', path=rel.as_posix(), bytes=size, sha256=row['source_sha256'])
+            report.emit(2, min(99, 50 + 50 * (index + 1) / max(len(planned), 1)),
+                        f'{index+1}/{len(planned)} fichiers remplacés et synchronisés.', force=True)
+        before = metrics.sync_seconds
+        metrics.final_sync_active = True
+        try:
+            batch.flush()
+        except BaseException:
+            metrics.final_sync_success = False
+            raise
+        else:
+            metrics.final_sync_success = True
+        finally:
+            metrics.final_sync_seconds = max(0.0, metrics.sync_seconds - before)
+            metrics.final_sync_active = False
+        metrics.switch('verification_prepare')
+        result['status'] = 'awaiting_final_verification'
+        state['creation_status'] = 'terminée'
+        state['integrity'] = 'non contrôlée après réparation'
+        report.emit(2, 100, 'Réparation écrite et synchronisée ; vérification intégrale froide obligatoire.', force=True)
+    except BaseException as exc:
+        # A failed write/sync or unreadable data must not be silently rehabilitated.
+        if (not isinstance(exc, (Cancelled, BatteryStop)) and not unresolved_read_alert(state) and
+                (isinstance(exc, (OSError, DigestLengthError)) or result.get('attempts') or result.get('status') == 'writing')):
+            state['read_alert'] = dict(classification='repair_io_or_control_error', message=str(exc), timestamp=time.time())
+        result.update(status='interrupted' if isinstance(exc, (Cancelled, BatteryStop)) else 'failed',
+                      error=str(exc), finished_at=time.time())
+        state['write_inhibited'] = True
+        # Any outstanding temporary path / pending replacement is preserved as
+        # evidence, not automatically deleted, including after a crash.
+        if result['pending_temp'] or result['pending_replace']:
+            state['integrity'] = 'vérification incomplète après réparation'
+        report.emit(2, state.get('percent', 0), 'Réparation arrêtée : ' + str(exc), force=True)
+        raise
+
+
 def partition(disk, expected_path=None):
     if disk.get('pttype') != 'gpt':
         fail('La clé doit avoir une table GPT.')
@@ -2343,6 +2773,9 @@ def fat_preflight(job, expected, user, selected, report, guard, gid):
 
 def perform(job, config, report, guard):
     mode = config['mode']
+    repair_plan = config.get('repair_plan')
+    if repair_plan is not None and (mode != 'resume' or config.get('prior_read_alert')):
+        fail('Configuration de réparation non autorisée.')
     metrics = report.metrics
     disk, selected, user = ensure_selected(config)
     metrics.metadata['support'] = support_metadata(disk)
@@ -2578,9 +3011,13 @@ def perform(job, config, report, guard):
                                        'after_format', free, total)
     report.emit(1, 100, f'Partition GPT / FAT32 prête ({label}).', force=True)
     if mode != 'verify':
-        stage_copy(src, dst, dirs, files, guard, report, FlushBatch(dst, mount_check, metrics),
-                   mode == 'resume', prepare_write=prepare_resume_write if mode == 'resume' else None,
-                   recheck=recheck_hash)
+        if repair_plan is not None:
+            stage_repair(src, dst, dirs, files, guard, report, FlushBatch(dst, mount_check, metrics),
+                         repair_plan, prepare_write=prepare_resume_write, recheck=recheck_hash)
+        else:
+            stage_copy(src, dst, dirs, files, guard, report, FlushBatch(dst, mount_check, metrics),
+                       mode == 'resume', prepare_write=prepare_resume_write if mode == 'resume' else None,
+                       recheck=recheck_hash)
         cp['copy_complete'] = True
         checkpoint_save(job, cp, config['gid'])
         reopen_usb('ro')
@@ -2599,6 +3036,8 @@ def perform(job, config, report, guard):
     guard.mount_check = None
     cmd('umount', '--', dst)
     cmd('umount', '--', src)
+    if repair_plan is not None:
+        report.state['repair'].update(status='verified', final_verified=True, finished_at=time.time())
     report.emit(3, 99, 'Vérification terminée ; volumes démontés. Retrait non encore confirmé.',
                 force=True, unmounted=True, integrity='verified', boot_validation='UEFI à tester')
 
@@ -3618,10 +4057,10 @@ def launch(mode, iso_name, expected_json, selected_major, selected_uuid, volume_
 
 
 def safe_recovery_mode(mode, state):
-    return 'verify' if mode == 'resume' and (state.get('write_inhibited') or unresolved_read_alert(state)) else mode
+    return 'verify' if mode == 'resume' and (state.get('write_inhibited') or state.get('repair_attempted') or unresolved_read_alert(state)) else mode
 
 
-def recover_latest(ident):
+def recover_latest(ident, *, repair=False):
     uid = auth_uid()
     gid = prepare_launch(uid)
     with (BASE / 'launch.lock').open('a') as lock:
@@ -3638,7 +4077,28 @@ def recover_latest(ident):
         mode = recovery_mode(cp)
         if not mode:
             fail('Aucun point de reprise sûr (préparation interrompue ou ancienne RC1). Aucun formatage automatique.')
-        mode = safe_recovery_mode(mode, state)
+        authorization = None
+        if repair:
+            states, reusable = attempt_inventory(user_jobs(uid, recent=None))
+            if any(v.get('previous_job') == job.name for v in states.values()):
+                fail('Tentative déjà reprise ; sélectionner la dernière tentative.')
+            # Refuse another dedicated repair anywhere in this linked chain.
+            related = {job.name}
+            previous = state.get('previous_job')
+            while previous in states and previous not in related:
+                related.add(previous)
+                previous = states[previous].get('previous_job')
+            changed = True
+            while changed:
+                before = len(related)
+                related.update(k for k, v in states.items() if v.get('previous_job') in related)
+                changed = len(related) != before
+            if any(states.get(k, {}).get('repair_attempted') for k in related):
+                fail('Une réparation dédiée a déjà été tentée dans cette chaîne ; vérification seule.')
+            authorization = repair_authorization(job, state)
+            mode = 'resume'  # same validated selection, RO preflight, no GPT/mkfs
+        else:
+            mode = safe_recovery_mode(mode, state)
         iso = Path(cp['iso']).resolve(strict=True)
         if iso.suffix.lower() != '.iso' or iso.stat().st_size != cp['iso_identity'][2]:
             fail('L’ISO d’origine est absente ou a changé de taille.')
@@ -3669,6 +4129,11 @@ def recover_latest(ident):
         alert = unresolved_read_alert(state)
         if alert:
             config['prior_read_alert'] = alert
+        if state.get('repair_attempted'):
+            config['repair_attempted'] = True
+        if authorization is not None:
+            config['repair_plan'] = authorization
+            config['repair_attempted'] = True
         launch_locked(config, cp)
 
 
@@ -4642,8 +5107,15 @@ def gui_main(abnormal, log_event):
                     'Le service contrôlera l’identité de la clé et l’empreinte de l’ISO. '
                     'Seuls les montages résiduels de cette tâche seront nettoyés. Aucun formatage. '
                      'Après réussite ou annulation propre, Mahal tentera le retrait sécurisé.')
-            if state.get('write_inhibited'):
+            repair_info = repair_counts(state)
+            if repair_info:
+                body += (f'\n\nRéparation ciblée possible : {repair_info["files"]} fichiers, {repair_info["dirs"]} dossiers, '
+                         f'{gib(repair_info["bytes"])}. Nouveau contrôle intégral RO puis remplacement uniquement de la liste autorisée. '
+                         'Espace temporaire requis ; aucune tentative automatique.')
+            elif unresolved_read_alert(state):
                 body += '\n\nAnomalie de lecture non résolue : seule une vérification RO est autorisée pour cette reprise. Tester le support sur un autre ordinateur.'
+            elif state.get('write_inhibited') or state.get('repair_attempted'):
+                body += '\n\nÉcriture non autorisée pour cette reprise. Vérification seule.'
             while True:
                 d = Gtk.MessageDialog(transient_for=window, modal=True, message_type=Gtk.MessageType.WARNING,
                                       buttons=Gtk.ButtonsType.NONE,
@@ -4651,12 +5123,32 @@ def gui_main(abnormal, log_event):
                 d.format_secondary_text(body)
                 d.add_button('Ignorer', Gtk.ResponseType.CANCEL)
                 d.add_button('Consulter le journal', 1)
+                if repair_info:
+                    d.add_button('Réparer les fichiers', 2)
                 d.add_button(title, Gtk.ResponseType.OK)
                 d.set_default_response(Gtk.ResponseType.CANCEL)
                 response = d.run()
                 d.destroy()
                 if response == 1:
                     show_journal(job)
+                    continue
+                if response == 2 and repair_info:
+                    confirm = Gtk.MessageDialog(transient_for=window, modal=True, message_type=Gtk.MessageType.WARNING,
+                                                buttons=Gtk.ButtonsType.NONE, text='Autoriser la réparation ciblée ?')
+                    confirm.format_secondary_text(
+                        f'{repair_info["files"]} fichiers et {repair_info["dirs"]} dossiers au maximum, {gib(repair_info["bytes"])}. '
+                        'La liste exacte issue du journal doit être confirmée par un nouveau contrôle RO. '
+                        'Les fichiers conformes seront conservés ; aucun formatage. Les fichiers divergents seront remplacés '
+                        'après vérification de leur copie temporaire. Une interruption peut laisser un résidu à examiner. '
+                        'Une nouvelle vérification intégrale est obligatoire. Confirmer que les données utiles sont sauvegardées.')
+                    confirm.add_button('Annuler', Gtk.ResponseType.CANCEL)
+                    confirm.add_button('Autoriser cette réparation', Gtk.ResponseType.OK)
+                    confirm.set_default_response(Gtk.ResponseType.CANCEL)
+                    accepted = confirm.run() == Gtk.ResponseType.OK
+                    confirm.destroy()
+                    if accepted:
+                        invoke(['--recover', job.name, 'repair'])
+                        break
                     continue
                 if response == Gtk.ResponseType.OK:
                     invoke(['--recover', job.name])
@@ -4879,7 +5371,7 @@ def gui_main(abnormal, log_event):
             can_recover = has_job and not busy and status != 'success' and current not in successors and bool(recovery_mode(load_checkpoint(job)))
             # On the new-task page, recovery of a hidden cancelled task is an
             # explicit user action; no archived tab is restored by this menu.
-            recover_button.set_label('Reprendre cette tâche' if has_job else 'Reprendre une annulation')
+            recover_button.set_label(('Reprendre / réparer cette tâche' if can_recover and repair_counts(s) else 'Reprendre cette tâche') if has_job else 'Reprendre une annulation')
             recover_button.set_sensitive(ready and can_start and (can_recover or current is None) and not launching)
             journal_button.set_sensitive(has_job and not launching and (ready or busy))
             summary_button.set_sensitive(has_job and not launching and (ready or busy))
@@ -7798,6 +8290,184 @@ def self_test():
             self.assertEqual(stat.S_IMODE(p.stat().st_mode),0o640)
             self.assertEqual([json.loads(x)['kind'] for x in p.read_text().splitlines()],['missing','divergent'])
 
+        def repair_fixture(self, *, missing=True, short=True, empty_dir=True):
+            self.copy()
+            self.put(self.dst, 'SMS/corrupt.dat', b'XXXXX')
+            if missing:
+                (self.dst / 'SMS/missing.dat').unlink()
+            if short:
+                self.put(self.dst, 'SMS/partial.dat', b'partial')
+            if empty_dir:
+                (self.dst / 'emptydir').rmdir()
+            self.report = Report()
+            self.batch.metrics = self.report.metrics
+            with self.assertRaisesRegex(RuntimeError, 'vérification exhaustive'):
+                stage_verify(self.src, self.dst, self.dirs, self.files, self.guard, self.report, recheck=Mock())
+            self.report.state['status'] = 'error'
+            self.audit_job = self.root / 'prior-audit'
+            self.audit_job.mkdir()
+            (self.audit_job / 'verification-issues.jsonl').write_text(
+                ''.join(json.dumps(e) + '\n' for e in self.report.verification_events), encoding='utf-8')
+            authorization = repair_authorization(self.audit_job, self.report.state)
+            self.prior_repair_state = json.loads(json.dumps(self.report.state))
+            self.report = Report()
+            self.batch.metrics = self.report.metrics
+            return authorization
+
+        def repair_run(self, authorization, *, prepare=None, reopen=None):
+            stage_repair(self.src, self.dst, self.dirs, self.files, self.guard, self.report,
+                         self.batch, authorization, prepare_write=prepare or Mock(), recheck=reopen or Mock())
+
+        def test_repair_exact_authorized_plan(self):
+            p = self.repair_fixture()
+            self.assertEqual(set(p['files']), {'SMS/corrupt.dat', 'SMS/partial.dat', 'SMS/missing.dat'})
+            self.assertEqual(p['dirs'], ['emptydir'])
+            self.assertEqual(p['files']['SMS/corrupt.dat']['target_sha256'], hashlib.sha256(b'XXXXX').hexdigest())
+            self.assertEqual(p['files']['SMS/partial.dat']['actual_bytes'], 7)
+            self.assertIsNone(p['files']['SMS/missing.dat']['actual_bytes'])
+
+        def test_repair_preserves_conforming_and_final_verification(self):
+            p = self.repair_fixture()
+            good = self.dst / 'SMS/valid.dat'
+            old = good.stat()
+            calls = []
+            def prepare():
+                self.assertEqual((self.dst / 'SMS/corrupt.dat').read_bytes(), b'XXXXX')
+                self.assertFalse((self.dst / 'SMS/missing.dat').exists())
+                self.assertFalse((self.dst / 'emptydir').exists())
+                calls.append('rw')
+            self.repair_run(p, prepare=prepare, reopen=lambda: calls.append('ro'))
+            self.assertEqual(calls, ['ro', 'ro', 'ro', 'rw'])
+            self.assertEqual(good.stat().st_ino, old.st_ino)
+            self.assertEqual(good.stat().st_mtime_ns, old.st_mtime_ns)
+            self.assertEqual(self.report.metrics.counts['written_bytes'], sum(v['expected_bytes'] for v in p['files'].values()))
+            self.assertEqual(self.report.state['repair']['status'], 'awaiting_final_verification')
+            self.assertNotEqual(self.report.state['integrity'], 'verified')
+            self.assertEqual(len(self.report.state['repair']['completed']), 3)
+            self.assertFalse(list(self.dst.rglob('.mahal-repair-*.tmp')))
+            self.verify()
+            self.assertTrue(self.report.state['verification_audit']['complete'])
+            self.assertEqual(self.report.metrics.counts['verified_files'], len(self.files))
+
+        def test_repair_new_defect_refuses_before_write(self):
+            p = self.repair_fixture()
+            self.put(self.dst, 'SMS/valid.dat', b'WRONG')
+            prepare = Mock()
+            with self.assertRaisesRegex(RuntimeError, 'hors autorisation'):
+                self.repair_run(p, prepare=prepare)
+            prepare.assert_not_called()
+            self.assertEqual((self.dst / 'SMS/corrupt.dat').read_bytes(), b'XXXXX')
+            self.assertFalse((self.dst / 'SMS/missing.dat').exists())
+            self.assertEqual(self.report.metrics.counts['written_bytes'], 0)
+
+        def test_repair_new_extra_refuses_before_write(self):
+            p = self.repair_fixture()
+            self.put(self.dst, 'extra.txt', b'leave')
+            prepare = Mock()
+            with self.assertRaisesRegex(RuntimeError, 'supplémentaire'):
+                self.repair_run(p, prepare=prepare)
+            prepare.assert_not_called()
+            self.assertEqual((self.dst / 'extra.txt').read_bytes(), b'leave')
+
+        def test_repair_hash_changed_from_prior_blocks(self):
+            p = self.repair_fixture(missing=False, short=False, empty_dir=False)
+            self.put(self.dst, 'SMS/corrupt.dat', b'YYYYY')
+            prepare = Mock()
+            with self.assertRaisesRegex(RuntimeError, 'diagnostic précédent'):
+                self.repair_run(p, prepare=prepare)
+            prepare.assert_not_called()
+            self.assertEqual(self.report.state['read_alert']['classification'], 'unstable_target')
+
+        def test_repair_unstable_confirmation_blocks(self):
+            p = self.repair_fixture(missing=False, short=False, empty_dir=False)
+            prepare = Mock()
+            with self.assertRaisesRegex(RuntimeError, 'Lectures instables'):
+                self.repair_run(p, prepare=prepare, reopen=lambda: self.put(self.dst, 'SMS/corrupt.dat', b'YYYYY'))
+            prepare.assert_not_called()
+            self.assertEqual(self.report.state['read_alert']['classification'], 'unstable_target')
+
+        def test_repair_fresh_size_check_refuses_before_write(self):
+            p = self.repair_fixture()
+            self.put(self.dst, 'SMS/partial.dat', b'new-size')
+            prepare = Mock()
+            with self.assertRaisesRegex(RuntimeError, 'autorisé a changé'):
+                self.repair_run(p, prepare=prepare)
+            prepare.assert_not_called()
+
+        def test_repair_insufficient_temp_space_refuses_before_write(self):
+            p = self.repair_fixture()
+            prepare = Mock()
+            with patch.object(shutil, 'disk_usage', return_value=Mock(free=0)):
+                with self.assertRaisesRegex(RuntimeError, 'Espace libre insuffisant'):
+                    self.repair_run(p, prepare=prepare)
+            prepare.assert_not_called()
+            self.assertEqual((self.dst / 'SMS/corrupt.dat').read_bytes(), b'XXXXX')
+
+        def test_repair_rw_inventory_change_refuses(self):
+            p = self.repair_fixture()
+            with self.assertRaisesRegex(RuntimeError, 'supplémentaire'):
+                self.repair_run(p, prepare=lambda: self.put(self.dst, 'extra.dat', b'leave'))
+            self.assertEqual(self.report.metrics.counts['written_bytes'], 0)
+            self.assertFalse((self.dst / 'SMS/missing.dat').exists())
+
+        def test_repair_failed_temporary_keeps_original(self):
+            p = self.repair_fixture(missing=False, short=False, empty_dir=False)
+            def corrupt_copy(source, target, size, guard, batch, tick, *, exclusive=False):
+                self.assertTrue(exclusive)
+                with target.open('xb') as f:
+                    f.write(b'ZZZZZ')
+            with patch.object(module, 'copy_file', side_effect=corrupt_copy):
+                with self.assertRaisesRegex(RuntimeError, 'temporaire incorrecte'):
+                    self.repair_run(p)
+            self.assertEqual((self.dst / 'SMS/corrupt.dat').read_bytes(), b'XXXXX')
+            info = self.report.state['repair']
+            self.assertEqual((self.dst / info['pending_temp']).read_bytes(), b'ZZZZZ')
+            self.assertEqual(info['attempts'], 1)
+            self.assertEqual(info['completed'], [])
+            self.assertTrue(self.report.state['write_inhibited'])
+
+        def test_repair_cancelled_copy_preserves_temporary_and_original(self):
+            p = self.repair_fixture(missing=False, short=False, empty_dir=False)
+            def interrupted(source, target, size, guard, batch, tick, *, exclusive=False):
+                with target.open('xb') as f:
+                    f.write(b'AB')
+                raise Cancelled('annulé')
+            with patch.object(module, 'copy_file', side_effect=interrupted):
+                with self.assertRaises(Cancelled):
+                    self.repair_run(p)
+            info = self.report.state['repair']
+            self.assertEqual(info['status'], 'interrupted')
+            self.assertEqual((self.dst / info['pending_temp']).read_bytes(), b'AB')
+            self.assertEqual((self.dst / 'SMS/corrupt.dat').read_bytes(), b'XXXXX')
+            self.assertEqual(safe_recovery_mode('resume', self.report.state), 'verify')
+
+        def test_repair_bad_journal_rejected(self):
+            self.repair_fixture()
+            with (self.audit_job / 'verification-issues.jsonl').open('a') as f:
+                f.write('{incomplete')
+            with self.assertRaisesRegex(RuntimeError, 'incomplet'):
+                repair_authorization(self.audit_job, self.prior_repair_state)
+
+        def test_repair_eligibility_limits_and_alerts(self):
+            self.repair_fixture()
+            original = self.prior_repair_state
+            self.assertIsNotNone(repair_counts(original))
+            for change in ({'repair_attempted': True}, {'read_alert': {'classification': 'unstable_target'}}, {'status': 'interrupted'}):
+                self.assertIsNone(repair_counts(dict(original, **change)))
+            for key, value in (('complete', False), ('extra_entries', 1), ('missing_dirs', REPAIR_LIMIT)):
+                s = json.loads(json.dumps(original)); s['verification_audit'][key] = value
+                self.assertIsNone(repair_counts(s))
+            self.assertEqual(safe_recovery_mode('resume', {'repair_attempted': True}), 'verify')
+
+        def test_repair_path_traversal_and_exclusive_write(self):
+            for value in ('../outside', '/etc/passwd', 'a/../b', 'a//b', './a', 'a\\b'):
+                with self.assertRaisesRegex(RuntimeError, 'Chemin'):
+                    repair_relative(value)
+            dest = self.put(self.dst, 'existing', b'old')
+            with self.assertRaises(FileExistsError):
+                copy_file(self.src / 'SMS/valid.dat', dest, 5, self.guard, self.batch, lambda n: None, exclusive=True)
+            self.assertEqual(dest.read_bytes(), b'old')
+
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(Tests)
     return 0 if unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful() else 1
 
@@ -7852,8 +8522,10 @@ if __name__ == '__main__':
             launch(*sys.argv[2:])
         elif len(sys.argv) == 3 and sys.argv[1] == '--eject':
             privileged_eject(sys.argv[2])
-        elif len(sys.argv) == 3 and sys.argv[1] == '--recover':
-            recover_latest(sys.argv[2])
+        elif len(sys.argv) in (3, 4) and sys.argv[1] == '--recover':
+            if len(sys.argv) == 4 and sys.argv[3] != 'repair':
+                fail('Option de reprise invalide.')
+            recover_latest(sys.argv[2], repair=len(sys.argv) == 4)
         elif len(sys.argv) == 3 and sys.argv[1] == '--service':
             sys.exit(service_worker(Path(sys.argv[2])))
         elif len(sys.argv) in (2,3) and sys.argv[1] in ('--cancel','--cleanup','--pause','--priority'):
