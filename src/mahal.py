@@ -309,7 +309,7 @@ def volume_label(src, files, iso):
     return label or fallback
 
 
-VERSION = '2.0.0-rc4-dev6'
+VERSION = '2.0.0-rc4-dev7'
 # Keep the original root-owned job store and global lock for RC1/RC2 compatibility.
 # Changing it would hide earlier checkpoints and permit concurrent legacy workers.
 BASE = Path('/var/lib/thorinux-cle-usb-v2')
@@ -994,6 +994,8 @@ def task_summary(state):
                   'Événements détaillés : verification-issues.jsonl (repair_*).']
         for item in repair.get('completed', []):
             lines.append(item['path'] + ' — ' + volume(item['bytes']) + ' — SHA-256 ' + item['sha256'])
+    if state.get('file_diagnostic'):
+        lines += ['', load_file_diagnostic().summary(state['file_diagnostic'])]
     if state.get('prior_read_alert'):
         lines += ['', 'ALERTE ANTÉRIEURE NON LEVÉE', val(state['prior_read_alert'].get('message')),
                   'Une vérification ultérieure conforme ne réhabilite pas automatiquement le support.']
@@ -1104,6 +1106,10 @@ class Reporter:
         if config.get('repair_plan') is not None:
             self.state['repair'] = dict(status='queued', authorized=config['repair_plan'], completed=[],
                                         pending_temp=None, pending_replace=None, attempts=0)
+        if config.get('file_diagnostic'):
+            self.state.update(mode='file-diagnostic', diagnostic_of=config['diagnostic_of'],
+                              file_diagnostic=dict(status='queued', reference=config['file_diagnostic'], samples=[]),
+                              write_inhibited=True)
         self.last = 0.0
         self.last_log = None
         self.metrics = None
@@ -1146,6 +1152,9 @@ class Reporter:
         self.state['boot_validation'] = 'UEFI à tester'
         self.state['creation_status'] = 'non applicable — vérification seule' if config['mode'] == 'verify' else 'en cours'
         self.state['integrity'] = 'non contrôlée'
+        if config.get('file_diagnostic'):
+            self.state['creation_status'] = 'non applicable — diagnostic d’un fichier'
+            self.state['integrity'] = 'intégrité globale non évaluée'
         if config.get('prior_read_alert'):
             self.state['prior_read_alert'] = dict(config['prior_read_alert'])
             self.state['write_inhibited'] = True
@@ -1194,6 +1203,10 @@ class Reporter:
             fsync_dir(self.job)
 
     def finish(self, status, message):
+        diagnostic = self.state.get('file_diagnostic')
+        if diagnostic and diagnostic.get('status') in ('queued', 'running') and status != 'success':
+            verdict = 'interrupted' if status in ('interrupted', 'cancelled') else 'unavailable'
+            diagnostic.update(status=verdict, verdict=verdict, error=message, finished_at=time.time())
         repair = self.state.get('repair')
         if repair and status != 'success' and repair.get('status') not in ('failed', 'interrupted'):
             repair.update(status='interrupted' if status in ('cancelled', 'interrupted') else 'failed',
@@ -2632,6 +2645,8 @@ def cleanup_result(job, mount_errors, monitor_stopped=True):
 
 
 def ensure_selected(config):
+    if config.get('file_diagnostic'):
+        return load_file_diagnostic().validate_selection(sys.modules[__name__], config)
     expected = config['disk']
     user = pwd.getpwuid(config['uid']).pw_name
     disk = current_disk(expected, user)
@@ -2772,6 +2787,8 @@ def fat_preflight(job, expected, user, selected, report, guard, gid):
 
 
 def perform(job, config, report, guard):
+    if config.get('file_diagnostic'):
+        return load_file_diagnostic().perform(sys.modules[__name__], job, config, report, guard)
     mode = config['mode']
     repair_plan = config.get('repair_plan')
     if repair_plan is not None and (mode != 'resume' or config.get('prior_read_alert')):
@@ -3342,7 +3359,9 @@ def service_worker(job):
     try:
         report.start_monitor(config)
         perform(job, config, report, guard)
-        status, message = 'success', 'Fichiers identiques à l’ISO ; clé démontée. Démarrage UEFI à tester sur la cible.'
+        status = 'success'
+        message = ('Diagnostic ciblé terminé : deux lectures conformes du seul fichier. Intégrité globale non évaluée ; alertes antérieures conservées.'
+                   if config.get('file_diagnostic') else 'Fichiers identiques à l’ISO ; clé démontée. Démarrage UEFI à tester sur la cible.')
     except Cancelled as exc:
         # Only a cooperative, acknowledged UI cancellation permits automatic
         # removal. A SIGTERM is an external interruption even if a marker exists.
@@ -3423,7 +3442,10 @@ def service_worker(job):
         # sync failures and external interruptions must not route to PowerOff.
         clean_cancel = user_cancelled and status == 'cancelled'
         capacity_eject = capacity_failure is not None and not (job / 'cancel').exists()
-        if (status == 'success' or capacity_eject or clean_cancel) and not errors and sync_error is None and not stop_requested:
+        if config.get('file_diagnostic') and battery_stop is None:
+            removal['message'] = 'Diagnostic ciblé : aucune éjection automatique. Utilise le bouton d’éjection sécurisée avant retrait.'
+        if (not config.get('file_diagnostic') and (status == 'success' or capacity_eject or clean_cancel)
+                and not errors and sync_error is None and not stop_requested):
             if report.metrics:
                 report.metrics.switch('eject')
             def announce(text):
@@ -3845,6 +3867,8 @@ def admit_task(config, disk):
     if legacy_busy({r['unit'] for r in rows}):
         fail('Une tâche antérieure à DEV11 est encore active ; attendre sa fin.')
     live = live_entries(rows)
+    if live and config.get('file_diagnostic'):
+        fail('Le diagnostic ciblé nécessite une réservation exclusive ; termine les tâches actives.')
     if any(r['service'] not in ('active','activating','reloading','deactivating') for r in live):
         fail('État indéterminé d’un service Mahal ; lancement refusé.')
     if live and any(r['uid'] != config['uid'] for r in live):
@@ -3860,6 +3884,8 @@ def admit_task(config, disk):
     expected = config['disk']
     for r in live:
         old = read_json(job_by_id(r['uid'], r['id']) / 'config.json')
+        if old.get('file_diagnostic'):
+            fail('Un diagnostic ciblé détient la réservation exclusive.')
         if disk_conflict(old['disk'], expected):
             fail('Cette clé USB est déjà réservée par une tâche Mahal.')
         if not old['disk'].get('diskseq') or not expected.get('diskseq'):
@@ -4000,8 +4026,12 @@ def launch_locked(config, previous_checkpoint=None):
     # Telemetry belongs to the immutable task version, not a future installed module.
     shutil.copyfile(Path(__file__).with_name('io_monitor.py'), job / 'io_monitor.py')
     os.chmod(job / 'io_monitor.py', 0o600)
+    if config.get('file_diagnostic'):
+        shutil.copyfile(Path(__file__).with_name('file_diagnostic.py'), job / 'file_diagnostic.py')
+        os.chmod(job / 'file_diagnostic.py', 0o600)
     report = Reporter(job, config)
-    message = 'Demande de reprise de ' + config['previous_job'] if config.get('previous_job') else 'Demande de démarrage du service.'
+    message = ('Demande de diagnostic ciblé RO de ' + config['diagnostic_of'] if config.get('file_diagnostic') else
+               'Demande de reprise de ' + config['previous_job'] if config.get('previous_job') else 'Demande de démarrage du service.')
     report.emit(1, 0, message, status='queued', force=True)
     pointer = user_dir(uid) / '.latest-new'
     pointer.write_text(ident + '\n')
@@ -4077,6 +4107,9 @@ def recover_latest(ident, *, repair=False):
         mode = recovery_mode(cp)
         if not mode:
             fail('Aucun point de reprise sûr (préparation interrompue ou ancienne RC1). Aucun formatage automatique.')
+        diagnostic_alert = load_file_diagnostic().linked_alert(sys.modules[__name__], uid, job.name)
+        if diagnostic_alert and repair:
+            fail('Réparation refusée : un diagnostic ciblé lié signale une alerte non levée.')
         authorization = None
         if repair:
             states, reusable = attempt_inventory(user_jobs(uid, recent=None))
@@ -4098,7 +4131,8 @@ def recover_latest(ident, *, repair=False):
             authorization = repair_authorization(job, state)
             mode = 'resume'  # same validated selection, RO preflight, no GPT/mkfs
         else:
-            mode = safe_recovery_mode(mode, state)
+            gate_state = dict(state, write_inhibited=True, prior_read_alert=diagnostic_alert) if diagnostic_alert else state
+            mode = safe_recovery_mode(mode, gate_state)
         iso = Path(cp['iso']).resolve(strict=True)
         if iso.suffix.lower() != '.iso' or iso.stat().st_size != cp['iso_identity'][2]:
             fail('L’ISO d’origine est absente ou a changé de taille.')
@@ -4126,7 +4160,7 @@ def recover_latest(ident, *, repair=False):
                       selected_major=part['maj:min'], selected_uuid=part['uuid'],
                       selected_partuuid=part['partuuid'], allow_unmounted=True,
                       expected_sha256=cp['iso_sha256'], previous_job=job.name)
-        alert = unresolved_read_alert(state)
+        alert = diagnostic_alert or unresolved_read_alert(state)
         if alert:
             config['prior_read_alert'] = alert
         if state.get('repair_attempted'):
@@ -4135,6 +4169,20 @@ def recover_latest(ident, *, repair=False):
             config['repair_plan'] = authorization
             config['repair_attempted'] = True
         launch_locked(config, cp)
+
+
+def launch_file_diagnostic(ident, relative_path):
+    uid = auth_uid()
+    gid = prepare_launch(uid)
+    with (BASE / 'launch.lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        require_safe_power()
+        ensure_idle()
+        job = job_by_id(uid, ident)
+        config = load_file_diagnostic().build_config(sys.modules[__name__], uid, gid, job, relative_path)
+        # No previous checkpoint: a one-file diagnostic has no recovery mode
+        # and cannot supersede the archived creation/verification attempt.
+        launch_locked(config)
 
 
 def control(action, ident=None):
@@ -4261,6 +4309,21 @@ def load_reports():
     name = 'mahal_reports'
     if name not in sys.modules:
         spec = importlib.util.spec_from_file_location(name, Path(__file__).with_name('reports.py'))
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[name] = module
+        try:
+            spec.loader.exec_module(module)
+        except BaseException:
+            sys.modules.pop(name, None)
+            raise
+    return sys.modules[name]
+
+
+def load_file_diagnostic():
+    import importlib.util
+    name = 'mahal_file_diagnostic'
+    if name not in sys.modules:
+        spec = importlib.util.spec_from_file_location(name, Path(__file__).with_name('file_diagnostic.py'))
         module = importlib.util.module_from_spec(spec)
         sys.modules[name] = module
         try:
@@ -4514,6 +4577,8 @@ def gui_main(abnormal, log_event):
         buttons[mode] = b
     diagnostics_button = Gtk.Button(label='Diagnostic USB')
     action_box.pack_start(diagnostics_button, True, True, 0)
+    file_diag_button = Gtk.Button(label='Diagnostiquer un fichier')
+    action_box.pack_start(file_diag_button, True, True, 0)
     recovery_box = Gtk.Box(spacing=8)
     ports_button = Gtk.Button(label='Tester les ports USB')
     recovery_box.pack_start(ports_button, True, True, 0)
@@ -4877,7 +4942,7 @@ def gui_main(abnormal, log_event):
 
     def invoke(args):
         nonlocal launching
-        if args[0] in ('--launch', '--recover'):
+        if args[0] in ('--launch', '--recover', '--diagnose-file'):
             manual_results.pop(None, None)
         if launching:
             return
@@ -4894,7 +4959,7 @@ def gui_main(abnormal, log_event):
                                          str(Path(__file__).resolve()), *args],
                                         capture_output=True, text=True, errors='replace')
                 error = (result.stdout + result.stderr).strip() or f'Code {result.returncode}' if result.returncode else None
-                if not error and args[0] in ('--launch', '--recover'):
+                if not error and args[0] in ('--launch', '--recover', '--diagnose-file'):
                     for line in result.stdout.splitlines():
                         try:
                             candidate = json.loads(line).get('job_id')
@@ -5041,6 +5106,133 @@ def gui_main(abnormal, log_event):
             Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD).set_text(text, -1)
         d.destroy()
 
+    def offer_file_diagnostic(*_):
+        if launching:
+            return
+        module = load_file_diagnostic()
+        try:
+            archived = {}
+            selected = selected_job()
+            jobs = user_jobs(uid, recent=None)
+            for j in jobs:
+                try:
+                    module.check_job(j)
+                    state = module.protected_json(j / 'state.json')
+                    if unit_state(state['unit']) not in INACTIVE_UNITS:
+                        continue
+                    if state.get('file_diagnostic'):
+                        if not state['file_diagnostic'].get('reference'):
+                            continue
+                    elif (state.get('status') == 'success' or not recovery_mode(load_checkpoint(j)) or
+                          not (state.get('hash_incidents') or (state.get('verification_audit') or {}).get('issue_records'))):
+                        continue
+                    archived[j.name] = (j, state)
+                except (OSError, RuntimeError, ValueError, KeyError, TypeError):
+                    continue
+            if not archived:
+                dialog('Diagnostic ciblé indisponible', 'Aucune anomalie de fichier archivée avec identité et référence exploitables.')
+                return
+            d = Gtk.Dialog(title='Choisir une tâche archivée', transient_for=window, modal=True)
+            d.add_buttons('Annuler', Gtk.ResponseType.CANCEL, 'Consulter les fichiers', Gtk.ResponseType.OK)
+            d.set_default_size(850, 150)
+            combo = Gtk.ComboBoxText()
+            for ident, (j, state) in archived.items():
+                date = time.strftime('%d/%m/%Y %H:%M', time.localtime(state['updated']))
+                combo.append(ident, f'{date} | {state.get("model") or "USB"} | {state.get("iso")} | {ident[:8]}')
+            d.get_content_area().pack_start(combo, False, False, 8)
+            if selected and selected.name in archived:
+                combo.set_active_id(selected.name)
+            else:
+                combo.set_active(0)
+            d.show_all()
+            response = d.run()
+            chosen = archived.get(combo.get_active_id()) if response == Gtk.ResponseType.OK else None
+            d.destroy()
+            if not chosen:
+                return
+            job, old = chosen
+            refs = module.archived_refs(sys.modules[__name__], job)
+            if not refs:
+                dialog('Aucun fichier diagnostiquable', 'Ce journal ne contient pas de référence de fichier exploitable.')
+                return
+            # The journal may be large: searchable list instead of one button per defect.
+            d = Gtk.Dialog(title='Diagnostiquer un fichier — lecture seule', transient_for=window, modal=True)
+            d.set_default_size(930, 580)
+            d.add_button('Fermer', Gtk.ResponseType.CLOSE)
+            d.add_button('Copier les paramètres', 1)
+            d.add_button('Enregistrer la référence', 2)
+            d.add_button('Lancer deux lectures RO', Gtk.ResponseType.OK)
+            d.set_default_response(Gtk.ResponseType.CLOSE)
+            area = d.get_content_area()
+            note = Gtk.Label(label='Sélectionnez un fichier. La clé peut être absente pour consulter ou exporter la référence. Aucun résultat ne valide la clé entière.', xalign=0)
+            note.set_line_wrap(True)
+            area.pack_start(note, False, False, 6)
+            store = Gtk.ListStore(int, str, str, str)
+            for i, ref in enumerate(refs):
+                store.append([i, ref['path'], str(ref['expected_bytes']), 'SHA-256 disponible' if ref.get('expected_sha256') else 'ISO originale nécessaire'])
+            tree = Gtk.TreeView(model=store)
+            for col, title in ((1, 'Fichier relatif'), (2, 'Octets attendus'), (3, 'Référence')):
+                tree.append_column(Gtk.TreeViewColumn(title, Gtk.CellRendererText(), text=col))
+            tree.set_search_column(1)
+            scroll = Gtk.ScrolledWindow()
+            scroll.add(tree)
+            area.pack_start(scroll, True, True, 0)
+            view = Gtk.TextView(editable=False, cursor_visible=False, monospace=True, wrap_mode=Gtk.WrapMode.WORD_CHAR)
+            details = Gtk.ScrolledWindow()
+            details.set_size_request(-1, 200)
+            details.add(view)
+            area.pack_start(details, True, True, 6)
+            def current_ref():
+                model, it = tree.get_selection().get_selected()
+                return refs[model[it][0]] if it is not None else None
+            def changed(*unused):
+                ref = current_ref()
+                view.get_buffer().set_text(module.reference_text(ref) if ref else '')
+                d.set_response_sensitive(1, ref is not None)
+                d.set_response_sensitive(2, ref is not None)
+                d.set_response_sensitive(Gtk.ResponseType.OK, ref is not None and not global_busy)
+            tree.get_selection().connect('changed', changed)
+            tree.get_selection().select_path(Gtk.TreePath.new_from_indices([0]))
+            changed()
+            d.show_all()
+            try:
+                while True:
+                    response = d.run()
+                    ref = current_ref()
+                    if response == 1 and ref:
+                        from gi.repository import Gdk
+                        Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD).set_text(module.reference_text(ref), -1)
+                    elif response == 2 and ref:
+                        # User-owned export, never a privileged authorization.
+                        folder = load_reports().ensure_folders() / 'Rapports'
+                        dest = folder / ('reference-fichier-' + job.name[:8] + '-' + uuid.uuid4().hex[:12] + '.txt')
+                        fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+                        with os.fdopen(fd, 'w', encoding='utf-8') as f:
+                            f.write(module.reference_text(ref))
+                            f.flush()
+                            os.fsync(f.fileno())
+                        dialog('Référence enregistrée', str(dest))
+                    elif response == Gtk.ResponseType.OK and ref:
+                        confirm = Gtk.MessageDialog(transient_for=window, modal=True,
+                                message_type=Gtk.MessageType.WARNING, buttons=Gtk.ButtonsType.NONE,
+                                text='Autoriser le diagnostic ciblé en lecture seule ?')
+                        confirm.format_secondary_text(ref['path'] + '\n\nRebranchez la clé d’origine. Fermez les applications qui l’utilisent. Le démontage normal peut synchroniser des écritures préexistantes ; Mahal ne copiera ni ne modifiera de fichier. FAT32 sera contrôlé sans réparation, puis deux lectures RO séparées par démontage et purge ciblée. ' +
+                                ('L’ISO n’est pas nécessaire.' if ref.get('expected_sha256') else 'L’ISO originale est nécessaire pour recalculer la référence.') +
+                                ' Aucun verdict global, aucune éjection automatique.')
+                        confirm.add_buttons('Annuler', Gtk.ResponseType.CANCEL, 'Diagnostiquer en RO', Gtk.ResponseType.OK)
+                        confirm.set_default_response(Gtk.ResponseType.CANCEL)
+                        answer = confirm.run()
+                        confirm.destroy()
+                        if answer == Gtk.ResponseType.OK:
+                            invoke(['--diagnose-file', job.name, ref['path']])
+                            break
+                    else:
+                        break
+            finally:
+                d.destroy()
+        except Exception as exc:
+            dialog('Diagnostic ciblé indisponible', str(exc), Gtk.MessageType.WARNING)
+
     def choose_archived_cancellation():
         entries = archived_cancellations(uid)
         if not entries:
@@ -5093,6 +5285,9 @@ def gui_main(abnormal, log_event):
             if status == 'success':
                 return False
             cp = load_checkpoint(job)
+            diagnostic_alert = load_file_diagnostic().linked_alert(sys.modules[__name__], uid, job.name)
+            if diagnostic_alert:
+                state = dict(state, prior_read_alert=diagnostic_alert, write_inhibited=True)
             mode = safe_recovery_mode(recovery_mode(cp), state)
             if not mode:
                 fail('Aucun point de reprise sûr. Aucun formatage automatique.')
@@ -5281,6 +5476,8 @@ def gui_main(abnormal, log_event):
                 if cap is None:
                     cap = (cp.get('disk') or {}).get('size')
                 tag = {'paused':'Pause','running':'En cours','queued':'Attente','success':'Terminé','interrupted':'Interrompu','error':'Erreur','cancelled':'Annulé'}.get(status,status)
+                if s.get('file_diagnostic'):
+                    tag = 'Diagnostic terminé' if status == 'success' else 'Diagnostic ' + tag.lower()
                 data['tab'].set_text(f'{name} {gib(cap) if cap else ""} · {job.name[:6]} · {tag}' + (' ★' if pref==job.name and busy else ''))
                 text = s['message']
                 if status == 'interrupted':
@@ -5376,6 +5573,7 @@ def gui_main(abnormal, log_event):
             journal_button.set_sensitive(has_job and not launching and (ready or busy))
             summary_button.set_sensitive(has_job and not launching and (ready or busy))
             diagnostics_button.set_sensitive(ready and not launching)
+            file_diag_button.set_sensitive(ready and not launching)
             comparison_button.set_sensitive(ready and not launching)
             ports_button.set_sensitive(ready and not global_busy and not launching)
             benchmark_button.set_sensitive(ready and not global_busy and not launching and not low_power)
@@ -5386,7 +5584,7 @@ def gui_main(abnormal, log_event):
             install_button.set_sensitive(ready and bool(update_candidate) and update_idle and not update_flow.checking and not low_power)
         except Exception as exc:
             update_idle = False
-            for b in (*buttons.values(), pause,cancel,clean,priority,eject_button,recover_button,install_button,benchmark_button,raw_button,ports_button,comparison_button):
+            for b in (*buttons.values(), pause,cancel,clean,priority,eject_button,recover_button,install_button,benchmark_button,raw_button,ports_button,comparison_button,file_diag_button):
                 b.set_sensitive(False)
             pages[None]['info'].set_text('État indisponible : '+str(exc))
         finally:
@@ -5764,6 +5962,7 @@ def gui_main(abnormal, log_event):
     clean.connect('clicked', lambda *_: selected_action('--cleanup'))
     priority.connect('clicked', lambda *_: selected_action('--priority'))
     recover_button.connect('clicked', lambda *_: offer_recovery())
+    file_diag_button.connect('clicked', offer_file_diagnostic)
     journal_button.connect('clicked', lambda *_: show_journal(selected_job()) if selected_job() else None)
     summary_button.connect('clicked', show_summary)
     notebook.connect('switch-page', lambda *_: GLib.idle_add(refresh_once))
@@ -8481,6 +8680,7 @@ if __name__ == '__main__':
         elif sys.argv[1:] == ['--self-test']:
             engine_result = self_test()
             diagnostic_result = load_diagnostics().self_test()
+            file_diagnostic_result = load_file_diagnostic().self_test()
             update_result = load_updates().self_test()
             ports_result = load_ports().self_test()
             benchmark_result = load_benchmark().self_test()
@@ -8490,7 +8690,7 @@ if __name__ == '__main__':
             monitor_result = load_io_monitor().self_test()
             progress_result = load_progress().self_test()
             comparison_result = load_comparison().self_test()
-            sys.exit(1 if engine_result or diagnostic_result or update_result or ports_result or benchmark_result or f3_result or raw_result or reports_result or monitor_result or progress_result or comparison_result else 0)
+            sys.exit(1 if engine_result or diagnostic_result or file_diagnostic_result or update_result or ports_result or benchmark_result or f3_result or raw_result or reports_result or monitor_result or progress_result or comparison_result else 0)
         elif len(sys.argv) == 4 and sys.argv[1] == '--benchmark':
             sys.exit(privileged_benchmark(*sys.argv[2:]))
         elif len(sys.argv) == 5 and sys.argv[1] == '--benchmark-worker':
@@ -8522,6 +8722,13 @@ if __name__ == '__main__':
             launch(*sys.argv[2:])
         elif len(sys.argv) == 3 and sys.argv[1] == '--eject':
             privileged_eject(sys.argv[2])
+        elif len(sys.argv) == 3 and sys.argv[1] == '--file-references':
+            if os.geteuid() == 0:
+                fail('Consulter les références sans sudo.')
+            job = job_by_id(os.getuid(), sys.argv[2])
+            print(json.dumps(load_file_diagnostic().archived_refs(sys.modules[__name__], job), ensure_ascii=False, indent=2))
+        elif len(sys.argv) == 4 and sys.argv[1] == '--diagnose-file':
+            launch_file_diagnostic(sys.argv[2], sys.argv[3])
         elif len(sys.argv) in (3, 4) and sys.argv[1] == '--recover':
             if len(sys.argv) == 4 and sys.argv[3] != 'repair':
                 fail('Option de reprise invalide.')

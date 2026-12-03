@@ -1,3 +1,11 @@
+## 2.0.0-rc4-dev7
+
+- Bouton « Diagnostiquer un fichier » : consultation d'une tâche archivée même clé débranchée, sélection des anomalies au-delà de l'aperçu borné, copie/export des paramètres pour un second ordinateur. Export TXT avec données JSON et procédure manuelle Linux sans Mahal ; aucune exécution privilégiée à partir d'un rapport exporté.
+- Référence SHA-256 réutilisée uniquement si deux lectures source complètes concordantes sont archivées, sans contradiction ou journal incomplet. Sinon, ISO originale authentifiée par SHA-256, deux lectures du fichier source. La référence obtenue est conservée pour les contrôles suivants. Pas d'accès à l'ISO si référence fiable déjà disponible.
+- Nouveau service distinct, réservation exclusive, identification support/volume et FAT32 sans réparation, démontage normal et purge ciblée avant chacune des deux lectures RO. Parcours par descripteurs sans lien symbolique ni franchissement de périphérique ; erreurs E/S et changement de montage bloquants. Empreintes, octets réels, durées et résultats conservés après chaque lecture ; pas de copie, réparation ou formatage. Les caches internes ne sont pas garantis invalidés.
+- Distinction conforme ciblé, divergence stable, absence, instabilité/transitoire, lecture impossible/interruption. Aucun succès global, aucune levée d'alerte antérieure ni retrait automatique. Les alertes du diagnostic bloquent aussi les reprises en écriture et la réparation de la chaîne liée. Rapport séparé lié à l'origine sans remplacer l'ancienne tentative. Protection batterie, annulation et rapports existants conservés.
+- Tests automatisés du nouveau module sur fichiers et simulations ; recette physique, GTK, Polkit, transitions de montage et test interordinateur indispensables. Import externe structuré et historique global restent au programme.
+
 ## 2.0.0-rc4-dev6
 
 - Action distincte depuis une vérification DEV5 complète en échec, uniquement si les anomalies sont réparables (manquants, tailles divergentes, SHA-256 stable, dossiers manquants). Confirmation explicite ; limite de 16 entrées et une tentative par chaîne liée. Aucun formatage ni réparation FAT32 automatique.
