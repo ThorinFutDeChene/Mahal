@@ -17,6 +17,7 @@ from collections import namedtuple
 MAX_BYTES = 64 * 2**20
 MAX_LINE = 65536
 MAX_SAMPLES = 120000
+MAX_RECORDS = 240000  # All lines, including invalid records and kernel events.
 TAIL_BYTES = 1024 * 1024
 # Each sample's values are interval measurements (not instantaneous rates).
 METRICS = (
@@ -69,9 +70,14 @@ def read_series(path, *, tail=False):
         _,sep,raw=raw.partition(b'\n')
         if not sep: raw=b''
     points=[]; markers=[]; issues=0; gap=True; last=None
-    lines=raw.split(b'\n'); trailing=bool(lines.pop())
-    if trailing: issues+=1
-    for line in lines:
+    # Do not materialize millions of empty/malformed lines as a Python list.
+    # Iteration over the bounded snapshot also limits pathological event logs.
+    for index,line in enumerate(io.BytesIO(raw),1):
+        if index>MAX_RECORDS:
+            raise RuntimeError('Session supérieure à 240 000 lignes ; PNG global indisponible, JSONL conservé.')
+        if not line.endswith(b'\n'):
+            issues+=1; break
+        line=line[:-1]
         try:
             if len(line)>MAX_LINE: raise ValueError('Ligne trop longue.')
             r=json.loads(line)
@@ -330,7 +336,7 @@ def show_graph(parent,path,ident,label,root,Gtk,GLib,*,live=False):
     box.pack_start(position,False,False,0)
     info=Gtk.Label(xalign=0,wrap=True,selectable=True); box.pack_start(info,False,False,0)
     canvas=Gtk.DrawingArea(); canvas.set_size_request(550,340); box.pack_start(canvas,True,True,0)
-    state=dict(series=None,key=None,alive=True,request=0,loading=False)
+    state=dict(series=None,key=None,alive=True,request=0,loading=False,exporting=False)
     def interval():
         s=state['series']; mode=window.get_active_id(); return bounds(s,None if mode=='all' else int(mode),1 if follow.get_active() else position.get_value()/1000)
     def draw(widget,cr):
@@ -360,7 +366,7 @@ def show_graph(parent,path,ident,label,root,Gtk,GLib,*,live=False):
             state.update(series=series,key=key if series is not None else None,loading=False)
             if error: info.set_text(error)
             else: info.set_text(f'{len(series.points)} relevés | '+('fin du journal' if tail else 'session chargée')+(' | données partielles' if series.partial else '')+' | Export dans Documents/Mahal/Graphiques.')
-            export_button.set_sensitive(bool(series and series.points));refresh_button.set_sensitive(True);window.set_sensitive(True);follow.set_sensitive(True);redraw();return False
+            export_button.set_sensitive(bool(series and series.points) and not state['exporting']);refresh_button.set_sensitive(True);window.set_sensitive(True);follow.set_sensitive(True);redraw();return False
         def work():
             try: series=read_series(path,tail=tail); error=None
             except (OSError,ValueError,RuntimeError) as exc: series=None;error=str(exc)
@@ -371,12 +377,15 @@ def show_graph(parent,path,ident,label,root,Gtk,GLib,*,live=False):
         return state['alive']
     def changed(*_): refresh(force=True)
     def export(*_):
-        series=state['series']; start,end=interval(); metrics=(METRICS[metric.get_active()],)
-        export_button.set_sensitive(False)
+        series=state['series']
+        if state['exporting'] or state['loading'] or not series or not series.points: return
+        start,end=interval(); metrics=(METRICS[metric.get_active()],)
+        state['exporting']=True; export_button.set_sensitive(False)
         def work():
             try: message='PNG enregistré : '+str(export_session(root,ident,series,start,end,metrics=metrics))
             except Exception as exc: message='Export impossible : '+str(exc)
             def done():
+                state['exporting']=False
                 if state['alive']:
                     info.set_text(message);export_button.set_sensitive(bool(state['series'] and state['series'].points) and not state['loading'])
                 return False
@@ -473,6 +482,14 @@ def self_test():
         def test_maximum_samples(self):
             self.write(self.row(0),self.row(1))
             with patch.object(module,'MAX_SAMPLES',1),self.assertRaises(RuntimeError):read_series(self.path)
+        def test_all_lines_bounded_even_if_invalid(self):
+            self.path.write_bytes(b'\n'*4)
+            with patch.object(module,'MAX_RECORDS',3),self.assertRaisesRegex(RuntimeError,'240 000'):
+                read_series(self.path)
+        def test_all_lines_bounded_even_if_kernel(self):
+            self.write(self.row(0),*([{'type':'kernel'}]*4))
+            with patch.object(module,'MAX_RECORDS',3),self.assertRaises(RuntimeError):
+                read_series(self.path)
         def test_fifo_and_symlink(self):
             self.write(self.row(0));link=self.root/'link';link.symlink_to(self.path);fifo=self.root/'fifo';os.mkfifo(fifo)
             with self.assertRaises(OSError):read_series(link)

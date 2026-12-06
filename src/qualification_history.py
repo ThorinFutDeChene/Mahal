@@ -383,16 +383,42 @@ def normalize(record, source, legacy=False):
     return row
 
 
-def read_archive(path):
+class ArchiveScanLimit(RuntimeError):
+    pass
+
+
+def reserve_reader(limit):
+    used = 0
+    def reserve(size):
+        nonlocal used
+        if size > limit-used:
+            raise ArchiveScanLimit('Budget global de lecture atteint ; historique partiel.')
+        used += size
+    return reserve
+
+
+def unique_archive_fields(pairs):
+    obj = {}
+    for key,value in pairs:
+        if key in obj:
+            raise ValueError('Champ JSON dupliqué : '+key[:100])
+        obj[key]=value
+    return obj
+
+
+def read_archive(path, *, reserve=None):
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
     with os.fdopen(fd,'rb') as f:
         st = os.fstat(f.fileno())
         if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_REPORT:
             raise ValueError('Archive non ordinaire ou supérieure à 32 Mio.')
-        data = f.read(MAX_REPORT+1)
-    if len(data) > MAX_REPORT:
-        raise ValueError('Archive supérieure à 32 Mio.')
-    return json.loads(data, parse_constant=lambda v: None), len(data)
+        # Reserve even when the subsequent read or JSON/normalization fails.
+        if reserve is not None: reserve(st.st_size+1)
+        data = f.read(st.st_size+1)
+        after = os.fstat(f.fileno())
+    if len(data) != st.st_size or (after.st_size,after.st_mtime_ns,after.st_ctime_ns)!=(st.st_size,st.st_mtime_ns,st.st_ctime_ns):
+        raise ValueError('Archive modifiée pendant la lecture.')
+    return json.loads(data, parse_constant=lambda v: None, object_pairs_hook=unique_archive_fields), len(data)
 
 
 def group_rows(rows):
@@ -516,7 +542,8 @@ def load_history(root, legacy_benchmark=None, legacy_diagnostic=None):
     folders = [(root/'Rapports',False),(root/'Benchmarks',False)]
     folders += [(Path(p),True) for p in (legacy_benchmark,legacy_diagnostic) if p is not None]
     folders.append((root/'Imports USB','external'))
-    rows, errors, n, total = [], [], 0, 0
+    rows, errors, n = [], [], 0
+    reserve = reserve_reader(MAX_TOTAL_BYTES)
     by_id, payloads = {}, {}
     limited = False
     for folder, legacy in folders:
@@ -530,18 +557,17 @@ def load_history(root, legacy_benchmark=None, legacy_diagnostic=None):
             if path.suffix.lower() != '.json':
                 continue
             n += 1
-            if n > MAX_REPORTS or total >= MAX_TOTAL_BYTES:
+            if n > MAX_REPORTS:
                 limited = True; break
             try:
                 if legacy == 'external':
                     # No path from the incoming JSON is opened. Revalidate on
                     # every scan, including copies manually placed in Imports.
-                    rec,size=load_exchange().read_json(path,with_size=True)
+                    rec,size=load_exchange().read_json(path,with_size=True,reserve=reserve)
                     row=normalize_import(rec,path)
                 else:
-                    rec, size = read_archive(path)
+                    rec, size = read_archive(path,reserve=reserve)
                     row = normalize(rec,path,legacy)
-                total += size
                 if row is None:
                     continue
                 if legacy is True and row['payload_fingerprint'] and row['payload_fingerprint'] in payloads:
@@ -558,6 +584,8 @@ def load_history(root, legacy_benchmark=None, legacy_diagnostic=None):
                 candidates.append(row); rows.append(row)
                 if row['payload_fingerprint']:
                     payloads.setdefault(row['payload_fingerprint'],row)
+            except ArchiveScanLimit:
+                limited = True; break
             except (OSError,ValueError,TypeError,KeyError,AttributeError,OverflowError,RecursionError) as exc:
                 errors.append(str(path)+': '+str(exc))
         if limited:
@@ -821,7 +849,8 @@ def protected_history(root, *, owner=0):
     Safe to call from the privileged launcher or the unprivileged GUI. Limit
     work and report missing evidence; do not treat unreadable history as clean.
     """
-    rows, errors, n, total = [], [], 0, 0
+    rows, errors, n = [], [], 0
+    reserve = reserve_reader(MAX_TOTAL_BYTES)
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
     root_fd = None
     try:
@@ -833,7 +862,7 @@ def protected_history(root, *, owner=0):
             if not re.fullmatch(r'[0-9a-f]{32}', name):
                 continue
             n += 1
-            if n > MAX_REPORTS or total >= MAX_TOTAL_BYTES:
+            if n > MAX_REPORTS:
                 errors.append('Limite de lecture des tâches protégées atteinte.'); break
             job_fd = None
             try:
@@ -847,11 +876,12 @@ def protected_history(root, *, owner=0):
                     if (not stat.S_ISREG(st.st_mode) or st.st_uid != owner or st.st_mode & 0o022 or
                             st.st_nlink != 1 or st.st_size > MAX_REPORT):
                         raise ValueError('État de tâche non protégé ou trop volumineux.')
-                    raw = f.read(MAX_REPORT + 1)
-                total += len(raw)
-                if len(raw) > MAX_REPORT:
-                    raise ValueError('État de tâche trop volumineux.')
-                state = json.loads(raw, parse_constant=lambda v: None)
+                    reserve(st.st_size+1)
+                    raw = f.read(st.st_size+1)
+                    after = os.fstat(f.fileno())
+                if len(raw)!=st.st_size or (after.st_size,after.st_mtime_ns,after.st_ctime_ns)!=(st.st_size,st.st_mtime_ns,st.st_ctime_ns):
+                    raise ValueError('État de tâche modifié pendant la lecture.')
+                state = json.loads(raw, parse_constant=lambda v: None, object_pairs_hook=unique_archive_fields)
                 if not isinstance(state,dict):
                     raise ValueError('État de tâche invalide.')
                 mode = state.get('mode')
@@ -866,6 +896,8 @@ def protected_history(root, *, owner=0):
                 row=normalize(record, 'tâche protégée '+name)
                 if row:
                     row['provenance']='journal système protégé'; rows.append(row)
+            except ArchiveScanLimit:
+                errors.append('Limite de lecture des tâches protégées atteinte ; historique partiel.'); break
             except (OSError,ValueError,TypeError,KeyError,AttributeError,OverflowError,RecursionError) as exc:
                 errors.append(name+': '+str(exc))
             finally:
@@ -1112,6 +1144,41 @@ def self_test():
         def test_partial_bytes_budget_reported(self):
             self.save(self.engine(),'a'); self.save(self.engine('c'*32),'b')
             with patch.dict(globals(),MAX_TOTAL_BYTES=1): self.assertTrue(self.load()['partial'])
+        def test_invalid_archive_consumes_budget(self):
+            folder=self.root/'Rapports'
+            (folder/'a.json').write_bytes(b'{' + b' '*40)
+            self.save(self.engine(),'z')
+            with patch.dict(globals(),MAX_TOTAL_BYTES=42):
+                h=self.load()
+            self.assertTrue(h['partial']); self.assertFalse(h['groups'])
+            self.assertEqual(len(h['errors']),2)
+        def test_invalid_import_consumes_budget(self):
+            folder=self.root/'Imports USB'; folder.mkdir(exist_ok=True)
+            (folder/'a.json').write_bytes(b'{' + b' '*40)
+            (folder/'b.json').write_bytes(b'{}')
+            with patch.dict(globals(),MAX_TOTAL_BYTES=42):
+                h=self.load()
+            self.assertTrue(h['partial']); self.assertEqual(len(h['errors']),2)
+        def test_invalid_normalization_consumes_budget(self):
+            folder=self.root/'Rapports'
+            bad=b'{"kind":"creation","status":"success","id":"invalid"}'
+            (folder/'a.json').write_bytes(bad)
+            self.save(self.engine(),'z')
+            with patch.dict(globals(),MAX_TOTAL_BYTES=len(bad)+1):
+                h=self.load()
+            self.assertTrue(h['partial']); self.assertFalse(h['groups'])
+            self.assertEqual(len(h['errors']),2)
+        def test_duplicate_archive_field_refused(self):
+            p=self.root/'Rapports'/'bad.json'
+            p.write_bytes(b'{"status":"error","status":"success"}')
+            with self.assertRaisesRegex(ValueError,'dupliqué'): read_archive(p)
+            self.assertTrue(self.load()['partial'])
+        def test_protected_read_budget_no_partial_success_claim(self):
+            root,job=self.protected_fixture(read_alert={'classification':'unstable_target'})
+            with patch.dict(globals(),MAX_TOTAL_BYTES=1):
+                h=protected_history(root,owner=os.getuid())
+            self.assertTrue(h['partial']); self.assertFalse(h['groups'])
+            self.assertIn('Limite de lecture',h['errors'][0])
         def test_read_only_archives(self):
             p=self.save(self.engine(),'one'); before=p.read_bytes(),p.stat().st_mtime_ns
             self.load(); self.assertEqual((p.read_bytes(),p.stat().st_mtime_ns),before)

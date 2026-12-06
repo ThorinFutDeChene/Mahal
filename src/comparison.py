@@ -15,6 +15,7 @@ import threading
 MIB = 2 ** 20
 MAX_REPORT = 32 * MIB
 MAX_FILES = 20000
+MAX_TOTAL_BYTES = 512 * MIB
 STATUS = {'success': 'Réussi', 'error': 'Échec', 'interrupted': 'Interrompu',
           'cancelled': 'Annulé', 'running': 'En cours', 'paused': 'En pause', 'queued': 'En attente'}
 KINDS = {'sequential': 'Gros fichier', 'prolonged': 'Prolongé', 'small-files': 'Petits fichiers',
@@ -232,17 +233,42 @@ def normalize(record, source):
     return None
 
 
-def read_archive(path):
+class ArchiveScanLimit(RuntimeError):
+    pass
+
+
+def reserve_reader(limit):
+    used = 0
+    def reserve(size):
+        nonlocal used
+        if size > limit-used:
+            raise ArchiveScanLimit('Budget global de lecture atteint ; historique partiel.')
+        used += size
+    return reserve
+
+
+def unique_archive_fields(pairs):
+    obj = {}
+    for key,value in pairs:
+        if key in obj:
+            raise ValueError('Champ JSON dupliqué : '+key[:100])
+        obj[key]=value
+    return obj
+
+
+def read_archive(path, *, reserve=None):
     # Do not follow symlink files or block on special files in a user archive.
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
     with os.fdopen(fd, 'rb') as f:
         st = os.fstat(f.fileno())
         if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_REPORT:
             raise ValueError('Fichier non ordinaire ou rapport supérieur à 32 Mio.')
-        raw = f.read(MAX_REPORT + 1)
-    if len(raw) > MAX_REPORT:
-        raise ValueError('Rapport supérieur à 32 Mio.')
-    return json.loads(raw.decode('utf-8'), parse_constant=lambda v: None)
+        if reserve is not None: reserve(st.st_size+1)
+        raw = f.read(st.st_size+1)
+        after = os.fstat(f.fileno())
+    if len(raw)!=st.st_size or (after.st_size,after.st_mtime_ns,after.st_ctime_ns)!=(st.st_size,st.st_mtime_ns,st.st_ctime_ns):
+        raise ValueError('Rapport modifié pendant la lecture.')
+    return json.loads(raw.decode('utf-8'), parse_constant=lambda v: None, object_pairs_hook=unique_archive_fields)
 
 
 def load_history(root, legacy=None):
@@ -252,6 +278,7 @@ def load_history(root, legacy=None):
     if legacy is not None:
         folders.append(Path(legacy))
     rows, errors, conflicts = {}, [], set()
+    reserve = reserve_reader(MAX_TOTAL_BYTES)
     files = 0
     for folder in folders:
         try:
@@ -268,7 +295,7 @@ def load_history(root, legacy=None):
                 errors.append('Limite de 20 000 fichiers atteinte ; historique partiel.')
                 return sorted_rows(rows), errors
             try:
-                row = normalize(read_archive(path),path)
+                row = normalize(read_archive(path,reserve=reserve),path)
                 if row is None:
                     continue
                 ident = row['id']
@@ -281,6 +308,8 @@ def load_history(root, legacy=None):
                         rows.pop(ident); conflicts.add(ident)
                     continue
                 rows[ident] = row
+            except ArchiveScanLimit as exc:
+                errors.append(str(exc)); return sorted_rows(rows), errors
             except (OSError, ValueError, TypeError, KeyError, OverflowError, RecursionError) as exc:
                 errors.append(f'{path.name}: {exc}')
     return sorted_rows(rows), errors
@@ -658,6 +687,17 @@ def self_test():
             rows,errors=load_history(self.root); self.assertEqual(len(rows),1); self.assertFalse(errors)
             with patch(__name__+'.MAX_REPORT',10):
                 rows,errors=load_history(self.root); self.assertFalse(rows); self.assertEqual(len(errors),2)
+        def test_comparison_invalid_archive_consumes_budget(self):
+            self.save('Rapports/z.json',record(engine(),kind='creation'))
+            (self.root/'Rapports'/'a.json').write_bytes(b'{' + b' '*40)
+            with patch(__name__+'.MAX_TOTAL_BYTES',42): rows,errors=load_history(self.root)
+            self.assertFalse(rows); self.assertEqual(len(errors),2)
+            self.assertIn('Budget global',errors[-1])
+        def test_comparison_duplicate_fields_refused(self):
+            self.save('Rapports/a.json',record(engine(),kind='creation'))
+            p=self.root/'Rapports'/'a.json'; p.write_bytes(b'{"kind":"verification","kind":"creation"}')
+            rows,errors=load_history(self.root)
+            self.assertFalse(rows); self.assertEqual(len(errors),1); self.assertIn('dupliqué',errors[0])
         def test_chart_reference_and_common_scale(self):
             rows=[self.bench(ident=f'{n:032x}') for n in range(24)]; rows[-1]['write']=100*MIB
             chosen,maximum,total=chart_data(rows[-1],rows); self.assertEqual(total,24); self.assertEqual(len(chosen),20)

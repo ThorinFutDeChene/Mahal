@@ -162,15 +162,17 @@ def reject_constant(value):
     raise ValueError('Constante JSON non autorisée : '+value)
 
 
-def read_json(path, *, with_size=False):
+def read_json(path, *, with_size=False, reserve=None):
     fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK|os.O_CLOEXEC)
     with os.fdopen(fd,'rb') as f:
         st=os.fstat(f.fileno())
         if not stat.S_ISREG(st.st_mode) or st.st_size>MAX_JSON:
             raise ValueError('Fichier JSON non ordinaire ou supérieur à 256 Kio.')
-        raw=f.read(MAX_JSON+1)
-    if len(raw)>MAX_JSON:
-        raise ValueError('Fichier JSON trop volumineux.')
+        if reserve is not None: reserve(st.st_size+1)
+        raw=f.read(st.st_size+1)
+        after=os.fstat(f.fileno())
+    if len(raw)!=st.st_size or (after.st_size,after.st_mtime_ns,after.st_ctime_ns)!=(st.st_size,st.st_mtime_ns,st.st_ctime_ns):
+        raise ValueError('Fichier JSON modifié pendant la lecture.')
     value=json.loads(raw.decode('utf-8'),object_pairs_hook=unique_pairs,parse_constant=reject_constant)
     return (value,len(raw)) if with_size else value
 
@@ -658,6 +660,13 @@ def self_test(history=None):
             for raw in ('{"a":1,"a":2}','{"a":NaN}'):
                 p.write_text(raw)
                 with self.assertRaises(ValueError): read_json(p)
+        def test_json_budget_before_parsing(self):
+            p=self.root/'bad.json'; p.write_bytes(b'{')
+            seen=[]
+            with self.assertRaises(ValueError): read_json(p,reserve=seen.append)
+            self.assertEqual(seen,[2])
+            def refuse(n): raise RuntimeError('budget')
+            with self.assertRaisesRegex(RuntimeError,'budget'): read_json(p,reserve=refuse)
         def test_json_size_and_symlink(self):
             p=self.root/'big.json'; p.write_bytes(b' '* (MAX_JSON+1))
             with self.assertRaises(ValueError): read_json(p)
