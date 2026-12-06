@@ -316,7 +316,7 @@ def volume_label(src, files, iso):
     return label or fallback
 
 
-VERSION = '2.0.0-rc4-dev17'
+VERSION = '2.0.0-rc4-dev18'
 # Keep the original root-owned job store and global lock for RC1/RC2 compatibility.
 # Changing it would hide earlier checkpoints and permit concurrent legacy workers.
 BASE = Path('/var/lib/thorinux-cle-usb-v2')
@@ -1628,6 +1628,17 @@ def task_summary(state):
             lines.append(title + ' :')
             for name, row in sorted(table.items()):
                 lines.append(f"  {name} : {row['calls']} appels, {row['failures']} échecs, {row['refusals']} refus avant appel ; cumul {duration(row['seconds'])} ; moyenne {duration(row['seconds']/max(1,row['calls']))} ; max {duration(row['max_seconds'])} ; >=10 s : {row['over_10s']}")
+    adaptive = (m.get('metadata') or {}).get('adaptive_sync')
+    if isinstance(adaptive, dict):
+        last = adaptive.get('last') or {}
+        lines += ['', 'POLITIQUE ADAPTATIVE DE SYNCHRONISATION (DEV18)',
+                  'Dernier profil : ' + val(last.get('profile')) + ' ; motif : ' + val(last.get('reason')),
+                  'Fenêtres fichier / volume / durée : ' + volume(last.get('file_bytes')) + ' / ' +
+                    volume(last.get('volume_bytes')) + ' / ' + duration(last.get('volume_seconds')),
+                  'Transitions de profil (initialisation incluse) : ' + str(adaptive.get('transitions',0)),
+                  'Évaluations par profil (ni appels ni durées) : ' + val(adaptive.get('profile_checks')),
+                  'Les fenêtres sont des seuils coopératifs par bloc de copie ; elles ne bornent pas un appel noyau bloqué.',
+                  'Profil expérimental : aucune garantie de gain, de persistance physique ou de démarrage.']
     cancellation = state.get('cancellation')
     if cancellation:
         lines += ['', 'ANNULATION VOLONTAIRE',
@@ -2006,22 +2017,156 @@ def advise(f, offset=0, length=0, sequential=False):
         pass
 
 
+class AdaptiveSyncPolicy:
+    """Per-copy bounded policy, never a durability guarantee or a memory guard.
+
+    Expand only on fresh, sustained AC/low-pressure observations and two
+    successful measured periodic volume flushes. Unknown telemetry fails
+    back to historical windows; known battery/low reserve tightens them.
+    No system tuning, writes, sleeps, or independent power decisions.
+    """
+    MIB = 2**20
+    MAX_SAMPLE_AGE = 3.0
+    HEALTHY_DWELL = 6.0
+    MAX_FAST_SYNC = 10.0
+
+    def __init__(self):
+        self.healthy_since = self.healthy_last = None
+        self.fast_batches = 0
+        self.last = None
+        self.transitions = 0
+        self.profile_checks = {}
+
+    @staticmethod
+    def fresh(now, stamp):
+        return type(stamp) in (float, int) and 0 <= now-stamp <= AdaptiveSyncPolicy.MAX_SAMPLE_AGE
+
+    @staticmethod
+    def fixed():
+        return dict(profile='historical', reason='disabled', file_bytes=CACHE_WINDOW,
+                    volume_bytes=SYNC_WINDOW, volume_seconds=SYNC_SECONDS)
+
+    def reset(self):
+        self.healthy_since = self.healthy_last = None
+        self.fast_batches = 0
+
+    def observe(self, method, reason, seconds, accepted):
+        # Called only after a successful synchronization. Slow calls are not
+        # evidence that a bigger window is safe; require new observations.
+        if method not in ('fdatasync', 'syncfs'):
+            return
+        if type(seconds) not in (int, float) or not 0 <= seconds <= self.MAX_FAST_SYNC:
+            self.reset()
+            return
+        if method == 'syncfs' and reason in ('batch_bytes', 'batch_time', 'batch_bytes_and_time') and accepted > 0:
+            if self.healthy_since is not None:
+                self.fast_batches = min(2, self.fast_batches + 1)
+
+    def choose(self, sample, power, power_at, now):
+        sample = sample if isinstance(sample, dict) else {}
+        power = power if isinstance(power, dict) else {}
+        stamp = sample.get('sampled_monotonic')
+        power_fresh = self.fresh(now, power_at)
+        fresh = self.fresh(now, stamp)
+        source = power.get('source') if power_fresh else None
+        available = memory_bytes(sample.get('available_bytes')) if fresh else None
+        total = memory_bytes(sample.get('total_bytes')) if fresh else None
+        dirty = memory_bytes(sample.get('dirty_bytes')) if fresh else None
+        writeback = memory_bytes(sample.get('writeback_bytes')) if fresh else None
+        psi = memory_psi_value(sample.get('psi_full_avg10')) if fresh else None
+        io_data = sample.get('psi_io') if fresh else None
+        io = memory_psi_value(io_data.get('full_avg10')) if isinstance(io_data, dict) else None
+        level = sample.get('policy') if fresh else None
+        level = level.get('level') if isinstance(level, dict) else None
+        backlog = dirty + writeback if dirty is not None and writeback is not None else None
+        reason = None
+        if source == 'battery':
+            reason = 'battery'
+        elif available is not None and available < PARALLEL_LIMIT:
+            reason = 'low-memory-reserve'
+        elif level in ('limited', 'critical'):
+            reason = 'memory-policy'
+        elif backlog is not None and backlog >= 512*self.MIB:
+            reason = 'dirty-writeback-high'
+        if reason is not None:
+            self.reset()
+            decision = dict(profile='protected', reason=reason, file_bytes=32*self.MIB,
+                            volume_bytes=128*self.MIB, volume_seconds=5)
+        else:
+            known = (source == 'ac' and fresh and total is not None and total > 0 and
+                     available is not None and available <= total and backlog is not None and
+                     psi is not None and io is not None and level == 'normal')
+            healthy = (known and available >= pressure_band(total) and psi <= 2.0 and io <= 5.0 and
+                       backlog <= min(256*self.MIB, available//8))
+            if not healthy:
+                self.reset()
+                reason = 'insufficient-observations' if not known else 'reserve-or-pressure'
+            else:
+                # Repeated calls on one sample never advance the dwell timer.
+                if self.healthy_last is None or not 0 <= stamp-self.healthy_last <= self.MAX_SAMPLE_AGE:
+                    self.reset()
+                    self.healthy_since = stamp
+                self.healthy_last = stamp
+                reason = 'healthy-observation-period'
+            if (healthy and self.healthy_since is not None and
+                    stamp-self.healthy_since >= self.HEALTHY_DWELL and self.fast_batches >= 2):
+                decision = dict(profile='expanded', reason='healthy-and-measured', file_bytes=128*self.MIB,
+                                volume_bytes=512*self.MIB, volume_seconds=20)
+            else:
+                decision = dict(profile='historical', reason=reason, file_bytes=CACHE_WINDOW,
+                                volume_bytes=SYNC_WINDOW, volume_seconds=SYNC_SECONDS)
+        if self.last is None or self.last['profile'] != decision['profile']:
+            self.transitions += 1
+        key = decision['profile']
+        self.profile_checks[key] = self.profile_checks.get(key, 0) + 1
+        self.last = decision
+        return dict(decision)
+
+    def snapshot(self):
+        return dict(schema=1, enabled=True, last=dict(self.last) if self.last else None,
+                    transitions=self.transitions, profile_checks=dict(self.profile_checks),
+                    consecutive_fast_batches=self.fast_batches)
+
+
 class FlushBatch:
-    def __init__(self, dst, check_mount=None, metrics=None):
+    def __init__(self, dst, check_mount=None, metrics=None, *, adaptive_guard=None):
         self.dst = dst
         self.metrics = metrics
         self.check_mount = check_mount or (lambda: None)
         self.bytes = 0
         self.pending = False
         self.last = time.monotonic()
+        self.adaptive_guard = adaptive_guard
+        self.policy = AdaptiveSyncPolicy() if adaptive_guard is not None and metrics is not None else None
 
-    def flush(self, reason='explicit'):
+    def windows(self):
+        if self.policy is None:
+            return AdaptiveSyncPolicy.fixed()
+        guard = self.adaptive_guard
+        monitor = guard.power_monitor
+        result = self.policy.choose(guard.reporter.state.get('memory_last'),
+                                    monitor.reading if monitor is not None else None,
+                                    monitor.last if monitor is not None else None, time.monotonic())
+        self.metrics.metadata['adaptive_sync'] = self.policy.snapshot()
+        return result
+
+    def observe_sync(self, method, reason, accepted):
+        if self.policy is not None:
+            last = self.metrics.sync_audit.last or {}
+            if last.get('method') == method and last.get('reason') == reason and last.get('result') == 'success':
+                self.policy.observe(method, reason, last.get('seconds'), accepted)
+                self.metrics.metadata['adaptive_sync'] = self.policy.snapshot()
+
+    def flush(self, reason='explicit', *, windows=None):
+        windows = self.windows() if windows is None else windows
         if self.metrics is None:
             self.check_mount()
         with self.metrics.sync('syncfs', reason, validate=self.check_mount, batch_bytes=self.bytes,
                 batch_pending=self.pending, batch_age_seconds=max(0.0,time.monotonic()-self.last),
-                window_bytes=SYNC_WINDOW, window_seconds=SYNC_SECONDS) if self.metrics else contextlib.nullcontext():
+                window_bytes=windows['volume_bytes'], window_seconds=windows['volume_seconds'],
+                sync_policy=windows) if self.metrics else contextlib.nullcontext():
             cmd('sync', '-f', self.dst)
+        self.observe_sync('syncfs', reason, self.bytes)
         self.bytes = 0
         self.pending = False
         self.last = time.monotonic()
@@ -2029,10 +2174,12 @@ class FlushBatch:
     def add(self, n):
         self.pending = True
         self.bytes += n
-        by_volume = self.bytes >= SYNC_WINDOW
-        by_time = time.monotonic() - self.last >= SYNC_SECONDS
+        windows = self.windows()
+        by_volume = self.bytes >= windows['volume_bytes']
+        by_time = time.monotonic() - self.last >= windows['volume_seconds']
         if by_volume or by_time:
-            self.flush('batch_bytes_and_time' if by_volume and by_time else 'batch_bytes' if by_volume else 'batch_time')
+            self.flush('batch_bytes_and_time' if by_volume and by_time else 'batch_bytes' if by_volume else 'batch_time',
+                       windows=windows)
 
 class DigestLengthError(RuntimeError):
     pass
@@ -2068,14 +2215,20 @@ def copy_file(source, target, size, guard, batch, tick, *, exclusive=False):
     with source.open('rb', buffering=0) as rf, target.open('xb' if exclusive else 'wb', buffering=0) as wf:
         advise(rf, sequential=True)
 
-        def flush_current(reason):
+        def current_windows():
+            return batch.windows() if isinstance(batch, FlushBatch) else AdaptiveSyncPolicy.fixed()
+
+        def flush_current(reason, windows=None):
             nonlocal flushed
+            windows = current_windows() if windows is None else windows
             if metrics is None:
                 batch.check_mount()
             with metrics.sync('fdatasync', reason, validate=batch.check_mount, file_offset_bytes=done,
                     file_bytes_since_fdatasync=done-flushed, file_size_bytes=size,
-                    window_bytes=CACHE_WINDOW) if metrics else contextlib.nullcontext():
+                    window_bytes=windows['file_bytes'], sync_policy=windows) if metrics else contextlib.nullcontext():
                 os.fdatasync(wf.fileno())
+            if isinstance(batch, FlushBatch):
+                batch.observe_sync('fdatasync', reason, done-flushed)
             if done > flushed:
                 advise(wf, flushed, done - flushed)
                 advise(rf, flushed, done - flushed)
@@ -2091,12 +2244,15 @@ def copy_file(source, target, size, guard, batch, tick, *, exclusive=False):
                 if metrics:
                     metrics.counts['written_bytes'] += n
             done += len(data)
-            if done - flushed >= CACHE_WINDOW:
-                flush_current('file_cache_window')
+            windows = current_windows()
+            if done - flushed >= windows['file_bytes']:
+                flush_current('file_cache_window', windows)
             batch.add(len(data))
             guard.check(lambda: (flush_current('pause_file'), batch.flush('pause_volume')))
             tick(len(data))
-        if done >= CACHE_WINDOW:
+        # Keep the DEV17 mandatory end-of-file sync even in expanded mode.
+        # Also finish a smaller file that had a protected-mode periodic sync.
+        if done >= CACHE_WINDOW or flushed:
             flush_current('file_end')
         advise(rf)
     batch.add(0)
@@ -3706,7 +3862,7 @@ def perform(job, config, report, guard):
             stage_repair(src, dst, dirs, files, guard, report, FlushBatch(dst, mount_check, metrics),
                          repair_plan, prepare_write=prepare_resume_write, recheck=recheck_hash)
         else:
-            stage_copy(src, dst, dirs, files, guard, report, FlushBatch(dst, mount_check, metrics),
+            stage_copy(src, dst, dirs, files, guard, report, FlushBatch(dst, mount_check, metrics, adaptive_guard=guard),
                        mode == 'resume', prepare_write=prepare_resume_write if mode == 'resume' else None,
                        recheck=recheck_hash)
         cp['copy_complete'] = True
@@ -7608,6 +7764,129 @@ def self_test():
             b['write_sectors']=9
             self.assertIsNone(SyncAudit.block_delta({'block':a},{'block':b}))
             self.assertIsNone(SyncAudit.block_delta({},{}))
+
+        def adaptive_sample(self, t, **changes):
+            sample = dict(sampled_monotonic=t, available_bytes=6*2**30, total_bytes=12*2**30,
+                          dirty_bytes=16*2**20, writeback_bytes=0, psi_full_avg10=0.1,
+                          psi_io={'full_avg10':0.2}, policy={'level':'normal'})
+            sample.update(changes)
+            return sample
+
+        def adaptive_choice(self, p, t, **changes):
+            return p.choose(self.adaptive_sample(t, **changes), {'source':'ac'}, t, t)
+
+        def adaptive_ready(self):
+            policy = AdaptiveSyncPolicy()
+            self.adaptive_choice(policy, 0)
+            policy.observe('syncfs','batch_bytes',1.0,4096)
+            self.adaptive_choice(policy, 3)
+            policy.observe('syncfs','batch_time',2.0,4096)
+            self.adaptive_choice(policy, 6)
+            return policy
+
+        def test_adaptive_historical_until_dwell_and_two_calls(self):
+            p = AdaptiveSyncPolicy()
+            self.assertEqual(self.adaptive_choice(p,0)['profile'],'historical')
+            p.observe('syncfs','batch_bytes',1.0,4096)
+            self.assertEqual(self.adaptive_choice(p,3)['profile'],'historical')
+            self.assertEqual(self.adaptive_choice(p,6)['profile'],'historical')
+            p.observe('syncfs','batch_time',2.0,4096)
+            d = self.adaptive_choice(p,6)
+            self.assertEqual((d['profile'],d['file_bytes'],d['volume_bytes'],d['volume_seconds']),
+                             ('expanded',128*2**20,512*2**20,20))
+
+        def test_adaptive_stale_or_repeated_sample_no_expansion(self):
+            p = self.adaptive_ready()
+            self.assertEqual(self.adaptive_choice(p,6)['profile'],'expanded')
+            self.assertEqual(p.choose(self.adaptive_sample(6),{'source':'ac'},10,10)['profile'],'historical')
+            p = AdaptiveSyncPolicy()
+            self.adaptive_choice(p,0)
+            for i in range(10):
+                p.observe('syncfs','batch_bytes',1.0,1)
+                self.assertEqual(self.adaptive_choice(p,0)['profile'],'historical')
+
+        def test_adaptive_protected_battery_and_low_reserve(self):
+            p = self.adaptive_ready()
+            d = p.choose(self.adaptive_sample(7),{'source':'battery'},7,7)
+            self.assertEqual((d['profile'],d['file_bytes'],d['volume_bytes'],d['volume_seconds']),
+                             ('protected',32*2**20,128*2**20,5))
+            self.assertEqual(self.adaptive_choice(p,8,available_bytes=2**30)['profile'],'protected')
+            self.assertEqual(self.adaptive_choice(p,9,dirty_bytes=512*2**20)['profile'],'protected')
+            self.assertEqual(self.adaptive_choice(p,10)['profile'],'historical')
+
+        def test_adaptive_slow_call_resets_and_empty_batch_not_counted(self):
+            p = self.adaptive_ready()
+            p.observe('fdatasync','file_cache_window',10.01,4096)
+            self.assertEqual(self.adaptive_choice(p,7)['profile'],'historical')
+            p.observe('syncfs','batch_time',0.0,0)
+            p.observe('syncfs','copy_final',1.0,4096)
+            self.assertEqual(p.fast_batches,0)
+
+        def test_adaptive_unknown_or_high_psi_never_expands(self):
+            for changes in (dict(psi_full_avg10=None),dict(psi_io={}),dict(dirty_bytes=None),
+                            dict(psi_full_avg10=19.22),dict(psi_io={'full_avg10':8}),dict(policy={})):
+                p = self.adaptive_ready()
+                self.assertEqual(self.adaptive_choice(p,7,**changes)['profile'],'historical')
+            p = self.adaptive_ready()
+            self.assertEqual(p.choose(self.adaptive_sample(7),{'source':'unknown'},7,7)['profile'],'historical')
+
+        def test_adaptive_gap_resets_even_with_fresh_current_sample(self):
+            p = self.adaptive_ready()
+            self.assertEqual(self.adaptive_choice(p,12)['profile'],'historical')
+            self.assertEqual(p.fast_batches,0)
+
+        def test_adaptive_repair_and_legacy_batch_fixed(self):
+            b = FlushBatch(self.dst, metrics=self.report.metrics)
+            self.assertIsNone(b.policy)
+            self.assertEqual(b.windows(), AdaptiveSyncPolicy.fixed())
+
+        def test_adaptive_protected_volume_flush_and_mandatory_final(self):
+            m = self.sync_trace_metrics()
+            g = Mock()
+            g.reporter.state = {'memory_last':self.adaptive_sample(10)}
+            g.power_monitor = Mock(reading={'source':'battery'},last=10)
+            b = FlushBatch(self.dst, metrics=m, adaptive_guard=g)
+            with patch.object(module.time,'monotonic',return_value=10), patch.object(module,'cmd') as command:
+                b.last = 10
+                b.add(128*2**20-1)
+                command.assert_not_called()
+                b.add(1)
+                b.flush('copy_final')
+                self.assertEqual(command.call_count,2)
+            rows=self.sync_trace_rows(m)
+            self.assertEqual(rows[1]['reason'],'batch_bytes')
+            self.assertEqual(rows[1]['details']['sync_policy']['profile'],'protected')
+            self.assertEqual(rows[-1]['reason'],'copy_final')
+            self.assertEqual(m.metadata['adaptive_sync']['last']['profile'],'protected')
+
+        def test_adaptive_mount_refusal_preserves_batch(self):
+            m = self.sync_trace_metrics()
+            g = Mock()
+            g.reporter.state = {'memory_last':self.adaptive_sample(10)}
+            g.power_monitor = Mock(reading={'source':'battery'},last=10)
+            b = FlushBatch(self.dst,Mock(side_effect=RuntimeError('mount changed')),m,adaptive_guard=g)
+            with patch.object(module.time,'monotonic',return_value=10), patch.object(module,'cmd') as command:
+                b.last=10
+                with self.assertRaisesRegex(RuntimeError,'mount changed'):
+                    b.add(128*2**20)
+                command.assert_not_called()
+            self.assertTrue(b.pending)
+            self.assertEqual(b.bytes,128*2**20)
+            self.assertEqual(m.sync_audit.last_fs_accepted,0)
+
+        def test_adaptive_slow_or_failed_sync_no_false_checkpoint(self):
+            m = self.sync_trace_metrics()
+            g = Mock()
+            g.reporter.state = {'memory_last':self.adaptive_sample(10)}
+            g.power_monitor = Mock(reading={'source':'battery'},last=10)
+            b = FlushBatch(self.dst, metrics=m, adaptive_guard=g)
+            with patch.object(module.time,'monotonic',return_value=10), patch.object(module,'cmd',side_effect=OSError('USB EIO')):
+                b.last=10
+                with self.assertRaisesRegex(OSError,'USB EIO'):
+                    b.add(128*2**20)
+            self.assertEqual(b.bytes,128*2**20)
+            self.assertEqual(m.sync_failures,1)
+            self.assertEqual(m.sync_audit.last_fs_accepted,0)
 
         def test_sync_trace_batch_volume_trigger(self):
             m=self.sync_trace_metrics();b=FlushBatch(self.dst,metrics=m)
