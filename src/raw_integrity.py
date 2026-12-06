@@ -170,7 +170,11 @@ def run(fd, total, sector, check, emit, *, chunk=CHUNK, sync_window=SYNC_WINDOW)
     return report
 
 
+result_sink=None
+
+
 def emit_json(event):
+    if result_sink is not None: result_sink(event)
     print(json.dumps(event,ensure_ascii=False),flush=True)
 
 

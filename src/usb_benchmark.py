@@ -247,6 +247,7 @@ def run_small_files(dfd, guard, cancelled, emit, *, repeat=SMALL_REPEAT, force_b
                 actual = read_small_file(tfd, filename, original, size, False)
             if actual != digest:
                 report['integrity'] = False
+                report['mismatch']=dict(expected_sha256=digest,actual_sha256=actual,file_index=i,bytes=size)
                 raise RuntimeError('Empreinte SHA-256 différente : '+filename)
             rs.append(elapsed(t))
             report['direct_files' if direct else 'buffered_files'] += 1
@@ -566,7 +567,11 @@ def apply_battery_stop(report, reading):
         report['error'] = ('Batterie critique : '+reason+'. Les fichiers F3 sont conservés ; utiliser le manifeste si exploitable, sinon relancer sur un volume vide et sauvegardé, sur secteur.' if report.get('profile') == 'f3-free-space' else 'Batterie critique : '+reason+'. Relancer le benchmark sur secteur ; aucune reprise de benchmark.')
 
 
+result_sink=None
+
+
 def emit_json(event):
+    if result_sink is not None: result_sink(event)
     print(json.dumps(event, ensure_ascii=False), flush=True)
 
 

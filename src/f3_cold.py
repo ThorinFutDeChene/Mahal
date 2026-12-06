@@ -155,14 +155,18 @@ def supervise(engine, uid, gid, request, lock_fd):
     engine.local_block_path(engine.documents_for_uid(uid)); engine.local_block_path(engine.pwd.getpwuid(uid).pw_dir)
     q=prepare(engine,request,user)
     with contextlib.ExitStack() as stack:
+        v=q['selected_volume']
+        volume=dict(uuid=v.get('uuid'),partuuid=v.get('partuuid'),capacity_bytes=v['size'],filesystem=v['fstype'])
+        session=stack.enter_context(engine.load_incidents().Session(engine,uid,gid,'f3-free-space',q['disk'],volume=volume,cold=True))
         parent,child=socket.socketpair(socket.AF_UNIX,socket.SOCK_SEQPACKET)
         stack.enter_context(parent); stack.enter_context(child)
         argv=['/usr/bin/setpriv','--reuid='+str(uid),'--regid='+str(gid),'--init-groups','--no-new-privs',
               '--inh-caps=-all','--ambient-caps=-all','--bounding-set=-all','--reset-env','/usr/bin/python3','-I','-B',
               str(Path(engine.__file__).resolve()),'--f3-cold-worker',json.dumps(q),str(lock_fd),str(child.fileno())]
         engine.require_safe_power()
-        proc=subprocess.Popen(argv,pass_fds=(lock_fd,child.fileno()))
-        child.close(); handled=False
+        argv,fds=session.args(argv,(lock_fd,child.fileno()))
+        proc=subprocess.Popen(argv,pass_fds=fds)
+        session.child_closed();child.close(); handled=False
         try:
             while proc.poll() is None:
                 if not select.select([parent],[],[],.25)[0]: continue
@@ -193,6 +197,7 @@ def supervise(engine, uid, gid, request, lock_fd):
                 proc.terminate()
                 try: proc.wait(timeout=10)
                 except subprocess.TimeoutExpired: proc.kill(); proc.wait()
+            session.finish(proc.returncode)
 
 
 def stop_monitor(engine, channel=None):

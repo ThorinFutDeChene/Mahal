@@ -816,7 +816,8 @@ def selection_assessment(history, support, action):
                 records=len(exact.get('records',[])) if exact else 0,
                 related_unassigned=related, ambiguous=ambiguous, partial=partial,
                 counts=counts, warning_records=warning_records, level=level,
-                blocked=bool(exact and severe and action in WRITE_DEPLOYMENT),
+                incident_partial=bool(history.get('incident_partial')),
+                blocked=bool((exact and severe or history.get('incident_partial')) and action in WRITE_DEPLOYMENT),
                 evidence=evidence, errors_count=len(history.get('errors') or []), action=action)
 
 
@@ -840,10 +841,24 @@ def selection_text(a):
         lines += [f"{format_date(e['date'])} — {e['kind']} — {e['text']} (rapport {e['record_id'][:12]})"]
     if a['level'] == 'severe':
         lines += ['Support suspect : ne pas utiliser pour un déploiement. Remplacement ou diagnostic croisé conseillé.']
-    if a['blocked']:
+    if a.get('incident_partial'):
+        lines += ['Registre système des incidents partiel : aucun déploiement en écriture autorisé avant rétablissement de sa lecture.']
+    elif a['blocked']:
         lines += ['Création, reprise et réparation de déploiement refusées pour ce support déclaré. Vérification RO et qualification séparée possibles.']
     lines += ['Un résultat ultérieur conforme ne supprime pas les anomalies historiques. Aucun historique ne certifie la fiabilité future.']
     return '\n'.join(lines)
+
+
+def load_incidents():
+    import importlib.util
+    import sys
+    name='mahal_qualification_incidents'
+    if name not in sys.modules:
+        spec=importlib.util.spec_from_file_location(name,Path(__file__).with_name('qualification_incidents.py'))
+        module=importlib.util.module_from_spec(spec);sys.modules[name]=module
+        try: spec.loader.exec_module(module)
+        except BaseException: sys.modules.pop(name,None);raise
+    return sys.modules[name]
 
 
 def protected_history(root, *, owner=0):
@@ -853,6 +868,7 @@ def protected_history(root, *, owner=0):
     work and report missing evidence; do not treat unreadable history as clean.
     """
     rows, errors, n = [], [], 0
+    incident_errors=[]
     reserve = reserve_reader(MAX_TOTAL_BYTES)
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
     root_fd = None
@@ -861,6 +877,10 @@ def protected_history(root, *, owner=0):
         st = os.fstat(root_fd)
         if st.st_uid != owner or st.st_mode & 0o022:
             raise ValueError('Répertoire des tâches non protégé.')
+        import sys
+        uid=int(Path(root).name) if Path(root).name.isdigit() else None
+        incident_rows,incident_errors,incident_count=load_incidents().read_rows(sys.modules[__name__],root_fd,owner,uid,reserve,MAX_REPORTS)
+        rows.extend(incident_rows);errors.extend(incident_errors);n+=incident_count
         for name in sorted(os.listdir(root_fd)):
             if not re.fullmatch(r'[0-9a-f]{32}', name):
                 continue
@@ -916,7 +936,8 @@ def protected_history(root, *, owner=0):
             os.close(root_fd)
     rows.sort(key=lambda r:(r['date'] is not None,r['date'] or 0,r['id']),reverse=True)
     groups, unassigned=group_rows(rows)
-    return dict(schema=1, groups=groups, unassigned=unassigned, partial=bool(errors), errors=errors, archive_count=n)
+    return dict(schema=1, groups=groups, unassigned=unassigned, partial=bool(errors), errors=errors, archive_count=n,
+                incident_partial=bool(incident_errors))
 
 
 def protected_launch_guard(config, support, root, *, owner=0):
@@ -929,6 +950,8 @@ def protected_launch_guard(config, support, root, *, owner=0):
     history=protected_history(root,owner=owner)
     a=selection_assessment(history,support,mode)
     if a['blocked']:
+        if a.get('incident_partial'):
+            raise RuntimeError('Déploiement refusé : registre système des incidents partiel ou illisible. Vérification RO possible. Aucun formatage.')
         raise RuntimeError('Déploiement refusé : anomalie grave dans l’historique système du support. Utilise Vérifier ou un diagnostic RO. Aucun formatage.')
     # Save only a bounded summary to the immutable task configuration, never
     # feed user-editable archives to this function.

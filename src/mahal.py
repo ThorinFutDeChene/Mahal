@@ -316,7 +316,7 @@ def volume_label(src, files, iso):
     return label or fallback
 
 
-VERSION = '2.0.0-rc4-dev24'
+VERSION = '2.0.0-rc4-dev25'
 # Keep the original root-owned job store and global lock for RC1/RC2 compatibility.
 # Changing it would hide earlier checkpoints and permit concurrent legacy workers.
 BASE = Path('/var/lib/thorinux-cle-usb-v2')
@@ -5256,6 +5256,17 @@ def load_tool_output():
     return sys.modules[name]
 
 
+def load_incidents():
+    import importlib.util
+    name='mahal_qualification_incidents'
+    if name not in sys.modules:
+        spec=importlib.util.spec_from_file_location(name,Path(__file__).with_name('qualification_incidents.py'))
+        module=importlib.util.module_from_spec(spec);sys.modules[name]=module
+        try: spec.loader.exec_module(module)
+        except BaseException: sys.modules.pop(name,None);raise
+    return sys.modules[name]
+
+
 def load_storage_guard():
     import importlib.util
     import sys
@@ -5390,7 +5401,7 @@ def privileged_benchmark(payload, size):
     uid = auth_uid()
     if not installed_location():
         fail('Benchmark réservé au paquet Debian installé.')
-    kind, _ = load_benchmark().profile(size)
+    kind, total = load_benchmark().profile(size)
     os.environ['PATH'] = '/usr/sbin:/usr/bin:/sbin:/bin'
     require_system_storage(uid)
     protected_dir(BASE)
@@ -5450,7 +5461,7 @@ def privileged_benchmark(payload, size):
                         str(Path(__file__).resolve()), '--probe-worker' if kind == 'f3probe' else '--raw-worker',
                         json.dumps(expected), str(rawfd), str(fd)]
                 require_safe_power()
-                return subprocess.run(argv, pass_fds=(rawfd,fd), check=False).returncode
+                return load_incidents().run(sys.modules[__name__],uid,gid,kind,expected,argv,(rawfd,fd))
             finally:
                 os.close(rawfd)
         # Pass only the read-only lock fd: even if this supervisor exits, the worker
@@ -5459,6 +5470,10 @@ def privileged_benchmark(payload, size):
                 '--init-groups', '--no-new-privs', '--inh-caps=-all', '--ambient-caps=-all',
                 '--bounding-set=-all', '--reset-env', '/usr/bin/python3', '-I', '-B',
                 str(Path(__file__).resolve()), '--benchmark-worker', payload, size, str(fd)]
+        if kind in ('sequential','prolonged','small-files','f3-free-space'):
+            incidents=load_incidents()
+            expected,volume=incidents.volume_selection(sys.modules[__name__],uid,json.loads(payload))
+            return incidents.run(sys.modules[__name__],uid,gid,kind,expected,argv,(fd,),volume=volume,total=total)
         return subprocess.run(argv, pass_fds=(fd,), check=False).returncode
     finally:
         os.close(fd)
@@ -5534,6 +5549,24 @@ def raw_worker(payload, raw_fd_text, lock_fd_text, *, probe=False, reread=False)
     finally:
         os.close(fd)
         os.close(lock_fd)
+
+
+def qualification_worker(action,payload,fd1,fd2,receipt_fd):
+    # This entry point receives a new private socket from the supervisor, never
+    # a file path or instructions from a report. Keep existing lock validation.
+    b=load_benchmark();b.require_user()
+    if action not in ('--benchmark-worker','--raw-worker','--probe-worker','--f3-cold-worker'):
+        fail('Worker de qualification inconnu.')
+    sink=load_incidents().Sink(receipt_fd)
+    raw=load_raw_integrity()
+    b.result_sink=raw.result_sink=sink
+    try:
+        if action=='--benchmark-worker': return benchmark_worker(payload,fd1,fd2)
+        if action=='--f3-cold-worker': return f3_cold_worker(payload,fd1,fd2)
+        return raw_worker(payload,fd1,fd2,probe=action=='--probe-worker')
+    finally:
+        b.result_sink=raw.result_sink=None
+        sink.close()
 
 
 def gui():
@@ -7268,6 +7301,13 @@ def self_test():
             self.real_report_storage=require_report_storage
             for name in ('require_system_storage','require_report_storage','require_job_storage'):
                 p=patch.object(module,name);p.start();self.addCleanup(p.stop)
+            # Supervisor command tests use synthetic requests and mock the root
+            # receipt session; the actual one-shot socket is tested separately.
+            incidents=load_incidents()
+            def fake_receipt(engine,uid,gid,profile,expected,argv,fds,**kw):
+                return subprocess.run(argv,pass_fds=fds,check=False).returncode
+            p=patch.object(incidents,'run',side_effect=fake_receipt);self.incident_run=p.start();self.addCleanup(p.stop)
+            p=patch.object(incidents,'volume_selection',return_value=({'path':'/dev/sdz'},dict(uuid='test')));self.incident_volume=p.start();self.addCleanup(p.stop)
             self.src = self.root / 'src'
             self.dst = self.root / 'dst'
             self.src.mkdir()
@@ -8695,6 +8735,7 @@ def self_test():
                     patch.object(module,'load_raw_integrity') as raw, patch.object(subprocess,'run',return_value=Mock(returncode=0)) as run:
                 raw.return_value.open_target.return_value=os.open('/dev/null',os.O_RDONLY)
                 self.assertEqual(privileged_benchmark(json.dumps({'confirmation':'EFFACER','boot_id':'boot','disk':{'path':'/dev/sda'}}),'raw'),0)
+                self.assertEqual(self.incident_run.call_args.args[3],'raw-full')
                 argv=run.call_args.args[0]
                 self.assertIn('--raw-worker',argv)
                 self.assertIn('--bounding-set=-all',argv)
@@ -8711,6 +8752,8 @@ def self_test():
                     patch.object(os, 'fstat', return_value=Mock(st_uid=0, st_mode=stat.S_IFREG | 0o600)), \
                     patch.object(subprocess, 'run', return_value=Mock(returncode=0)) as run:
                 self.assertEqual(privileged_benchmark('{}', '64'), 0)
+                self.incident_volume.assert_called_once()
+                self.assertEqual(self.incident_run.call_args.args[3],'sequential')
                 idle.assert_called_once()
                 argv = run.call_args.args[0]
                 self.assertEqual(argv[0], '/usr/bin/setpriv')
@@ -10473,6 +10516,7 @@ def self_test():
                     patch.object(module,'load_raw_integrity') as raw, patch.object(subprocess,'run',return_value=Mock(returncode=0)) as run:
                 raw.return_value.open_target.return_value=os.open('/dev/null',os.O_RDONLY)
                 self.assertEqual(privileged_benchmark(json.dumps({'confirmation':'F3PROBE','boot_id':'boot','disk':{'path':'/dev/sda'}}),'probe'),0)
+                self.assertEqual(self.incident_run.call_args.args[3],'f3probe')
                 probe.prerequisites.assert_called_once()
                 argv=run.call_args.args[0]
                 self.assertIn('--probe-worker',argv)
@@ -10523,6 +10567,7 @@ if __name__ == '__main__':
             graph_result = load_graph_archive().self_test()
             qualification_module = load_qualification_history()
             qualification_result = qualification_module.self_test()
+            incident_result = load_incidents().self_test(qualification_module)
             exchange_result = qualification_module.load_exchange().self_test(qualification_module)
             qualification_exchange_result = qualification_module.load_exchange().load_qualification_exchange().self_test(qualification_module,qualification_module.load_exchange())
             probe_result = load_benchmark().load_probe().self_test(qualification_module)
@@ -10530,11 +10575,13 @@ if __name__ == '__main__':
             prepare_result = load_test_volume_prepare().self_test()
             archive_result = load_tool_output().self_test()
             reread_result = load_reconnect_check().self_test(qualification_module, load_raw_integrity(), load_benchmark().load_f3(), load_benchmark())
-            sys.exit(1 if engine_result or diagnostic_result or file_diagnostic_result or update_result or ports_result or benchmark_result or f3_result or raw_result or reports_result or monitor_result or progress_result or comparison_result or qualification_result or exchange_result or probe_result or reread_result or cold_result or prepare_result or archive_result or qualification_exchange_result or graph_result or storage_result else 0)
+            sys.exit(1 if engine_result or diagnostic_result or file_diagnostic_result or update_result or ports_result or benchmark_result or f3_result or raw_result or reports_result or monitor_result or progress_result or comparison_result or qualification_result or exchange_result or probe_result or reread_result or cold_result or prepare_result or archive_result or qualification_exchange_result or graph_result or storage_result or incident_result else 0)
         elif len(sys.argv) == 3 and sys.argv[1] == '--prepare-test-volume':
             sys.exit(load_test_volume_prepare().supervise(sys.modules[__name__],sys.argv[2]))
         elif len(sys.argv) == 4 and sys.argv[1] == '--benchmark':
             sys.exit(privileged_benchmark(*sys.argv[2:]))
+        elif len(sys.argv) == 6 and sys.argv[1] in ('--benchmark-worker','--raw-worker','--probe-worker','--f3-cold-worker'):
+            sys.exit(qualification_worker(*sys.argv[1:]))
         elif len(sys.argv) == 5 and sys.argv[1] == '--benchmark-worker':
             sys.exit(benchmark_worker(*sys.argv[2:]))
         elif len(sys.argv) == 5 and sys.argv[1] == '--f3-cold-worker':
@@ -10586,6 +10633,9 @@ if __name__ == '__main__':
             print(transfer.preview(transfer.make(row)))
             path,created = transfer.export_record(root,row,exchange)
             print(('Export enregistré : ' if created else 'Déjà exporté : ') + str(path))
+        elif sys.argv[1:] == ['--qualification-system-history-json']:
+            load_reports().require_user()
+            print(json.dumps(load_qualification_history().protected_history(user_dir(os.getuid())),ensure_ascii=False,indent=2,allow_nan=False))
         elif sys.argv[1:] == ['--qualification-history-json']:
             load_reports().require_user()
             module = load_qualification_history()
