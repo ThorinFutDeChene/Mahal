@@ -1,3 +1,10 @@
+## 2.0.0-rc4-dev14
+
+- Historique F3 classique et à froid : relecture stricte des compteurs originaux, cohérence avec les compteurs archivés, codes retour, synchronisation et couverture avant toute observation positive. Une perte mesurée reste négative même si l'archive annonce un succès. Confirmation explicite de synchronisation ; anciennes archives compatibles conservées, anciennes preuves insuffisantes affichées comme non concluantes. Contrôle renforcé des compteurs du test brut.
+- Réconciliation des rapports F3 à froid interrompus après archivage du manifeste : alignement du statut terminal, conservation de la référence et des anomalies, aucune lecture conforme supposée. Refus de relecture si la synchronisation explicite a échoué.
+- Nettoyage F3 : nouvelle vérification du montage, du dossier et de son contenu après fsync avant rmdir. Aucun nettoyage automatique des données de test ou des anciens rapports.
+- Audit RC4 embarqué, matrice R01–R28, écarts et recettes restant à effectuer. Aucun changement de politique mémoire, de synchronisation de la copie ou de formatage automatique dans cette consolidation. La suite intégrale, l'adaptateur C, la recette FSCK sur image temporaire et le contrôle du contenu du paquet sont obligatoires pour la publication. La recette matérielle est distincte ; aucune promotion stable automatique.
+
 ## 2.0.0-rc4-dev13
 
 - Profil « F3 à froid » : volume FAT/exFAT déjà formaté, vide, sauvegardé, identifié et monté RW ; contrôles de sélection, UUID/PARTUUID, géométrie, identité matérielle, SWAP, montages et périphérique USB physique. F3 et l'outil FSCK correspondant doivent être disponibles avant écriture. Aucun partitionnement, formatage ou effacement préalable automatique. F3write non privilégié, couverture de l'espace libre, synchronisation durable et manifeste conservé avant toute lecture. Le profil classique et le profil de rétention DEV12 restent disponibles.

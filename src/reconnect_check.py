@@ -78,7 +78,7 @@ def reference(record,h):
         r.update(kind='raw-read',seed=d.get('pattern_seed'),sector=d.get('sector_bytes'),chunk=d.get('pattern_chunk_bytes'))
     else:
         m=d.get('reconnect_manifest') or {}
-        require(d.get('profile')=='f3-free-space' and d.get('cleanup')=='retained' and m.get('sync_confirmed') is True and type(d.get('f3write_exit')) is int and d.get('f3write_exit')==0, 'Fichiers F3 synchronisés non conservés.')
+        require(d.get('profile')=='f3-free-space' and d.get('cleanup')=='retained' and m.get('sync_confirmed') is True and ('sync_confirmed' not in d or d['sync_confirmed'] is True) and type(d.get('f3write_exit')) is int and d.get('f3write_exit')==0, 'Fichiers F3 synchronisés non conservés.')
         require(d.get('temporary_file')==m.get('directory') and d.get('files')==m.get('count'), 'Inventaire F3 contradictoire.')
         free=uint(d.get('free_before_bytes'),1); tol=uint(d.get('coverage_tolerance_bytes')); remaining=uint(d.get('free_after_write_bytes'))
         require(size<=free and free-size<=tol and remaining<=tol and size*100>=free*99, 'Couverture initiale F3 insuffisante.')
@@ -512,7 +512,7 @@ def self_test(h, raw, f3, benchmark):
         def test_f3_deleted_not_reusable(self):
             with self.assertRaises(ValueError): reference(self.f3_record(cleanup='deleted'),h)
         def test_f3_no_sync_or_coverage(self):
-            for change in (dict(reconnect_manifest={}),dict(free_before_bytes=1024**3),dict(f3write_exit=1)):
+            for change in (dict(reconnect_manifest={}),dict(free_before_bytes=1024**3),dict(f3write_exit=1),dict(sync_confirmed=False)):
                 with self.assertRaises(ValueError): reference(self.f3_record(**change),h)
         def test_reference_path_and_counts(self):
             for change in (dict(directory='../x'),dict(count=0),dict(last_bytes=513),dict(volume_bytes=1),dict(filesystem='ext4')):

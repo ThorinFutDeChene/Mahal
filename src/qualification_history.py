@@ -164,6 +164,34 @@ def engine_observations(row, state):
     row['boot_status'] = 'non testé par Mahal'
 
 
+def f3_archive_evidence(data, total):
+    """Reparse the original F3 counters for every profile, not only cold F3."""
+    try:
+        values = load_reconnect().parse_f3_counters(data.get('f3read_output_tail'), total)
+    except (ValueError, TypeError, RuntimeError, KeyError, OverflowError):
+        return None, False
+    exact = all(type(data.get(k)) is int and data[k] == v for k,v in values.items())
+    # Before DEV14 this boolean was set only after synchronize() returned.
+    # False meant the cache hint was unavailable, not that fsync failed.
+    sync = (data.get('sync_confirmed') is True if 'sync_confirmed' in data
+            else type(data.get('cache_drop_requested')) is bool)
+    valid = (exact and sync and data.get('profile') == 'f3-free-space' and
+             type(data.get('f3write_exit')) is int and data['f3write_exit'] == 0 and
+             type(data.get('f3read_exit')) is int and data['f3read_exit'] == 0 and
+             data.get('verdict') == 'no_anomaly_in_tested_space' and not data.get('error'))
+    return values, valid
+
+
+def raw_archive_evidence(data, total):
+    sector = data.get('sector_bytes')
+    return (type(total) is int and total > 0 and type(sector) is int and
+            sector in (512,4096) and total % sector == 0 and
+            type(data.get('ok_bytes')) is int and data['ok_bytes'] == total and
+            type(data.get('mismatched_sectors')) is int and data['mismatched_sectors'] == 0 and
+            data.get('profile') == 'raw-full' and data.get('verdict') == 'no_anomaly' and
+            not data.get('error'))
+
+
 def test_observations(row, data, kind):
     row['scope'] = ('disque entier annoncé' if kind == 'integrite-bloc' else
                     'espace libre du volume' if kind == 'integrite-f3' else 'fichiers temporaires du benchmark')
@@ -187,22 +215,29 @@ def test_observations(row, data, kind):
     row['read_mib_s'] = number(obj(data.get('read')).get('mib_s'))
     row['coverage_fraction'] = number(data.get('coverage_fraction'))
     integrity = data.get('integrity')
-    if integrity is False or (row['lost_bytes'] or 0) > 0 or data.get('verdict') == 'corruption_detected':
+    f3_values, f3_valid = (f3_archive_evidence(data, row['expected_bytes']) if kind=='integrite-f3' else (None,False))
+    if f3_values is not None:
+        row['f3_reparsed_counters'] = f3_values
+    if f3_values is not None and f3_values['lost_bytes'] > 0:
+        # Never turn a valid loss counter into a positive observation even if
+        # the outer archive says zero losses or reports success.
+        observation(row, 'qualification', 'negative', 'Pertes signalées dans les compteurs F3 originaux ; verdict ou compteurs archivés éventuellement contradictoires.')
+    elif integrity is False or (row['lost_bytes'] or 0) > 0 or data.get('verdict') == 'corruption_detected':
         observation(row, 'qualification', 'negative', 'Divergence ou perte de données détectée sur le périmètre testé.')
     elif integrity is True and row['status'] == 'success' and data.get('status') == 'success':
         full = kind not in ('integrite-f3','integrite-bloc') or (
             row['expected_bytes'] is not None and row['expected_bytes'] > 0 and
             row['tested_bytes'] == row['expected_bytes'] == row['written_bytes'] and row['lost_bytes'] == 0)
         if kind == 'integrite-bloc':
-            full = full and data.get('sync_ok') is True and row['expected_bytes'] == row['identity']['capacity_bytes']
+            full = full and data.get('sync_ok') is True and row['expected_bytes'] == row['identity']['capacity_bytes'] and raw_archive_evidence(data,row['expected_bytes'])
         elif kind == 'integrite-f3':
             free, tolerance, remaining = (integer(data.get(k)) for k in ('free_before_bytes','coverage_tolerance_bytes','free_after_write_bytes'))
-            full = (full and free is not None and free > 0 and tolerance is not None and remaining is not None and
+            full = (full and f3_valid and free is not None and free > 0 and tolerance is not None and remaining is not None and
                     row['expected_bytes'] <= free and free-row['expected_bytes'] <= tolerance and remaining <= tolerance and
                     row['expected_bytes']*100 >= free*99)
             if data.get('protocol')=='f3-cold-v1':
                 t=obj(data.get('cold_transition'))
-                full=full and t.get('unmounted') is True and t.get('flush_confirmed') is True and t.get('mounted_ro') is True and type(t.get('fsck_exit')) is int and t['fsck_exit']==0 and isinstance(t.get('initial_mount'),str) and isinstance(t.get('final_mount'),str) and t['initial_mount']!=t['final_mount'] and data.get('f3read_exit')==0
+                full=full and t.get('ok') is True and t.get('unmounted') is True and t.get('flush_confirmed') is True and t.get('mounted_ro') is True and type(t.get('fsck_exit')) is int and t['fsck_exit']==0 and isinstance(t.get('initial_mount'),str) and isinstance(t.get('final_mount'),str) and bool(t['initial_mount']) and bool(t['final_mount']) and t['initial_mount']!=t['final_mount'] and obj(data.get('reconnect_manifest')).get('sync_confirmed') is True
                 try:
                     values=load_reconnect().parse_f3_counters(data.get('f3read_output_tail'),row['expected_bytes'])
                     full=full and all(data.get(k)==v for k,v in values.items())
@@ -988,14 +1023,48 @@ def self_test():
             r=normalize(self.benchmark(kind='integrite-bloc',profile='raw-full',verified_bytes=1,written_bytes=12,lost_bytes=0,sync_ok=True),'x')
             self.assertEqual(r['observations'][0]['outcome'],'warning')
         def test_raw_full_scope_not_capacity(self):
-            r=normalize(self.benchmark(kind='integrite-bloc',profile='raw-full',bytes=1024**3,verified_bytes=1024**3,written_bytes=1024**3,lost_bytes=0,sync_ok=True),'x')
+            r=normalize(self.benchmark(kind='integrite-bloc',profile='raw-full',bytes=1024**3,verified_bytes=1024**3,written_bytes=1024**3,lost_bytes=0,sync_ok=True,ok_bytes=1024**3,sector_bytes=512,mismatched_sectors=0,verdict='no_anomaly'),'x')
             self.assertEqual(r['observations'][0]['outcome'],'positive'); self.assertFalse(any(o['axis']=='capacity' for o in r['observations']))
         def test_f3_incomplete_coverage_not_positive(self):
             r=normalize(self.benchmark(kind='integrite-f3',profile='f3-free-space',bytes=512,verified_bytes=512,written_bytes=512,lost_bytes=0,free_before_bytes=1024,coverage_tolerance_bytes=16,free_after_write_bytes=512),'x')
             self.assertEqual(r['observations'][0]['outcome'],'warning')
         def test_f3_complete_coverage_positive_limited(self):
-            r=normalize(self.benchmark(kind='integrite-f3',profile='f3-free-space',bytes=1024,verified_bytes=1024,written_bytes=1024,lost_bytes=0,free_before_bytes=1024,coverage_tolerance_bytes=16,free_after_write_bytes=0),'x')
+            r=normalize(self.f3_evidence_fixture(),'x')
             self.assertEqual(r['observations'][0]['outcome'],'positive'); self.assertEqual(r['scope'],'espace libre du volume')
+        def f3_evidence_fixture(self, **kw):
+            output='\n'.join(f'{key}: test ({n} sectors)' for key,n in zip(('Data OK','Data LOST','Corrupted','Slightly changed','Overwritten'),(2,0,0,0,0)))+'\n'
+            data=dict(profile='f3-free-space',bytes=1024,verified_bytes=1024,written_bytes=1024,lost_bytes=0,ok_bytes=1024,corrupted_bytes=0,changed_bytes=0,overwritten_bytes=0,free_before_bytes=1024,coverage_tolerance_bytes=16,free_after_write_bytes=0,cache_drop_requested=False,f3write_exit=0,f3read_exit=0,verdict='no_anomaly_in_tested_space',f3read_output_tail=output)
+            data.update(kw)
+            return self.benchmark(kind='integrite-f3',**data)
+        def test_f3_no_original_counters_not_positive(self):
+            r=normalize(self.f3_evidence_fixture(f3read_output_tail=''),'x')
+            self.assertEqual(r['observations'][0]['outcome'],'warning')
+        def test_f3_original_loss_overrides_claimed_success(self):
+            output='Data OK: test (1 sectors)\nData LOST: test (1 sectors)\nCorrupted: test (1 sectors)\nSlightly changed: test (0 sectors)\nOverwritten: test (0 sectors)\n'
+            r=normalize(self.f3_evidence_fixture(f3read_output_tail=output),'x')
+            self.assertEqual(r['observations'][0]['outcome'],'negative')
+            self.assertEqual(r['f3_reparsed_counters']['lost_bytes'],512)
+        def test_f3_wrong_archived_counters_not_positive(self):
+            r=normalize(self.f3_evidence_fixture(ok_bytes=512),'x')
+            self.assertEqual(r['observations'][0]['outcome'],'warning')
+        def test_f3_nonzero_or_false_exit_not_positive(self):
+            for kw in (dict(f3read_exit=2),dict(f3write_exit=1),dict(f3read_exit=False)):
+                r=normalize(self.f3_evidence_fixture(**kw),'x')
+                self.assertEqual(r['observations'][0]['outcome'],'warning')
+        def test_f3_explicit_sync_failure_overrides_cache_hint(self):
+            r=normalize(self.f3_evidence_fixture(sync_confirmed=False,cache_drop_requested=True),'x')
+            self.assertEqual(r['observations'][0]['outcome'],'warning')
+        def test_f3_cold_requires_complete_transition(self):
+            t=dict(ok=True,unmounted=True,flush_confirmed=True,mounted_ro=True,fsck_exit=0,initial_mount='1',final_mount='2')
+            data=dict(protocol='f3-cold-v1',cold_transition=t,reconnect_manifest=dict(sync_confirmed=True),sync_confirmed=True)
+            good=normalize(self.f3_evidence_fixture(**data),'x')
+            self.assertTrue(any(o['axis']=='qualification' and o['outcome']=='positive' for o in good['observations']))
+            for bad in (dict(t,ok=False),dict(t,final_mount='1'),dict(t,mounted_ro=False)):
+                r=normalize(self.f3_evidence_fixture(**dict(data,cold_transition=bad)),'x')
+                self.assertFalse(any(o['axis']=='qualification' and o['outcome']=='positive' for o in r['observations']))
+        def test_raw_inconsistent_counters_not_positive(self):
+            r=normalize(self.benchmark(kind='integrite-bloc',profile='raw-full',bytes=1024**3,verified_bytes=1024**3,written_bytes=1024**3,lost_bytes=0,sync_ok=True,ok_bytes=1024**3-512,sector_bytes=512,mismatched_sectors=1,verdict='no_anomaly'),'x')
+            self.assertEqual(r['observations'][0]['outcome'],'warning')
         def test_raw_claim_smaller_than_capacity_not_positive(self):
             r=normalize(self.benchmark(kind='integrite-bloc',profile='raw-full',verified_bytes=12,written_bytes=12,lost_bytes=0,sync_ok=True),'x')
             self.assertEqual(r['observations'][0]['outcome'],'warning')

@@ -102,6 +102,21 @@ def process_token(pid):
         return None
 
 
+def interrupted_detail(record, status, message):
+    """Keep a durable F3 write checkpoint usable, but never invent a read result."""
+    previous = record.get('detail')
+    if not isinstance(previous,dict) or previous.get('protocol') != 'f3-cold-v1' or previous.get('profile') != 'f3-free-space':
+        return None
+    manifest = previous.get('reconnect_manifest')
+    if not isinstance(manifest,dict) or manifest.get('sync_confirmed') is not True:
+        return None
+    d = dict(previous, status=status, error=str(message), archive_interrupted=True)
+    lost = previous.get('lost_bytes')
+    if not (previous.get('integrity') is False or previous.get('verdict') == 'corruption_detected' or (type(lost) is int and lost>0)):
+        d.update(integrity=None,verdict='inconclusive')
+    return d
+
+
 class Operation:
     """One record with an append-only journal and atomic report snapshots."""
     def __init__(self, kind, model=None, iso=None, *, ident=None, started=None, root=None, index=None):
@@ -199,6 +214,8 @@ class Operation:
                 return self.report
             if not engine and record['status'] in TERMINAL and self.record.exists():
                 return self.report
+            if not engine and detail is None and status in TERMINAL - {'success'}:
+                detail = interrupted_detail(record,status,message)
             record.update(status=status, message=str(message), updated=now(), engine=engine)
             if source_updated is not None:
                 record['source_updated'] = source_updated
@@ -432,6 +449,23 @@ def self_test():
             op = self.op(); op.event('début')
             self.assertEqual(reconcile_user(self.root, self.index, alive=lambda pid: None), [])
             self.assertEqual(read_json(op.json)['status'], 'interrupted')
+        def test_f3_checkpoint_reconciles_after_gui_crash(self):
+            op=self.op('integrite-f3')
+            d=dict(protocol='f3-cold-v1',profile='f3-free-space',status='interrupted',integrity=None,verdict='inconclusive',bytes=512,written_bytes=512,reconnect_manifest=dict(sync_confirmed=True))
+            op.event('checkpoint',detail=d)
+            self.assertEqual(reconcile_user(self.root,self.index,alive=lambda pid:None),[])
+            r=read_json(op.json); self.assertEqual(r['status'],'interrupted'); self.assertEqual(r['detail']['status'],'interrupted'); self.assertTrue(r['detail']['archive_interrupted']); self.assertEqual(r['detail']['written_bytes'],512); self.assertIsNone(r['detail']['integrity'])
+        def test_f3_checkpoint_error_aligns_status_without_erasing_manifest(self):
+            op=self.op('integrite-f3')
+            d=dict(protocol='f3-cold-v1',profile='f3-free-space',status='interrupted',reconnect_manifest=dict(sync_confirmed=True),integrity=True,verdict='no_anomaly_in_tested_space')
+            op.event('checkpoint',detail=d); op.event('transport interrompu','error')
+            r=read_json(op.json); self.assertEqual(r['detail']['status'],'error'); self.assertTrue(r['detail']['reconnect_manifest']['sync_confirmed']); self.assertIsNone(r['detail']['integrity']); self.assertEqual(r['detail']['verdict'],'inconclusive')
+        def test_f3_checkpoint_keeps_negative_and_explicit_final_detail(self):
+            d=dict(protocol='f3-cold-v1',profile='f3-free-space',status='interrupted',reconnect_manifest=dict(sync_confirmed=True),integrity=False,lost_bytes=512,verdict='corruption_detected')
+            op=self.op('integrite-f3'); op.event('checkpoint',detail=d); op.event('arrêt','interrupted')
+            self.assertEqual(read_json(op.json)['detail']['lost_bytes'],512); self.assertFalse(read_json(op.json)['detail']['integrity'])
+            op=self.op('integrite-f3'); op.event('checkpoint',detail=d); final=dict(d,status='error',error='pertes'); op.event('pertes','error',final)
+            self.assertEqual(read_json(op.json)['detail'],final)
         def test_alive_not_interrupted(self):
             op = self.op(); op.event('début')
             reconcile_user(self.root, self.index)

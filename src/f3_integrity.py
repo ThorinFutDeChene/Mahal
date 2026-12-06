@@ -191,7 +191,7 @@ def run_tool(tool, tfd, count, check, emit, phase, total, lock_fd=None):
 
 def run(dfd, guard, cancelled, emit, *, fd_mount, lock_fd=None, retain=False, write_only=False):
     report = dict(profile='f3-free-space',status='error',integrity=None,
-                  verdict='inconclusive',bytes=0,cleanup='not-created',
+                  verdict='inconclusive',bytes=0,cleanup='not-created',sync_confirmed=False,
                   method='f3write + fsync ciblé + f3read ; sans reconnexion',
                   error=None,limitations=['Test de l’espace libre du volume, pas des secteurs hors système de fichiers.',
                       'Les caches internes du support ne sont pas invalidés par une reconnexion.',
@@ -251,6 +251,7 @@ def run(dfd, guard, cancelled, emit, *, fd_mount, lock_fd=None, retain=False, wr
         emit('sync',total,total,None,'F3 : synchronisation et demande de libération des caches.')
         sync_start=time.monotonic()
         report['cache_drop_requested']=synchronize(dfd,tfd,items,check)
+        report['sync_confirmed']=True
         report['sync_seconds']=time.monotonic()-sync_start
         check()
         before=signature(items)
@@ -411,6 +412,7 @@ def self_test():
             self.assertEqual(r['verified_bytes'],SIZE)
             self.assertEqual(r['coverage_fraction'],1)
             self.assertEqual(r['cleanup'],'deleted')
+            self.assertTrue(r['sync_confirmed'])
             self.assertEqual(self.calls,[F3_WRITE,F3_READ])
             self.assertEqual(os.listdir(self.fd),[])
         def test_retained_success_manifest(self):
@@ -501,6 +503,7 @@ def self_test():
             self.assertEqual(r['status'],'error')
             self.assertEqual(self.calls,[F3_WRITE])
             self.assertEqual(r['cleanup'],'retained')
+            self.assertFalse(r['sync_confirmed'])
         def test_unexpected_files_and_symlinks_refused(self):
             p=self.path/'1.h2w';p.symlink_to('/dev/null')
             with self.assertRaises(RuntimeError):inventory(self.fd)

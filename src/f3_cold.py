@@ -346,7 +346,10 @@ def cleanup_files(dfd,ref,f3,b,check,report,emit=lambda *args:None):
                 emit('write',report['removed_bytes'],ref['bytes'],None,'Suppression du fichier F3 '+filename)
             finally: os.close(fd)
         guard(); require(not os.listdir(tfd),'Fichier étranger apparu ; dossier conservé.')
-        os.fsync(tfd); os.rmdir(name,dir_fd=dfd); os.fsync(dfd)
+        os.fsync(tfd)
+        # fsync may block: revalidate again before removing the directory.
+        guard(); require(not os.listdir(tfd),'Fichier étranger apparu ; dossier conservé.')
+        os.rmdir(name,dir_fd=dfd); os.fsync(dfd)
         report.update(cleanup='deleted',status='success')
     except BaseException:
         # Best effort only on the same verified mount; no extra deletion.
@@ -483,6 +486,16 @@ def self_test(f3, benchmark, history):
                 if self.r['removed_files']: raise InterruptedError('stop')
             with self.assertRaises(InterruptedError): self.clean(stop)
             self.assertEqual(self.r['removed_files'],1); self.assertTrue((self.dir/'2.h2w').exists())
+        def test_cleanup_rechecks_directory_after_fsync(self):
+            self.file(); original=os.fsync; changed=False
+            def sync(fd):
+                nonlocal changed
+                original(fd)
+                if fd!=self.fd and self.r['removed_files']==1 and not changed:
+                    changed=True; self.dir.rename(self.root/'old'); self.dir.mkdir()
+            with patch.object(os,'fsync',side_effect=sync):
+                with self.assertRaises(RuntimeError): self.clean()
+            self.assertTrue(changed); self.assertTrue(self.dir.exists()); self.assertTrue((self.root/'old').exists()); self.assertNotEqual(self.r['status'],'success')
         def test_cleanup_mount_changed(self):
             self.file(); self.b.fd_mount.side_effect=lambda fd: {'id':'1' if fd==self.fd else '2'}
             with self.assertRaises(RuntimeError): self.clean()

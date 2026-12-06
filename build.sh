@@ -3,7 +3,7 @@ set -euo pipefail
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
 export LC_ALL=C.UTF-8
 umask 022
-version=2.0.0-rc4-dev13
+version=2.0.0-rc4-dev14
 # The internal Debian Version is 2.0.0~rc4~dev5. Avoid tilde in GitHub asset names.
 package="mahal_${version}_all.deb"
 for cmd in dpkg-deb python3 install gzip sha256sum; do
@@ -44,6 +44,7 @@ install -m 0644 packaging/copyright "$stage/usr/share/doc/mahal/copyright"
 install -m 0644 README.md "$stage/usr/share/doc/mahal/README.md"
 install -m 0644 CAHIER_DES_CHARGES.md "$stage/usr/share/doc/mahal/CAHIER_DES_CHARGES.md"
 install -m 0644 AUDIT_RC3.md "$stage/usr/share/doc/mahal/AUDIT_RC3.md"
+install -m 0644 AUDIT_RC4.md "$stage/usr/share/doc/mahal/AUDIT_RC4.md"
 gzip -n -9 -c CHANGELOG.md > "$stage/usr/share/doc/mahal/changelog.gz"
 # Record package payload checksums for dpkg --verify.
 (cd "$stage" && find opt usr -type f -print0 | sort -z | xargs -0 md5sum) > "$stage/DEBIAN/md5sums"
