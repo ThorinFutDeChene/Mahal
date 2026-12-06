@@ -370,3 +370,8 @@ Utiliser un volume FAT/exFAT déjà formaté, vide, sauvegardé et monté en éc
 ### Consolidation RC4-dev14
 
 Voir AUDIT_RC4.md pour la matrice de recette, les protections et les travaux restants. Les preuves de qualification F3 et brutes sont contrôlées plus strictement dans l'historique ; une ancienne archive insuffisante peut être non concluante sans être supprimée. Les manifestes F3 à froid interrompus restent disponibles si archivés et synchronisés ; aucun succès de lecture n'est présumé. Les tests physiques restent nécessaires.
+
+
+### Alimentation RC4-dev15
+
+Avertissement avant opération longue sans secteur confirmé. `mahal --power-status` affiche les mesures disponibles (source, charge, capacité pleine/de conception, estimation avant le seuil de 10 %). La protection historique sous 10 % est conservée et une réserve estimée à cinq minutes ou moins peut provoquer un arrêt anticipé sur trois relevés concordants. Les alertes et déclencheurs sont journalisés. Les mesures peuvent manquer ou être erronées ; aucun arrêt sur la seule usure ni sur secteur. Le secteur reste recommandé. Les limites et la recette sont détaillées dans les notes DEV15.

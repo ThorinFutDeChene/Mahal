@@ -316,7 +316,7 @@ def volume_label(src, files, iso):
     return label or fallback
 
 
-VERSION = '2.0.0-rc4-dev14'
+VERSION = '2.0.0-rc4-dev15'
 # Keep the original root-owned job store and global lock for RC1/RC2 compatibility.
 # Changing it would hide earlier checkpoints and permit concurrent legacy workers.
 BASE = Path('/var/lib/thorinux-cle-usb-v2')
@@ -343,28 +343,38 @@ class Cancelled(RuntimeError):
 
 
 BATTERY_STOP_PERCENT = 10
+BATTERY_WARNING_PERCENT = 20
+BATTERY_HEALTH_WARNING_PERCENT = 60
+BATTERY_RESERVE_SECONDS = 300
+BATTERY_WARNING_SECONDS = 900
+BATTERY_CONFIRM_SAMPLES = 3
 POWER_SUPPLY = Path('/sys/class/power_supply')
 
 
 def power_snapshot(root=None):
-    """Kernel system batteries only. Unknown readings never fabricate 0%.
+    """Only system batteries; unknown telemetry never fabricates zero charge.
 
-    Positive external online is authoritative; otherwise a known offline
-    source or discharging system battery indicates operation on battery.
-    Prefer combined energy, then charge; fall back to the lowest reported
-    capacity when packs cannot be aggregated in common units.
+    Keep DEV14 source/charge policy. Derive time to the protective charge
+    threshold only from consistent kernel energy/power or charge/current
+    pairs. A rate is a snapshot, not a promise of remaining runtime.
     """
     root = POWER_SUPPLY if root is None else Path(root)
     def read(path, name):
         return optional_text(path / name)
-    def number(path, name):
+    def number(path, name, signed=False):
         try:
             value = int(read(path, name))
-            return value if value >= 0 else None
+            if signed:
+                value = abs(value)
+            return value if 0 <= value < 2**53 else None
         except (ValueError, TypeError):
             return None
     result = dict(source='unknown', percent=None, method=None, batteries=[],
-                  threshold_percent=BATTERY_STOP_PERCENT)
+                  threshold_percent=BATTERY_STOP_PERCENT,
+                  warning_percent=BATTERY_WARNING_PERCENT,
+                  reserve_limit_seconds=BATTERY_RESERVE_SECONDS,
+                  seconds_to_stop=None, estimate_method=None,
+                  health_percent=None, health_complete=False)
     try:
         supplies = sorted(root.iterdir())
     except OSError:
@@ -378,20 +388,41 @@ def power_snapshot(root=None):
         if kind == 'Battery':
             if read(path, 'present') == '0':
                 continue
-            # Some wireless peripherals expose a Battery with no scope.
             if scope != 'System' and path.name.lower().startswith(('hid-', 'hid_', 'bluez', 'ps-controller')):
                 continue
             cap = number(path, 'capacity')
             cap = cap if cap is not None and cap <= 100 else None
             packs.append(dict(name=path.name, status=read(path, 'status'), capacity=cap,
                               energy_now=number(path, 'energy_now'), energy_full=number(path, 'energy_full'),
-                              charge_now=number(path, 'charge_now'), charge_full=number(path, 'charge_full')))
+                              energy_full_design=number(path, 'energy_full_design'),
+                              power_now=number(path, 'power_now', signed=True),
+                              charge_now=number(path, 'charge_now'), charge_full=number(path, 'charge_full'),
+                              charge_full_design=number(path, 'charge_full_design'),
+                              current_now=number(path, 'current_now', signed=True)))
         elif kind in ('Mains', 'USB', 'USB_DCP', 'USB_CDP', 'USB_ACA', 'USB_C',
                       'USB_PD', 'USB_PD_DRP', 'USB_PD_PPS', 'Wireless', 'UPS', 'BrickID', 'Apple_Brick_ID'):
             online = read(path, 'online')
             if online in ('0','1'):
                 external.append(online == '1')
-    result['batteries'] = [dict(name=b['name'], status=b['status'], percent=b['capacity']) for b in packs]
+    health = []
+    for b in packs:
+        item = dict(name=b['name'], status=b['status'], percent=b['capacity'],
+                    energy_now_uwh=b['energy_now'], energy_full_uwh=b['energy_full'],
+                    energy_full_design_uwh=b['energy_full_design'], power_now_uw=b['power_now'],
+                    charge_now_uah=b['charge_now'], charge_full_uah=b['charge_full'],
+                    charge_full_design_uah=b['charge_full_design'], current_now_ua=b['current_now'],
+                    health_percent=None, health_method=None)
+        for prefix in ('energy','charge'):
+            full, design = b[prefix+'_full'], b[prefix+'_full_design']
+            if full is not None and full > 0 and design is not None and design > 0:
+                item['health_percent'] = 100 * full / design
+                item['health_method'] = prefix
+                health.append(item['health_percent'])
+                break
+        result['batteries'].append(item)
+    if health:
+        result['health_percent'] = min(health)
+        result['health_complete'] = len(health) == len(packs)
     if packs:
         for prefix in ('energy','charge'):
             if all(b[prefix+'_full'] is not None and b[prefix+'_full'] > 0 and
@@ -412,6 +443,22 @@ def power_snapshot(root=None):
         result['source'] = 'ac' if not external else 'unknown'
     elif external or any(b['status'] == 'Discharging' for b in packs):
         result['source'] = 'battery'
+    # No assumption that an inactive second pack will discharge next. Estimate
+    # only when every present pack provides consistent, same-unit telemetry and
+    # reports Discharging. A capacity-only reading still protects below 10%.
+    prefix = result['method']
+    if result['source'] == 'battery' and prefix in ('energy','charge') and packs:
+        rate_key = 'power_now' if prefix == 'energy' else 'current_now'
+        if all(b['status'] == 'Discharging' and b[rate_key] is not None and b[rate_key] > 0 and
+               (b['capacity'] is None or abs(b['capacity'] - 100*b[prefix+'_now']/b[prefix+'_full']) <= 5)
+               for b in packs):
+            full = sum(b[prefix+'_full'] for b in packs)
+            remaining = sum(b[prefix+'_now'] for b in packs)
+            # integer arithmetic until the final division, in seconds.
+            seconds = 36 * max(0, 100*remaining - BATTERY_STOP_PERCENT*full) / sum(b[rate_key] for b in packs)
+            if 0 <= seconds <= 7*24*3600:
+                result['seconds_to_stop'] = seconds
+                result['estimate_method'] = prefix + '/' + ('power' if prefix == 'energy' else 'current')
     return result
 
 
@@ -419,11 +466,90 @@ def battery_low(power):
     return power.get('source') == 'battery' and power.get('percent') is not None and power['percent'] < BATTERY_STOP_PERCENT
 
 
+def reserve_seconds(power):
+    seconds = power.get('seconds_to_stop')
+    if (power.get('source') == 'battery' and power.get('estimate_method') in ('energy/power','charge/current')
+            and type(seconds) in (float,int) and 0 <= seconds <= 7*24*3600):
+        return seconds
+    return None
+
+
+def battery_risks(power):
+    if power.get('source') == 'unknown':
+        return ('source_unknown',)
+    if power.get('source') != 'battery':
+        return ()
+    risks = []
+    percent = power.get('percent')
+    if percent is None:
+        risks.append('charge_unknown')
+    elif percent <= BATTERY_WARNING_PERCENT:
+        risks.append('low_charge')
+    health = power.get('health_percent')
+    if health is not None and health <= BATTERY_HEALTH_WARNING_PERCENT:
+        risks.append('worn_battery')
+    seconds = reserve_seconds(power)
+    if seconds is None:
+        risks.append('estimate_unknown')
+    elif seconds <= BATTERY_WARNING_SECONDS:
+        risks.append('short_reserve')
+    return tuple(risks)
+
+
 def power_text(power):
     source = {'ac':'secteur', 'battery':'batterie', 'no-battery':'aucune batterie détectée',
               'unknown':'alimentation indéterminée'}.get(power.get('source'),'alimentation indéterminée')
     percent = power.get('percent')
-    return 'Alimentation : ' + source + (f' — {percent:.1f} %' if percent is not None else '')
+    text = 'Alimentation : ' + source + (f' — {percent:.1f} %' if percent is not None else '')
+    health = power.get('health_percent')
+    if health is not None:
+        text += f' | capacité pleine/design min. : {health:.0f} %' + ('' if power.get('health_complete') else ' (partielle)')
+    seconds = reserve_seconds(power)
+    if seconds is not None:
+        text += f' | avant seuil 10 % : ~{seconds/60:.1f} min (estimation instantanée)'
+    elif power.get('source') == 'battery':
+        text += ' | autonomie avant seuil non estimable'
+    return text
+
+
+def power_warning(power):
+    risks = battery_risks(power)
+    labels = {'source_unknown':'alimentation non confirmée', 'charge_unknown':'charge inconnue',
+              'low_charge':f'charge à {BATTERY_WARNING_PERCENT} % ou moins',
+              'worn_battery':'capacité pleine nettement réduite', 'estimate_unknown':'autonomie non estimable',
+              'short_reserve':'réserve estimée courte avant le seuil de protection'}
+    if power.get('source') not in ('battery','unknown'):
+        return ''
+    return ('Secteur recommandé avant une opération longue.' + (' ' + '; '.join(labels[r] for r in risks) + '.' if risks else '') +
+            ' Une estimation ne garantit pas la durée restante ; une coupure brutale reste possible.')
+
+
+def battery_stop_reason(reading):
+    if reading.get('stop_reason') == 'estimated_reserve':
+        return f'Arrêt préventif : réserve estimée avant 10 % inférieure ou égale à {BATTERY_RESERVE_SECONDS//60} min, confirmée par {BATTERY_CONFIRM_SAMPLES} relevés.'
+    return 'Arrêt préventif sous 10 %, hors secteur.'
+
+
+def confirm_power(parent):
+    """User-session confirmation, not a privileged authorisation."""
+    from gi.repository import Gtk
+    reading = power_snapshot()
+    if battery_low(reading):
+        d = Gtk.MessageDialog(transient_for=parent,modal=True,message_type=Gtk.MessageType.WARNING,
+                              buttons=Gtk.ButtonsType.OK,text='Batterie critique : lancement refusé')
+        d.format_secondary_text(power_text(reading)+'\nBranche le secteur avant de poursuivre.')
+        try: d.run()
+        finally: d.destroy()
+        return False
+    warning = power_warning(reading)
+    if not warning:
+        return True
+    d = Gtk.MessageDialog(transient_for=parent,modal=True,message_type=Gtk.MessageType.WARNING,
+                          buttons=Gtk.ButtonsType.OK_CANCEL,text='Confirmer le lancement sans secteur confirmé ?')
+    d.format_secondary_text(power_text(reading)+'\n'+warning)
+    d.set_default_response(Gtk.ResponseType.CANCEL)
+    try: return d.run()==Gtk.ResponseType.OK
+    finally: d.destroy()
 
 
 def require_safe_power():
@@ -434,30 +560,85 @@ def require_safe_power():
 
 
 class BatteryMonitor:
-    def __init__(self, sample=None, clock=None):
+    def __init__(self, sample=None, clock=None, on_event=None):
         self.sample = sample or power_snapshot
         self.clock = clock or time.monotonic
+        self.on_event = on_event
         self.last = None
         self.reading = None
         self.triggered = None
+        self.risk_key = None
+        self.risk_last = None
+        self.risk_count = 0
+        self.event_key = None
+        self.events = []
+        self.event_count = 0
+        self.event_error = None
+
+    def audit(self):
+        return dict(power_events=list(self.events), power_event_count=self.event_count,
+                    power_last=self.reading, power_event_error=self.event_error)
 
     def poll(self, force=False):
         # Latch the stop, even if AC comes back while a safe stop is underway.
         if self.triggered is not None:
             return self.triggered
         now = self.clock()
-        if force or self.last is None or now - self.last >= 1:
-            self.last = now
-            self.reading = self.sample()
-            if battery_low(self.reading):
-                self.triggered = dict(self.reading, detected_at=time.time())
+        if not (force or self.last is None or now - self.last >= 1):
+            return None
+        self.last = now
+        previous = self.reading
+        self.reading = dict(self.sample())
+        power = self.reading
+        stop_reason = None
+        if battery_low(power):
+            stop_reason = 'charge_threshold'
+        seconds = reserve_seconds(power)
+        percent = power.get('percent')
+        if (seconds is not None and seconds <= BATTERY_RESERVE_SECONDS and
+                type(percent) in (int,float) and BATTERY_STOP_PERCENT <= percent <= 100):
+            key = (power.get('estimate_method'), tuple(b.get('name') for b in power.get('batteries',[])))
+            if self.risk_key != key or self.risk_last is None or not 0 <= now-self.risk_last <= 5:
+                self.risk_key, self.risk_count, self.risk_last = key, 1, now
+            elif now-self.risk_last >= 1:
+                self.risk_count += 1
+                self.risk_last = now
+            if self.risk_count >= BATTERY_CONFIRM_SAMPLES and stop_reason is None:
+                stop_reason = 'estimated_reserve'
+        else:
+            self.risk_key, self.risk_last, self.risk_count = None, None, 0
+        if stop_reason:
+            self.triggered = dict(power, detected_at=time.time(), stop_reason=stop_reason,
+                                  reserve_confirmations=self.risk_count)
+        risks = battery_risks(power)
+        key = (power.get('source'), risks, stop_reason)
+        if key != self.event_key:
+            self.event_key = key
+            unplugged = bool(previous and previous.get('source')=='ac' and power.get('source')=='battery')
+            message = ('Secteur débranché. ' if unplugged else '') + power_text(power)
+            if stop_reason:
+                message += ' — ' + battery_stop_reason(self.triggered)
+            elif power_warning(power):
+                message += ' — ' + power_warning(power)
+            event = dict(at=time.time(), kind='stop' if stop_reason else 'unplugged' if unplugged else 'sample-change',
+                         source=power.get('source'), risks=list(risks), reading=power,
+                         stop_reason=stop_reason, message=message)
+            self.event_count += 1
+            self.events.append(event)
+            self.events = self.events[-64:]
+            if self.on_event is not None:
+                try:
+                    self.on_event(event)
+                except Exception as exc:
+                    # A failed warning must never suppress a latched safety stop.
+                    self.event_error = str(exc)[:500] or type(exc).__name__
         return self.triggered
 
 
 class BatteryStop(RuntimeError):
     def __init__(self, reading):
         self.reading = reading
-        super().__init__('Batterie critique : arrêt préventif sous 10 %, hors secteur.')
+        super().__init__('Batterie critique : ' + battery_stop_reason(reading))
 
 
 class CapacityInsufficient(RuntimeError):
@@ -1035,10 +1216,20 @@ def task_summary(state):
                   'Finalisation propre : ' + ('Confirmée' if cancellation.get('clean') is True else
                                              'Non confirmée' if cancellation.get('clean') is False else 'En cours'),
                   'Éventuels fichiers partiels et point de reprise conservés ; la création n’est pas déclarée réussie.']
+    power_events = state.get('power_events') or []
+    if power_events:
+        lines += ['', 'ALIMENTATION — SURVEILLANCE PRÉVENTIVE',
+                  'Événements : ' + str(state.get('power_event_count',len(power_events))),
+                  'Dernier relevé : ' + power_text(state.get('power_last') or {}),
+                  'Estimation instantanée, non garantie ; le seuil historique sous 10 % reste actif.']
+        if state.get('power_event_error'):
+            lines.append('Journalisation partielle : ' + val(state['power_event_error']))
+        for event in power_events:
+            lines.append(date(event.get('at')) + ' — ' + str(event.get('message') or ''))
     battery_stop = state.get('battery_stop')
     if battery_stop:
         lines += ['', 'ARRÊT PRÉVENTIF BATTERIE', power_text(battery_stop),
-                  'Seuil : moins de 10 % hors secteur.',
+                  'Déclencheur : ' + battery_stop_reason(battery_stop),
                   'Détection : ' + date(battery_stop.get('detected_at')),
                   'Synchronisation de la destination : ' + val(battery_stop.get('sync_message')),
                   'Durée de cette synchronisation : ' + duration(battery_stop.get('sync_seconds')),
@@ -1180,7 +1371,14 @@ class Reporter:
             self.state['prior_read_alert'] = dict(config['prior_read_alert'])
             self.state['write_inhibited'] = True
 
-    def emit(self, phase, percent, message, status='running', force=False, **metrics):
+    def power_event(self, event):
+        history = (self.state.get('power_events') or []) + [event]
+        self.emit(self.state['phase'], self.state['percent'], self.state['message'],
+                  status=self.state['status'], force=True, journal_message=event['message'],
+                  power_events=history[-64:], power_last=event['reading'],
+                  power_event_count=self.state.get('power_event_count',0)+1)
+
+    def emit(self, phase, percent, message, status='running', force=False, journal_message=None, **metrics):
         now = time.monotonic()
         if not force and now - self.last < 1:
             return
@@ -1197,7 +1395,7 @@ class Reporter:
         # Persistent log: phase changes, pauses and final result. Progress stays in state.json.
         event = (phase, status, message if force else None)
         if force or (self.last_log is None or self.last_log[:2] != event[:2]):
-            line = f'{time.strftime("%Y-%m-%d %H:%M:%S")} [{status}] {message}'
+            line = f'{time.strftime("%Y-%m-%d %H:%M:%S")} [{status}] {journal_message if journal_message is not None else message}'
             fd = os.open(self.job / 'operations.log', os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o640)
             with os.fdopen(fd, 'a', encoding='utf-8') as f:
                 os.fchown(f.fileno(), 0, self.gid)
@@ -3364,7 +3562,7 @@ def service_worker(job):
     report.begin_session(config)
     guard = Guard(job, report)
     guard.coordinated = bool(config.get('coordinated'))
-    guard.power_monitor = BatteryMonitor()
+    guard.power_monitor = BatteryMonitor(on_event=report.power_event)
     global stop_requested
 
     def terminate(*_):
@@ -3400,6 +3598,7 @@ def service_worker(job):
     except Exception as exc:
         status, message = 'error', str(exc)
     finally:
+        report.state.update(guard.power_monitor.audit())
         if report.metrics:
             if user_cancelled or battery_stop is not None:
                 report.metrics.mark_pause()  # a paused writer is now finalizing
@@ -5093,11 +5292,22 @@ def gui_main(abnormal, log_event):
 
     def invoke(args):
         nonlocal launching
-        if args[0] in ('--launch', '--recover', '--diagnose-file'):
-            manual_results.pop(None, None)
         if launching:
             return
         launching = True
+        if args[0] in ('--launch', '--recover', '--diagnose-file'):
+            try:
+                refresh()
+                if not confirm_power(window):
+                    launching = False
+                    refresh()
+                    return
+            except Exception as exc:
+                launching = False
+                refresh()
+                dialog('Alimentation indisponible', str(exc), Gtk.MessageType.WARNING)
+                return
+            manual_results.pop(None, None)
         refresh()
 
         def thread():
@@ -5679,7 +5889,9 @@ def gui_main(abnormal, log_event):
                 data['info'].set_text(f'{s["iso"]} — {s["disk"]}\nÉtat : {status} / service {u}\n{text}\nJournal : {job / "operations.log"}')
                 warning = capacity_problem_text(s)
                 if s.get('battery_stop'):
-                    warning += ('\n' if warning else '') + 'BATTERIE CRITIQUE — arrêt préventif. ' + power_text(s['battery_stop'])
+                    warning += ('\n' if warning else '') + 'BATTERIE CRITIQUE — ' + battery_stop_reason(s['battery_stop']) + ' ' + power_text(s['battery_stop'])
+                elif busy and power_warning(power):
+                    warning += ('\n' if warning else '') + power_warning(power)
                 data['capacity_label'].set_markup(bold(warning, '#b00020') if warning else '')
                 data['capacity_label'].set_visible(bool(warning))
                 removal = manual_results.get(job.name)
@@ -5703,7 +5915,7 @@ def gui_main(abnormal, log_event):
             mem.set_text(f'RAM disponible : {gib(m.get("MemAvailable", 0))} / {gib(m.get("MemTotal", 0))}  |  '
                          f'SWAP libre : {gib(m.get("SwapFree", 0))} / {gib(m.get("SwapTotal", 0))}\n'
                          f'PSI (full avg10) : {psi_text} — tâches actives : {task_count}/{MAX_PARALLEL}\n'
-                         + power_text(power) + (' — protection batterie active, branche le secteur.' if low_power else ''))
+                         + power_text(power) + (' — protection batterie active, branche le secteur.' if low_power else '\n'+power_warning(power) if power_warning(power) else ''))
             can_start = not low_power and task_count < MAX_PARALLEL and all_known and own_tasks and (not live or (psi is not None and psi < PSI_LIMIT and m.get('MemAvailable',0) >= MIN_RECOVER))
         except Exception as exc:
             error = str(exc)
@@ -5827,6 +6039,11 @@ def gui_main(abnormal, log_event):
         if not update_idle or battery_low(power_snapshot()):
             update_flow.decide(False)
             update_info.set_text('Mise à jour disponible ; terminer les tâches USB et vérifier l’alimentation avant installation.')
+            refresh()
+            return
+        if not confirm_power(window):
+            update_flow.decide(False)
+            update_info.set_text('Installation reportée : vérifier l’alimentation.')
             refresh()
             return
         if not update_flow.decide(True):
@@ -5967,7 +6184,7 @@ def gui_main(abnormal, log_event):
                            uuid=node.get('uuid'), partuuid=node.get('partuuid'))
             context = dict(support=support_metadata(disk), environment=dict(kernel=os.uname().release, machine=history_machine()),
                            mahal_version=VERSION, identity_basis='sélection initiale, résultat du worker non disponible')
-            request = load_benchmark().show_dialog(window, payload, str(Path(__file__).resolve()), reports, history_context=context)
+            request = load_benchmark().show_dialog(window, payload, str(Path(__file__).resolve()), reports, history_context=context, power_check=lambda parent: confirm_power(parent))
         except Exception as exc:
             dialog('Benchmark indisponible', str(exc), Gtk.MessageType.ERROR)
         finally:
@@ -6002,7 +6219,7 @@ def gui_main(abnormal, log_event):
             disk = current_disk(expected, user)
             context = dict(support=support_metadata(disk), environment=dict(kernel=os.uname().release, machine=history_machine()),
                            mahal_version=VERSION, identity_basis='sélection initiale, résultat du worker non disponible')
-            request = load_benchmark().show_dialog(window, payload, str(Path(__file__).resolve()), reports, raw=True, history_context=context)
+            request = load_benchmark().show_dialog(window, payload, str(Path(__file__).resolve()), reports, raw=True, history_context=context, power_check=lambda parent: confirm_power(parent))
         except Exception as exc:
             dialog('Contrôle intégral indisponible', str(exc), Gtk.MessageType.ERROR)
         finally:
@@ -7962,6 +8179,141 @@ def self_test():
             self.assertEqual(monitor.poll()['source'],'battery')
             self.assertEqual(sample.call_count,2)
 
+        def test_power_energy_estimate_and_health(self):
+            self.power_supply('AC',type='Mains',online=0)
+            self.power_supply('BAT0',type='Battery',status='Discharging',capacity=20,
+                              energy_full=40000000,energy_now=8000000,energy_full_design=80000000,power_now=20000000)
+            reading=power_snapshot()
+            self.assertEqual(reading['estimate_method'],'energy/power')
+            self.assertAlmostEqual(reading['seconds_to_stop'],720)
+            self.assertEqual(reading['health_percent'],50)
+            self.assertTrue(reading['health_complete'])
+            self.assertIn('low_charge',battery_risks(reading))
+            self.assertIn('worn_battery',battery_risks(reading))
+            self.assertIn('short_reserve',battery_risks(reading))
+            self.assertFalse(battery_low(reading))
+
+        def test_power_charge_estimate_signed_current(self):
+            self.power_supply('BAT0',type='Battery',status='Discharging',capacity=20,charge_full=4000000,
+                              charge_now=800000,charge_full_design=5000000,current_now=-4000000)
+            r=power_snapshot(); self.assertEqual(r['estimate_method'],'charge/current')
+            self.assertAlmostEqual(r['seconds_to_stop'],360)
+            self.assertEqual(r['health_percent'],80)
+
+        def test_power_multiple_discharge_same_units(self):
+            self.power_supply('BAT0',type='Battery',status='Discharging',energy_full=100,energy_now=20,power_now=100)
+            self.power_supply('BAT1',type='Battery',status='Discharging',energy_full=300,energy_now=60,power_now=300)
+            r=power_snapshot(); self.assertEqual(r['percent'],20)
+            self.assertAlmostEqual(r['seconds_to_stop'],360)
+
+        def test_power_inactive_pack_prevents_prediction(self):
+            self.power_supply('BAT0',type='Battery',status='Discharging',energy_full=100,energy_now=20,power_now=100)
+            self.power_supply('BAT1',type='Battery',status='Not charging',energy_full=100,energy_now=20,power_now=100)
+            self.assertIsNone(reserve_seconds(power_snapshot()))
+
+        def test_power_mixed_units_no_prediction(self):
+            self.power_supply('BAT0',type='Battery',status='Discharging',energy_full=100,energy_now=20,power_now=100,capacity=20)
+            self.power_supply('BAT1',type='Battery',status='Discharging',charge_full=100,charge_now=20,current_now=100,capacity=20)
+            r=power_snapshot(); self.assertEqual(r['percent'],20)
+            self.assertIsNone(reserve_seconds(r))
+
+        def test_power_inconsistent_capacity_no_prediction(self):
+            self.power_supply('BAT0',type='Battery',status='Discharging',energy_full=100,energy_now=20,power_now=100,capacity=80)
+            self.assertIsNone(reserve_seconds(power_snapshot()))
+
+        def test_power_zero_rate_and_unknown_no_prediction(self):
+            p=self.power_supply('BAT0',type='Battery',status='Discharging',energy_full=100,energy_now=20,power_now=0)
+            self.assertIsNone(reserve_seconds(power_snapshot()))
+            (p/'power_now').write_text('invalid')
+            self.assertIsNone(reserve_seconds(power_snapshot()))
+
+        def test_power_ac_never_predicts_stop(self):
+            self.power_supply('AC',type='Mains',online=1)
+            self.power_supply('BAT0',type='Battery',status='Discharging',energy_full=100,energy_now=1,power_now=100,energy_full_design=400)
+            r=power_snapshot(); self.assertEqual(r['source'],'ac')
+            self.assertIsNone(reserve_seconds(r)); self.assertFalse(battery_low(r)); self.assertEqual(power_warning(r),'')
+            monitor=BatteryMonitor(lambda:r,lambda:0)
+            self.assertIsNone(monitor.poll(force=True))
+
+        def test_power_warning_not_stop_on_age_or_unknown(self):
+            r=dict(source='battery',percent=19,health_percent=30)
+            self.assertIn('low_charge',battery_risks(r)); self.assertIn('worn_battery',battery_risks(r))
+            self.assertIn('estimate_unknown',battery_risks(r)); self.assertTrue(power_warning(r))
+            m=BatteryMonitor(lambda:r,lambda:0)
+            self.assertIsNone(m.poll(force=True))
+            self.assertTrue(power_warning(dict(source='unknown',percent=None)))
+            self.assertFalse(battery_low(dict(source='unknown',percent=1)))
+
+        def power_monitor_fixture(self):
+            clock=[0.0]; reading=dict(source='battery',percent=30,seconds_to_stop=240,estimate_method='energy/power',batteries=[dict(name='BAT0')]); events=[]
+            return clock,reading,events,BatteryMonitor(lambda:dict(reading),lambda:clock[0],events.append)
+
+        def test_power_prediction_three_spaced_samples_and_latch(self):
+            clock,r,events,m=self.power_monitor_fixture()
+            self.assertIsNone(m.poll()); clock[0]=1; self.assertIsNone(m.poll()); clock[0]=2
+            stop=m.poll(); self.assertEqual(stop['stop_reason'],'estimated_reserve'); self.assertEqual(stop['reserve_confirmations'],3)
+            self.assertEqual(events[-1]['kind'],'stop'); self.assertIn('5 min',battery_stop_reason(stop))
+            r['source']='ac'; clock[0]=3; self.assertEqual(m.poll(),stop)
+
+        def test_power_force_does_not_count_duplicate_time(self):
+            clock,r,events,m=self.power_monitor_fixture()
+            for i in range(10): self.assertIsNone(m.poll(force=True))
+            self.assertEqual(m.risk_count,1)
+            clock[0]=1; self.assertIsNone(m.poll(force=True)); clock[0]=2
+            self.assertEqual(m.poll(force=True)['stop_reason'],'estimated_reserve')
+
+        def test_power_prediction_resets_on_safe_sample_or_ac(self):
+            clock,r,events,m=self.power_monitor_fixture()
+            self.assertIsNone(m.poll()); clock[0]=1; r['seconds_to_stop']=901; self.assertIsNone(m.poll())
+            clock[0]=2; r['seconds_to_stop']=240; self.assertIsNone(m.poll()); clock[0]=3; r['source']='ac'; self.assertIsNone(m.poll())
+            clock[0]=4; r['source']='battery'; self.assertIsNone(m.poll()); clock[0]=5; self.assertIsNone(m.poll()); clock[0]=6
+            self.assertEqual(m.poll()['stop_reason'],'estimated_reserve')
+            self.assertTrue(any(e['kind']=='unplugged' for e in events))
+
+        def test_power_prediction_resets_after_gap_or_pack_change(self):
+            clock,r,events,m=self.power_monitor_fixture()
+            self.assertIsNone(m.poll()); clock[0]=10; self.assertIsNone(m.poll()); clock[0]=11; self.assertIsNone(m.poll())
+            r['batteries']=[dict(name='BAT1')]; clock[0]=12; self.assertIsNone(m.poll()); clock[0]=13; self.assertIsNone(m.poll()); clock[0]=14
+            self.assertEqual(m.poll()['stop_reason'],'estimated_reserve')
+
+        def test_power_hard_threshold_ignores_missing_or_long_estimate(self):
+            for r in (dict(source='battery',percent=9),dict(source='battery',percent=9,seconds_to_stop=50000,estimate_method='energy/power')):
+                m=BatteryMonitor(lambda:r,lambda:0)
+                self.assertEqual(m.poll()['stop_reason'],'charge_threshold')
+
+        def test_power_unplugged_warns_even_when_charge_high(self):
+            clock,r,events,m=self.power_monitor_fixture(); r.update(source='ac',percent=95,seconds_to_stop=None)
+            self.assertIsNone(m.poll()); r['source']='battery'; clock[0]=1; self.assertIsNone(m.poll())
+            self.assertEqual(events[-1]['kind'],'unplugged'); self.assertIn('Secteur',events[-1]['message'])
+            clock[0]=2; self.assertIsNone(m.poll()); self.assertEqual(len(events),2)
+            self.assertEqual(m.audit()['power_event_count'],2)
+
+        def test_power_event_failure_never_suppresses_stop(self):
+            def broken(_): raise OSError('journal indisponible')
+            m=BatteryMonitor(lambda:dict(source='battery',percent=9),lambda:0,on_event=broken)
+            self.assertEqual(m.poll()['stop_reason'],'charge_threshold')
+            self.assertIn('journal indisponible',m.audit()['power_event_error'])
+
+        def test_power_event_history_bounded(self):
+            clock,r,events,m=self.power_monitor_fixture(); r.update(percent=90,seconds_to_stop=None)
+            for i in range(80):
+                clock[0]=i; r['source']='battery' if i%2 else 'ac'; self.assertIsNone(m.poll())
+            self.assertEqual(m.audit()['power_event_count'],80)
+            self.assertEqual(len(m.audit()['power_events']),64)
+
+        def test_power_no_estimate_from_bad_method_or_nonfinite(self):
+            for change in (dict(estimate_method='other'),dict(seconds_to_stop=float('inf')),dict(seconds_to_stop=float('nan')),dict(seconds_to_stop=True),dict(seconds_to_stop=-1)):
+                r=dict(source='battery',percent=30,estimate_method='energy/power',seconds_to_stop=10)
+                r.update(change); self.assertIsNone(reserve_seconds(r))
+
+        def test_power_event_preserves_phase_status_and_message(self):
+            fake=Mock(); fake.state=dict(phase=2,percent=47,status='paused',message='Pause mémoire')
+            notice=dict(message='Secteur débranché.',reading=dict(source='battery',percent=19))
+            Reporter.power_event(fake,notice)
+            fake.emit.assert_called_once_with(2,47,'Pause mémoire',status='paused',force=True,
+                journal_message=notice['message'],power_events=[notice],power_last=notice['reading'],power_event_count=1)
+            self.assertEqual(fake.state['status'],'paused')
+
         def test_battery_each_worker_protected_including_memory_pause(self):
             for name in ('first','second'):
                 job=self.root/name; job.mkdir()
@@ -9029,7 +9381,8 @@ if __name__ == '__main__':
             rows, errors = load_comparison().load_history(load_reports().documents_root(),legacy)
             print(json.dumps(dict(schema=1, rows=rows, errors=errors), ensure_ascii=False, indent=2, allow_nan=False))
         elif sys.argv[1:] == ['--power-status']:
-            print(json.dumps(power_snapshot(), ensure_ascii=False, indent=2))
+            reading = power_snapshot()
+            print(json.dumps(dict(reading, risks=list(battery_risks(reading)), warning=power_warning(reading)), ensure_ascii=False, indent=2))
         elif sys.argv[1:] == ['--list-usb']:
             print(json.dumps(load_diagnostics().discover(), ensure_ascii=False, indent=2))
         elif len(sys.argv) == 3 and sys.argv[1] == '--diagnostic-json':

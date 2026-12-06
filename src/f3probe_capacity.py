@@ -228,7 +228,7 @@ def run(engine, expected, fd, lock_fd, emit):
            method='F3probe destructif, sans reset USB, descripteur bloc exclusif O_DIRECT dupliqué',
            limitations=list(LIMITS),error=None,returncode=None,raw_output='',output_complete=False,
            descriptor_bound=False,probe_started=False,sync_ok=None,package_version=None,tool_version=None)
-    monitor=engine.BatteryMonitor(); stop=False; battery=None; last_check=0.; began=time.monotonic()
+    monitor=engine.BatteryMonitor(on_event=lambda e: engine.load_benchmark().emit_json(dict(event='power',power=e))); stop=False; battery=None; last_check=0.; began=time.monotonic()
     def stop_signal(*_):
         nonlocal stop
         stop=True
@@ -298,6 +298,7 @@ def run(engine, expected, fd, lock_fd, emit):
             except Exception as exc:
                 r.update(sync_ok=False,status='error',error=(r['error'] or '')+' | Synchronisation ou identité finale non validée : '+str(exc))
             r['sync_seconds']=time.monotonic()-start
+        r.update(monitor.audit())
         if battery is not None: r['battery_stop']=battery
         if r.get('capacity_result') and r['sync_ok'] is True and not r['error']:
             verdict=r['capacity_result']['verdict']

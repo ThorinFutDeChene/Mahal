@@ -463,3 +463,8 @@ Les fonctions annoncées dans DEV17–DEV21 et RC4-dev1/dev2 sont des acquis log
 ### RC4 DEV14 — Audit de consolidation
 
 Voir AUDIT_RC4.md : contrôles de cohérence des compteurs F3/bruts, confirmation de synchronisation, conservation des manifestes interrompus et revalidation du nettoyage. R01–R28 restent soumis à recette ; les adaptations batterie/mémoire/synchronisation, les extensions F3 et l'export graphique restent ouverts. Aucune validation stable ou matérielle n'est présumée.
+
+
+### RC4 DEV15 — Anticipation batterie
+
+Avertissement 20 %, capacité pleine/de conception minimale connue 60 %, réserve estimée courte 15 min ; arrêt anticipé confirmé à cinq minutes du seuil de 10 % hors secteur. Pas de prédiction avec unités hétérogènes, batterie inactive ou mesures incohérentes. Confirmation avant opérations longues, journalisation des transitions et du motif d'arrêt, seuil critique historique conservé, reprise sans formatage si checkpoint valide. Les seuils restent fixes dans DEV15 ; réglages utilisateur, comparaison de la durée restante d'une tâche avec l'autonomie et recette réelle restent ouverts. Les appels noyau bloquants et les coupures instantanées ne peuvent être garantis. Pas de modification de la politique mémoire/sync ni d'arrêt brutal APT. Recette sur secteur/batterie et simulations sans coupure réelle ; R01–R28 restent distincts de la suite logicielle.

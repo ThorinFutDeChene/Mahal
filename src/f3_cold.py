@@ -178,7 +178,7 @@ def supervise(engine, uid, gid, request, lock_fd):
 
 
 def stop_monitor(engine, channel=None):
-    monitor=engine.BatteryMonitor(); state=dict(stop=False,battery=None)
+    monitor=engine.BatteryMonitor(on_event=lambda e: engine.load_benchmark().emit_json(dict(event='power',power=e))); state=dict(stop=False,battery=None,monitor=monitor)
     def stop(*_): state['stop']=True
     signal.signal(signal.SIGTERM,stop); signal.signal(signal.SIGINT,stop)
     def check(*, waiting=False):
@@ -267,6 +267,7 @@ def worker(engine,q,lock_fd,channel):
         if result.get('write_ready') is not True: return finish(b,report,state,started)
         report.update(status='interrupted',integrity=None,verdict='inconclusive',error='Écriture synchronisée ; lecture RO non encore réalisée.')
         ref=recheck.reference(dict(kind='integrite-f3',id=q['operation_id'],status=report['status'],detail=report),engine.load_qualification_history())
+        if state.get('monitor') is not None: report.update(state['monitor'].audit())
         b.emit_json(dict(event='checkpoint',report=report))
         transition_start=time.monotonic(); check(); selected(engine,q,user,mounted=True)
         emit('sync',report['bytes'],report['bytes'],None,'F3 : démontage normal du volume avant contrôle RO.')
@@ -308,6 +309,7 @@ def worker(engine,q,lock_fd,channel):
 
 
 def finish(b,report,state,started):
+    if state.get('monitor') is not None: report.update(state['monitor'].audit())
     if state.get('battery'):
         report['battery_stop']=state['battery']
         if report.get('status')=='cancelled': report['status']='interrupted'
@@ -412,7 +414,7 @@ def cleanup_dialog(parent,engine,reports,user):
     finally: d.destroy()
     if q is None: return
     if not h.show_selection_warning(parent,reports,q['reference']['support'],'benchmark',engine.user_dir(os.getuid())): return
-    request=engine.load_benchmark().show_dialog(parent,q,str(Path(engine.__file__).resolve()),reports,cleanup=True,history_context=dict(support=q['reference']['support'],environment=dict(kernel=os.uname().release,machine=engine.history_machine()),mahal_version=engine.VERSION))
+    request=engine.load_benchmark().show_dialog(parent,q,str(Path(engine.__file__).resolve()),reports,cleanup=True,power_check=engine.confirm_power,history_context=dict(support=q['reference']['support'],environment=dict(kernel=os.uname().release,machine=engine.history_machine()),mahal_version=engine.VERSION))
     return q['disk'] if request else None
 
 

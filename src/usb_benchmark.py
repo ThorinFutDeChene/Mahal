@@ -562,7 +562,8 @@ def apply_battery_stop(report, reading):
     report['battery_stop'] = reading
     if report['status'] == 'cancelled':
         report['status'] = 'interrupted'
-        report['error'] = ('Batterie critique : F3 arrêté sous 10 % hors secteur. Les fichiers F3 sont conservés ; relancer le test sur un volume vide, sur secteur.' if report.get('profile') == 'f3-free-space' else 'Batterie critique : benchmark arrêté sous 10 % hors secteur. Relancer le test sur secteur ; aucune reprise de benchmark.')
+        reason = ('réserve d’autonomie estimée insuffisante' if reading.get('stop_reason')=='estimated_reserve' else 'charge sous 10 % hors secteur')
+        report['error'] = ('Batterie critique : '+reason+'. Les fichiers F3 sont conservés ; utiliser le manifeste si exploitable, sinon relancer sur un volume vide et sauvegardé, sur secteur.' if report.get('profile') == 'f3-free-space' else 'Batterie critique : '+reason+'. Relancer le benchmark sur secteur ; aucune reprise de benchmark.')
 
 
 def emit_json(event):
@@ -592,7 +593,7 @@ def worker(engine, payload, selection, lock_fd=None):
     dfd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
     stop = False
     last = -1.0
-    power_monitor = engine.BatteryMonitor()
+    power_monitor = engine.BatteryMonitor(on_event=lambda e: emit_json(dict(event='power',power=e)))
     power_stop = None
 
     def on_signal(*_):
@@ -633,6 +634,7 @@ def worker(engine, payload, selection, lock_fd=None):
             report = (run_small_files(dfd, guard, cancelled, emit) if kind == "small-files"
                       else run_io(dfd, total, guard, cancelled, emit))
         apply_battery_stop(report, power_stop)
+        report.update(power_monitor.audit())
         f3_limits = report.get('limitations') if kind == 'f3-free-space' else None
         report.update(schema=2, profile=kind, mahal_version=engine.VERSION, boot_id=engine.boot_id(),
                       environment=dict(kernel=os.uname().release,machine=engine.history_machine()), timestamp=dt.datetime.now(dt.timezone.utc).isoformat(),
@@ -721,7 +723,7 @@ def summary(report):
     return '\n'.join(lines)
 
 
-def show_dialog(parent, payload, executable, reports, *, raw=False, history_context=None, cleanup=False):
+def show_dialog(parent, payload, executable, reports, *, raw=False, history_context=None, cleanup=False, power_check=None):
     require_user()
     import gi
     gi.require_version('Gtk', '3.0')
@@ -743,6 +745,9 @@ def show_dialog(parent, payload, executable, reports, *, raw=False, history_cont
     if cleanup: warning.set_text('Supprime uniquement les fichiers F3 du manifeste sélectionné, après contrôle complet. Aucun formatage. Une interruption peut laisser un nettoyage partiel. Le volume doit être remonté RW manuellement.')
     warning.set_line_wrap(True)
     area.pack_start(warning, False, False, 0)
+    power_info = Gtk.Label(label='', xalign=0)
+    power_info.set_line_wrap(True); power_info.set_selectable(True)
+    area.pack_start(power_info, False, False, 0)
     row = Gtk.Box(spacing=8)
     size = Gtk.ComboBoxText()
     for n in SIZES:
@@ -890,6 +895,9 @@ def show_dialog(parent, payload, executable, reports, *, raw=False, history_cont
             confirm.destroy()
             if not accepted:
                 return
+        if power_check is not None and not power_check(dialog):
+            return
+        power_info.set_text('')
         if selection=='f3-cold':
             payload.update(confirmation='F3FROID',boot_id=Path('/proc/sys/kernel/random/boot_id').read_text().strip())
         try:
@@ -945,6 +953,14 @@ def show_dialog(parent, payload, executable, reports, *, raw=False, history_cont
                                         journal_error = str(exc)
                                     last_record = now
                                     last_phase = data.get('phase')
+                            elif data.get('event') == 'power':
+                                power_event = data['power']
+                                GLib.idle_add(power_info.set_text, str(power_event['message']))
+                                progress_detail['power_events'] = (progress_detail.get('power_events',[]) + [power_event])[-64:]
+                                progress_detail['power_last'] = power_event['reading']
+                                progress_detail['power_event_count'] = progress_detail.get('power_event_count',0)+1
+                                try: operation.event(power_event['message'], detail=progress_detail)
+                                except Exception as exc: journal_error = str(exc)
                             elif data.get('event') == 'checkpoint' and selection=='f3-cold':
                                 progress_detail.update(data['report'])
                                 try: operation.event('Écriture F3 synchronisée ; manifeste enregistré, lecture RO en attente.',detail=progress_detail)

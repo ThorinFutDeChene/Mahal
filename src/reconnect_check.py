@@ -200,7 +200,7 @@ def f3_target(engine,req,user):
 def worker(engine,req,lock_fd,*,raw_fd=None):
     b=engine.load_benchmark(); b.require_user(); kind='raw-read' if raw_fd is not None else 'f3-read'; ref=request_check(engine,req,kind)
     expected=req['disk']; user=engine.pwd.getpwuid(os.getuid()).pw_name; raw=engine.load_raw_integrity()
-    fd=None; stop=False; power=engine.BatteryMonitor(); battery=None; last=0.; record=None
+    fd=None; stop=False; power=engine.BatteryMonitor(on_event=lambda e: b.emit_json(dict(event='power',power=e))); battery=None; last=0.; record=None
     def on_signal(*_):
         nonlocal stop
         stop=True
@@ -249,6 +249,7 @@ def worker(engine,req,lock_fd,*,raw_fd=None):
         r=raw_scan(raw_fd,ref,raw.pattern,check,emit) if raw_fd is not None else f3_scan(fd,ref,b.load_f3(),b,check,emit,lock_fd)
         r.update(profile=kind,schema=2,bytes=ref['bytes'],reference=ref,origin_report=ref['origin'],written_bytes=0,read_only=True,boot_id=engine.boot_id(),reconnection=proof,disk=expected,support=support,environment=dict(kernel=os.uname().release,machine=engine.history_machine()),mahal_version=engine.VERSION,timestamp=dt.datetime.now(dt.timezone.utc).isoformat())
         if kind=='f3-read': r['volume']=dict(filesystem=ref['filesystem'],uuid=ref['uuid'],partuuid=ref['partuuid'],capacity_bytes=ref['volume_bytes'])
+        r.update(power.audit())
         if battery: r['battery_stop']=battery
         b.emit_json(dict(event='result',report=r)); return 0 if r['status']=='success' else 1
     finally:
@@ -386,12 +387,14 @@ def show_dialog(parent,engine,reports,user):
     if req is None: return
     # Keep existing historical warnings visible even in a read-only operation.
     if not h.show_selection_warning(parent,reports,req['reference']['support'],'verify',engine.user_dir(os.getuid())): return
+    if not engine.confirm_power(parent): return
     kind=req['reference']['kind']; op=reports.Operation('relecture-brute' if kind=='raw-read' else 'relecture-f3',req['reference']['support']['model'])
     detail=dict(profile=kind,reference=req['reference'],origin_report=req['reference']['origin'],disk=req['disk'],support=req['reference']['support'],bytes=req['reference']['bytes'],written_bytes=0,read_only=True,environment=dict(kernel=os.uname().release,machine=engine.history_machine()),mahal_version=engine.VERSION)
     op.event('Relecture RO demandée après reconnexion déclarée.',detail=detail)
     p=Gtk.Dialog(title='Mahal — Relecture en cours',transient_for=parent,modal=True); p.set_default_size(780,450)
     cancel=p.add_button('Arrêter',1); close=p.add_button('Fermer',Gtk.ResponseType.CLOSE); close.set_sensitive(False)
     bar=Gtk.ProgressBar(show_text=True); p.get_content_area().pack_start(bar,False,False,8)
+    power_info=Gtk.Label(label='',xalign=0,wrap=True,selectable=True); p.get_content_area().pack_start(power_info,False,False,4)
     scroll=Gtk.ScrolledWindow(); view=Gtk.TextView(editable=False,cursor_visible=False,wrap_mode=Gtk.WrapMode.WORD_CHAR); scroll.add(view); p.get_content_area().pack_start(scroll,True,True,4)
     state=dict(proc=None,stop=False,busy=True); lock=threading.Lock()
     def stop():
@@ -427,6 +430,12 @@ def show_dialog(parent,engine,reports,user):
                                 try: op.event(str(e.get('message')),detail=dict(detail,progress=e))
                                 except Exception as exc: journal_error=str(exc)
                                 last=now
+                        elif e.get('event')=='power':
+                            notice=e['power']; GLib.idle_add(power_info.set_text,str(notice['message']))
+                            detail['power_events']=(detail.get('power_events',[])+[notice])[-64:]
+                            detail['power_last']=notice['reading']; detail['power_event_count']=detail.get('power_event_count',0)+1
+                            try: op.event(notice['message'],detail=detail)
+                            except Exception as exc: journal_error=str(exc)
                         elif e.get('event')=='result': result=e['report']
                     except (ValueError,TypeError,AttributeError,KeyError): tail=(tail+[line.decode('utf-8','replace')[:1000]])[-10:]
                 rc=proc.wait()

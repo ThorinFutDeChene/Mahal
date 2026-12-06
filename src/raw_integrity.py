@@ -183,7 +183,7 @@ def worker(engine, expected, fd):
     user=engine.pwd.getpwuid(os.getuid()).pw_name
     disk=check_target(engine,expected,user)
     usb=engine.load_diagnostics().usb_details(engine.load_diagnostics().block_sysfs(disk['kname']))
-    monitor=engine.BatteryMonitor()
+    monitor=engine.BatteryMonitor(on_event=lambda e: emit_json(dict(event='power',power=e)))
     stopped=False
     power_stop=None
     last_check=0.0
@@ -219,6 +219,7 @@ def worker(engine, expected, fd):
             last_emit=now
             last_phase=phase
     report=run(fd,total,sector,check,emit)
+    report.update(monitor.audit())
     if power_stop is not None:
         report['battery_stop']=power_stop
         if report['status']=='cancelled':
