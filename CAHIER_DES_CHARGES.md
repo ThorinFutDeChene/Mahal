@@ -468,3 +468,8 @@ Voir AUDIT_RC4.md : contrôles de cohérence des compteurs F3/bruts, confirmatio
 ### RC4 DEV15 — Anticipation batterie
 
 Avertissement 20 %, capacité pleine/de conception minimale connue 60 %, réserve estimée courte 15 min ; arrêt anticipé confirmé à cinq minutes du seuil de 10 % hors secteur. Pas de prédiction avec unités hétérogènes, batterie inactive ou mesures incohérentes. Confirmation avant opérations longues, journalisation des transitions et du motif d'arrêt, seuil critique historique conservé, reprise sans formatage si checkpoint valide. Les seuils restent fixes dans DEV15 ; réglages utilisateur, comparaison de la durée restante d'une tâche avec l'autonomie et recette réelle restent ouverts. Les appels noyau bloquants et les coupures instantanées ne peuvent être garantis. Pas de modification de la politique mémoire/sync ni d'arrêt brutal APT. Recette sur secteur/batterie et simulations sans coupure réelle ; R01–R28 restent distincts de la suite logicielle.
+
+
+### RC4 DEV16 — Politique de pression mémoire
+
+Protection immédiate si RAM disponible < 512 Mio ou non mesurable ; PSI mémoire full >= 10 % sur réserve réduite (20 % de RAM totale, bornée 2–4 Gio) pendant 6 s ; limitation de concurrence selon réserve et PSI corrélé ; reprise contrôlée 6 s puis parallélisme progressif. Fenêtre et unités PSI, Dirty/Writeback, SWAP et cgroup journalisés ; distinction I/O et mémoire sans causalité présumée. Batterie, annulation, priorité, checkpoints et synchronisation avant acquittement conservés. Aucune modification système globale. R08 simulé ; recette matérielle et comparaison de performances restent ouvertes. Prochaine DEV : instrumentation des synchronisations.

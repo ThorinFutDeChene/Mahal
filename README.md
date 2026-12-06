@@ -375,3 +375,8 @@ Voir AUDIT_RC4.md pour la matrice de recette, les protections et les travaux res
 ### Alimentation RC4-dev15
 
 Avertissement avant opération longue sans secteur confirmé. `mahal --power-status` affiche les mesures disponibles (source, charge, capacité pleine/de conception, estimation avant le seuil de 10 %). La protection historique sous 10 % est conservée et une réserve estimée à cinq minutes ou moins peut provoquer un arrêt anticipé sur trois relevés concordants. Les alertes et déclencheurs sont journalisés. Les mesures peuvent manquer ou être erronées ; aucun arrêt sur la seule usure ni sur secteur. Le secteur reste recommandé. Les limites et la recette sont détaillées dans les notes DEV15.
+
+
+### Pression mémoire RC4-dev16
+
+Mahal protège immédiatement les tâches sous 512 Mio de RAM disponible. Le PSI mémoire full avg10 est corrélé à la réserve disponible et à une durée minimale ; PSI mémoire élevé avec RAM suffisante : observation, pas de pause sur ce seul indicateur. Parallélisme limité, synchronisation avant acquittement, hystérésis et retour progressif. `mahal --memory-status` affiche un relevé instantané JSON ; les journaux distinguent PSI mémoire/I/O, Dirty/Writeback et SWAP. Les seuils restent fixes, la protection batterie et les synchronisations existantes sont conservées. Voir les notes DEV16.

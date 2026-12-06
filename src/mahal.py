@@ -316,7 +316,7 @@ def volume_label(src, files, iso):
     return label or fallback
 
 
-VERSION = '2.0.0-rc4-dev15'
+VERSION = '2.0.0-rc4-dev16'
 # Keep the original root-owned job store and global lock for RC1/RC2 compatibility.
 # Changing it would hide earlier checkpoints and permit concurrent legacy workers.
 BASE = Path('/var/lib/thorinux-cle-usb-v2')
@@ -649,24 +649,218 @@ class CapacityInsufficient(RuntimeError):
                            message=message)
 
 
+# PSI reports percentages of stalled wall-clock time, not percentages of RAM.
+MEMORY_POLICY_SCHEMA = 2
+MEMORY_PRESSURE_DWELL = 6.0
+MEMORY_LIMIT_DWELL = 4.0
+MEMORY_RECOVERY_DWELL = 6.0
+MEMORY_SAMPLE_MAX_GAP = 4.0
+
+
 def meminfo():
     fields = {}
-    for line in Path('/proc/meminfo').read_text().splitlines():
-        name, _, value = line.partition(':')
-        if name in ('MemTotal', 'MemAvailable', 'SwapTotal', 'SwapFree'):
-            fields[name] = int(value.split()[0]) * 1024
+    wanted = {'MemTotal', 'MemAvailable', 'SwapTotal', 'SwapFree', 'SwapCached',
+              'Dirty', 'Writeback', 'AnonPages', 'Cached', 'SReclaimable'}
+    try:
+        for line in Path('/proc/meminfo').read_text().splitlines():
+            name, _, value = line.partition(':')
+            if name in wanted:
+                parts = value.split()
+                if len(parts) == 2 and parts[1] == 'kB' and parts[0].isdigit():
+                    fields[name] = int(parts[0]) * 1024
+    except OSError:
+        pass
     return fields
 
 
-def memory_pressure():
-    """Global memory stall percentage over the last 10 seconds (PSI)."""
+def parse_psi(text):
+    """PSI averages are percentages; total is cumulative stall microseconds."""
+    result = {}
+    for line in text.splitlines():
+        parts = line.split()
+        if not parts or parts[0] not in ('some', 'full'):
+            continue
+        for token in parts[1:]:
+            key, sep, value = token.partition('=')
+            if not sep or key not in ('avg10', 'avg60', 'avg300', 'total'):
+                continue
+            try:
+                number = int(value) if key == 'total' else float(value)
+                if (key == 'total' and number >= 0) or (key != 'total' and 0 <= number <= 100):
+                    result[parts[0] + '_' + key] = number
+            except (ValueError, OverflowError):
+                continue
+    return result
+
+
+def psi_snapshot(resource):
+    if resource not in ('memory', 'io'):
+        raise ValueError('Ressource PSI non autorisée.')
     try:
-        for line in Path('/proc/pressure/memory').read_text().splitlines():
-            if line.startswith('full '):
-                return float(next(x.split('=', 1)[1] for x in line.split() if x.startswith('avg10=')))
-    except (OSError, ValueError, StopIteration):
+        return parse_psi((Path('/proc/pressure') / resource).read_text())
+    except OSError:
+        return {}
+
+
+def memory_pressure(snapshot=None):
+    """Global memory FULL stall percentage, last ten seconds (not SOME or I/O)."""
+    return (psi_snapshot('memory') if snapshot is None else snapshot).get('full_avg10')
+
+
+def swap_activity():
+    result = {}
+    try:
+        for line in Path('/proc/vmstat').read_text().splitlines():
+            parts = line.split()
+            if len(parts) == 2 and parts[0] in ('pswpin', 'pswpout') and parts[1].isdigit():
+                result[parts[0]] = int(parts[1])
+    except OSError:
         pass
-    return None
+    return result
+
+
+def memory_snapshot():
+    m = meminfo()
+    p = psi_snapshot('memory')
+    io = psi_snapshot('io')
+    return dict(schema=MEMORY_POLICY_SCHEMA, sampled_monotonic=time.monotonic(),
+                total_bytes=m.get('MemTotal'), available_bytes=m.get('MemAvailable'),
+                dirty_bytes=m.get('Dirty'), writeback_bytes=m.get('Writeback'),
+                swap_total_bytes=m.get('SwapTotal'), swap_free_bytes=m.get('SwapFree'),
+                swap_cached_bytes=m.get('SwapCached'), anon_bytes=m.get('AnonPages'),
+                cached_bytes=m.get('Cached'), reclaimable_bytes=m.get('SReclaimable'),
+                psi_full_avg10=memory_pressure(p), psi_some_avg10=p.get('some_avg10'),
+                psi_memory=p, psi_io=io, swap_pages=swap_activity(),
+                service_cgroup=current_cgroup_memory())
+
+
+def memory_bytes(value):
+    return value if type(value) is int and value >= 0 else None
+
+
+def memory_psi_value(value):
+    return value if type(value) in (float, int) and 0 <= value <= 100 else None
+
+
+def pressure_band(total):
+    # Relative reserve on large systems, capped to avoid pausing merely because
+    # a workstation owns lots of RAM. This is a policy, not an OOM predictor.
+    total = memory_bytes(total)
+    return max(PARALLEL_RECOVER, min(4 * 2**30, total // 5 if total else 0))
+
+
+def parallel_memory_ok(memory, psi):
+    available = memory_bytes(memory.get('MemAvailable'))
+    psi = memory_psi_value(psi)
+    return (available is not None and available >= MIN_RECOVER and psi is not None
+            and not (available < pressure_band(memory.get('MemTotal')) and psi >= PSI_LIMIT))
+
+
+def memory_policy(available, psi, previous, now=None, *, sample=None):
+    """One host-wide policy. Dwell timers use monotonic seconds, not check counts.
+
+    Global PSI alone is not evidence that free/reclaimable RAM is exhausted.
+    Low absolute headroom remains an immediate protection; PSI needs both a
+    bounded RAM reserve and a sustained signal. I/O PSI, dirty/writeback,
+    swap counters and soft cgroup throttling are explanatory, never a stand-alone
+    reason to suspend every worker. No kernel tuning is performed.
+    """
+    now = time.monotonic() if now is None else now
+    sample = sample or {}
+    available = memory_bytes(available)
+    psi = memory_psi_value(psi)
+    band = pressure_band(sample.get('total_bytes'))
+    # No stale dwell or recovery timers across a long gap, reboot, or upgrade.
+    last = previous.get('last_memory_sample')
+    fresh = (previous.get('memory_schema') == MEMORY_POLICY_SCHEMA and
+             type(last) in (float, int) and 0 <= now-last <= MEMORY_SAMPLE_MAX_GAP)
+    prior = (previous.get('level') if previous.get('memory_schema') == MEMORY_POLICY_SCHEMA
+             and type(last) in (float, int) and 0 <= now-last else 'normal')
+    def since(key):
+        value = previous.get(key) if fresh else None
+        return value if type(value) in (int, float) and 0 <= now-value else now
+    near = available is not None and available < band
+    severe_signal = near and psi is not None and psi >= PSI_LIMIT
+    limited_signal = near and psi is not None and psi >= 3.0
+    severe_since = since('severe_since') if severe_signal else None
+    limited_since = since('limited_since') if limited_signal else None
+    healthy_since = None
+    if available is None:
+        level, cause = 'critical', 'memory-unavailable'
+    elif available < MIN_MEMORY:
+        level, cause = 'critical', 'absolute-low'
+    elif severe_signal and now-severe_since >= MEMORY_PRESSURE_DWELL:
+        level, cause = 'critical', 'sustained-psi-low-reserve'
+    elif prior == 'critical':
+        # Do not release the critical latch until the recovery condition holds.
+        if available < MIN_RECOVER or (near and psi is not None and psi > PSI_RECOVER):
+            level, cause = 'critical', 'critical-hysteresis'
+        else:
+            healthy_since = since('healthy_since')
+            if now-healthy_since < MEMORY_RECOVERY_DWELL:
+                level, cause = 'critical', 'critical-recovery-dwell'
+            else:
+                # Give one worker priority after recovery, then restore both.
+                level, cause = 'limited', 'critical-recovered'
+                healthy_since = now
+    elif available < PARALLEL_LIMIT:
+        level, cause = 'limited', 'parallel-low-reserve'
+    elif limited_signal and now-limited_since >= MEMORY_LIMIT_DWELL:
+        level, cause = 'limited', 'sustained-psi-parallel'
+    elif prior == 'limited':
+        if available < PARALLEL_RECOVER or (near and psi is not None and psi > 1.0):
+            level, cause = 'limited', 'parallel-hysteresis'
+        else:
+            healthy_since = since('healthy_since')
+            if now-healthy_since < MEMORY_RECOVERY_DWELL:
+                level, cause = 'limited', 'parallel-recovery-dwell'
+            else:
+                level, cause = 'normal', 'recovered'
+                healthy_since = None
+    else:
+        level = 'normal'
+        cause = ('psi-high-with-ram' if not near and psi is not None and psi >= PSI_LIMIT else
+                 'psi-pending' if severe_signal or limited_signal else
+                 'psi-unavailable' if psi is None else 'normal')
+    # Record a time watermark only while there is a timer or restriction. This
+    # avoids fsync of the shared scheduler state on every healthy sample.
+    tracking = level != 'normal' or severe_since is not None or limited_since is not None
+    return dict(memory_schema=MEMORY_POLICY_SCHEMA, level=level, memory_cause=cause,
+                pressure_band_bytes=band, severe_since=severe_since,
+                limited_since=limited_since, healthy_since=healthy_since,
+                last_memory_sample=int(now) if tracking else None)
+
+
+MEMORY_CAUSES = {
+    'memory-unavailable': 'RAM disponible non mesurable ; arrêt prudent si persistant',
+    'absolute-low': 'RAM disponible sous 512 Mio',
+    'sustained-psi-low-reserve': 'PSI mémoire full avg10 élevé et réserve RAM réduite, dépassement confirmé',
+    'critical-hysteresis': 'Réserve de récupération mémoire non atteinte',
+    'critical-recovery-dwell': 'Attente de stabilité de la réserve mémoire',
+    'critical-recovered': 'Réserve mémoire rétablie ; reprise progressive',
+    'parallel-low-reserve': 'Réserve insuffisante pour deux tâches simultanées',
+    'sustained-psi-parallel': 'Pression mémoire durable avec réserve réduite ; une tâche prioritaire',
+    'parallel-hysteresis': 'Réserve de parallélisme non rétablie',
+    'parallel-recovery-dwell': 'Attente de stabilité avant rétablissement du parallélisme',
+    'psi-high-with-ram': 'PSI mémoire élevé malgré réserve RAM suffisante ; surveillance sans pause sur ce seul indicateur',
+    'psi-pending': 'Pression à confirmer sur une durée minimale',
+    'psi-unavailable': 'PSI mémoire indisponible ; seuils RAM maintenus',
+    'recovered': 'Parallélisme rétabli',
+    'normal': 'Réserve mémoire suffisante',
+}
+
+
+def memory_context_text(sample):
+    def amount(value):
+        return 'indisponible' if memory_bytes(value) is None else gib(value)
+    def percent(value):
+        return 'indisponible' if memory_psi_value(value) is None else f'{value:.2f} %'
+    io = sample.get('psi_io') or {}
+    return ('RAM disponible : ' + amount(sample.get('available_bytes')) + ' / ' + amount(sample.get('total_bytes')) +
+            ' ; Dirty : ' + amount(sample.get('dirty_bytes')) + ' ; Writeback : ' + amount(sample.get('writeback_bytes')) +
+            ' ; SWAP libre : ' + amount(sample.get('swap_free_bytes')) + ' / ' + amount(sample.get('swap_total_bytes')) +
+            ' ; PSI mémoire some/full avg10 : ' + percent(sample.get('psi_some_avg10')) + ' / ' + percent(sample.get('psi_full_avg10')) +
+            ' ; PSI I/O some/full avg10 : ' + percent(io.get('some_avg10')) + ' / ' + percent(io.get('full_avg10')) + '.')
 
 
 def current_cgroup_memory():
@@ -1208,6 +1402,19 @@ def task_summary(state):
                   'Surveillance arrêtée : ' + ('Oui' if cleanup['monitor_stopped'] else 'Non confirmé'),
                   'Erreurs de montage / nettoyage : ' + ('; '.join(cleanup['mount_errors'] + temps['errors']) or 'Aucune signalée'),
                   cleanup['cache_policy']]
+    if state.get('memory_last'):
+        last_memory = state['memory_last']
+        events = state.get('memory_events') or []
+        lines += ['', 'MÉMOIRE — CONTEXTE ET DÉCISIONS',
+                  memory_context_text(last_memory),
+                  'Réserve de corrélation PSI/RAM : ' + volume((last_memory.get('policy') or {}).get('pressure_band_bytes')),
+                  'Transitions observées : ' + str(state.get('memory_event_count',len(events))),
+                  'Dernier état cgroup : ' + val(last_memory.get('service_cgroup')),
+                  'Activité SWAP (pages, compteur cumulatif) : ' + val(last_memory.get('swap_pages')),
+                  'Les mesures Dirty/Writeback et PSI I/O sont des indices de contexte, pas des preuves d’épuisement RAM.',
+                  'Dernières transitions (journal complet : operations.log) :']
+        for event in events[-12:]:
+            lines.append(date(event.get('at')) + ' — ' + str(event.get('message') or ''))
     cancellation = state.get('cancellation')
     if cancellation:
         lines += ['', 'ANNULATION VOLONTAIRE',
@@ -1371,6 +1578,10 @@ class Reporter:
             self.state['prior_read_alert'] = dict(config['prior_read_alert'])
             self.state['write_inhibited'] = True
 
+    def memory_event(self, event):
+        self.emit(self.state['phase'], self.state['percent'], self.state['message'],
+                  status=self.state['status'], force=True, journal_message=event['message'])
+
     def power_event(self, event):
         history = (self.state.get('power_events') or []) + [event]
         self.emit(self.state['phase'], self.state['percent'], self.state['message'],
@@ -1446,7 +1657,8 @@ class Guard:
         self.job = job
         self.reporter = reporter
         self.last_check = 0.0
-        self.pressure_count = 0
+        self.memory_state = {}
+        self.memory_key = None
         self.mount_check = None
         self.coordinated = False
         self.pause_flush = None
@@ -1460,6 +1672,46 @@ class Guard:
             if reading is not None:
                 raise BatteryStop(reading)
 
+    def record_memory(self, sample, reason):
+        previous = self.reporter.state.get('memory_last') or {}
+        current = sample.get('swap_pages') or {}
+        old = previous.get('swap_pages') or {}
+        elapsed = sample['sampled_monotonic'] - previous.get('sampled_monotonic', sample['sampled_monotonic'])
+        if elapsed > 0:
+            sample['swap_delta_seconds'] = elapsed
+            sample['swap_delta_pages'] = {key: value-old[key] for key,value in current.items()
+                                          if key in old and value >= old[key]}
+        self.reporter.state['memory_last'] = sample
+        policy = sample.get('policy') or {}
+        cause = policy.get('memory_cause', 'normal')
+        # Record transitions, not every poll. Raw context remains in state.json.
+        key = (reason, cause)
+        if key == self.memory_key:
+            return
+        self.memory_key = key
+        event = dict(at=time.time(), reason=reason, cause=cause, sample=sample,
+                     message='Mémoire [' + reason + '] : ' + MEMORY_CAUSES.get(cause, cause) + '. ' + memory_context_text(sample))
+        state = self.reporter.state
+        state['memory_events'] = ((state.get('memory_events') or []) + [event])[-48:]
+        state['memory_event_count'] = state.get('memory_event_count', 0) + 1
+        notify = getattr(self.reporter, 'memory_event', None)
+        if callable(notify):
+            # Logging must not change a running/paused status or bypass cancellation.
+            notify(event)
+
+    def memory_decision(self, coordinated):
+        sample = memory_snapshot()
+        if coordinated:
+            reason = coordinated_reason(self.job, sample['available_bytes'], sample['psi_full_avg10'], sample=sample)
+        else:
+            self.memory_state = memory_policy(sample['available_bytes'], sample['psi_full_avg10'],
+                                              self.memory_state, sample=sample)
+            sample['policy'] = dict(self.memory_state)
+            manual = self.reporter.state['phase'] in (2, 3) and (self.job / 'pause').exists()
+            reason = 'manual' if manual else 'critical' if self.memory_state['level']=='critical' else 'run'
+        self.record_memory(sample, reason)
+        return reason
+
     def check(self, flush=None, force=False):
         self.cancel()
         now = time.monotonic()
@@ -1470,59 +1722,23 @@ class Guard:
             self.mount_check()
         if self.coordinated:
             return self.check_coordinated(flush)
-        available = meminfo().get('MemAvailable', MIN_RECOVER)
-        psi = memory_pressure()
-        self.pressure_count = self.pressure_count + 1 if psi is not None and psi >= PSI_LIMIT else 0
-        manual = self.reporter.state['phase'] in (2, 3) and (self.job / 'pause').exists()
-        if available >= MIN_MEMORY and self.pressure_count < 3 and not manual:
-            return
-        if flush:
-            flush()
-        state = self.reporter.state
-        old_message = state['message']
-        phase, percent = state['phase'], state['percent']
-        started = time.monotonic()
-        last_manual = None
-        while True:
-            self.cancel()
-            if self.mount_check:
-                self.mount_check()
-            manual = phase in (2, 3) and (self.job / 'pause').exists()
-            available = meminfo().get('MemAvailable', MIN_RECOVER)
-            psi = memory_pressure()
-            healthy = available >= MIN_RECOVER and (psi is None or psi <= PSI_RECOVER)
-            if not manual and healthy:
-                self.pressure_count = 0
-                if self.reporter.metrics:
-                    self.reporter.metrics.mark_pause()
-                self.reporter.emit(phase, percent, 'Reprise : ' + old_message, force=True)
-                return
-            if manual:
-                started = time.monotonic()
-            elif time.monotonic() - started >= MEMORY_TIMEOUT:
-                fail('Pression mémoire persistante. Arrêt propre ; utilise Reprendre après libération de RAM.')
-            if manual != last_manual:
-                if self.reporter.metrics:
-                    self.reporter.metrics.mark_pause('manual' if manual else 'memory')
-                detail = 'Pause demandée.' if manual else 'Pause de protection mémoire : ' + gib(available) + ' disponibles.'
-                self.reporter.emit(phase, percent, detail, status='paused', force=True)
-                last_manual = manual
-            time.sleep(2)
-
+        return self.memory_pause_loop(flush, coordinated=False)
 
     def check_coordinated(self, flush):
-        def decision():
-            return coordinated_reason(self.job, meminfo().get('MemAvailable',0), memory_pressure())
-        reason = decision()
+        return self.memory_pause_loop(flush, coordinated=True)
+
+    def memory_pause_loop(self, flush, *, coordinated):
+        reason = self.memory_decision(coordinated)
         if reason == 'run':
             return
-        # A pause is acknowledged only AFTER the caller has synchronized its writes.
+        # All existing mount/identity and safe-point rules remain in force.
+        # Never acknowledge a pause before its targeted synchronization succeeds.
         if flush or self.pause_flush:
             (flush or self.pause_flush)()
         phase, percent = self.reporter.state['phase'], self.reporter.state['percent']
         old_message = self.reporter.state['message']
         messages = {'manual':'Pause demandée.',
-                    'critical':'Pause mémoire critique — toutes les tâches sont protégées.',
+                    'critical':'Pause mémoire critique — protection des tâches.',
                     'priority':'Pause automatique — une autre clé est prioritaire.',
                     'handover':'Attente du point sûr de l’autre tâche avant reprise.'}
         previous = None
@@ -1537,15 +1753,15 @@ class Guard:
                 self.reporter.emit(phase,percent,'Reprise : '+old_message,force=True,pause_reason=None)
                 return
             if reason != previous:
-                memory = meminfo()
-                available = memory.get('MemAvailable')
-                psi = memory_pressure()
-                cg = current_cgroup_memory()
+                sample = self.reporter.state.get('memory_last') or {}
+                policy = sample.get('policy') or {}
+                cause = MEMORY_CAUSES.get(policy.get('memory_cause'), 'Décision ordonnanceur')
                 if self.reporter.metrics:
                     self.reporter.metrics.mark_pause(reason)
-                self.reporter.emit(phase,percent,messages[reason] + f' RAM disponible : {gib(available) if available is not None else "indisponible"} ; PSI : {psi if psi is not None else "indisponible"}.',status='paused',force=True,pause_reason=reason,
-                    pause_memory={'available_bytes':available,'swap_free_bytes':memory.get('SwapFree'),'psi_full_avg10':psi,'service_cgroup':cg})
-                acknowledge_pause(self.job.name)
+                self.reporter.emit(phase,percent,messages[reason] + ' ' + cause + '. ' + memory_context_text(sample),
+                    status='paused',force=True,pause_reason=reason,pause_memory=sample)
+                if coordinated:
+                    acknowledge_pause(self.job.name)
                 previous = reason
             if reason == 'critical':
                 if critical_since is None:
@@ -1555,7 +1771,7 @@ class Guard:
             else:
                 critical_since = None
             time.sleep(2)
-            reason = decision()
+            reason = self.memory_decision(coordinated)
 
 
 def advise(f, offset=0, length=0, sequential=False):
@@ -4095,9 +4311,9 @@ def admit_task(config, disk):
         fail('Parallélisme réservé à une seule session utilisateur.')
     if live:
         m, psi = meminfo(), memory_pressure()
-        if 'MemAvailable' not in m or psi is None:
+        if memory_bytes(m.get('MemAvailable')) is None or memory_psi_value(psi) is None:
             fail('Mesures mémoire indisponibles ; nouvelle tâche parallèle refusée.')
-        if m['MemAvailable'] < MIN_RECOVER or psi >= PSI_LIMIT:
+        if not parallel_memory_ok(m, psi):
             fail('Pression mémoire critique ; nouvelle tâche refusée.')
     if len(live) >= MAX_PARALLEL:
         fail('Deux tâches Mahal sont déjà actives. Terminez-en une avant un nouveau lancement.')
@@ -4128,25 +4344,11 @@ def preferred_task():
         return None
 
 
-def schedule_policy(rows, available, psi, previous, preferred, now=None):
-    """Pure policy, independent of GTK and systemd. Paused is a safe-point ACK."""
-    now = time.monotonic() if now is None else now
-    severe = available < MIN_MEMORY or (psi is not None and psi >= PSI_LIMIT)
-    if previous.get('level') == 'critical' and (available < MIN_RECOVER or (psi is not None and psi > PSI_RECOVER)):
-        severe = True
-    limited = available < PARALLEL_LIMIT or (psi is not None and psi >= 3.0)
-    if previous.get('level') in ('limited','critical') and (available < PARALLEL_RECOVER or (psi is not None and psi > 1.0)):
-        limited = True
-    healthy_since = None
-    if not severe and not limited and previous.get('level') in ('limited','critical'):
-        healthy_since = previous.get('healthy_since')
-        if healthy_since is None:
-            healthy_since = now
-        if now - healthy_since < 6.0:
-            limited = True
-        else:
-            healthy_since = None
-    level = 'critical' if severe else 'limited' if limited else 'normal'
+def schedule_policy(rows, available, psi, previous, preferred, now=None, *, sample=None):
+    """Pure policy; the paused flag is the existing durable safe-point ACK."""
+    decision = memory_policy(available, psi, previous, now, sample=sample)
+    level = decision['level']
+    severe = level == 'critical'
     eligible = sorted((r for r in rows if not r['manual'] and not r['cancel'] and not r['terminal']),
                       key=lambda r:(r['started'],r['id']))
     ids = {r['id'] for r in eligible}
@@ -4163,12 +4365,12 @@ def schedule_policy(rows, available, psi, previous, preferred, now=None):
         elif level == 'limited' and ident != winner:
             reason = 'priority'
         elif level == 'limited' and any(r['id'] != ident and not r['terminal'] and not r['paused'] for r in rows):
-            # The other service must reach a safe point or finish its critical phase.
             reason = 'handover'
         else:
             reason = 'run'
         reasons[ident] = reason
-    return {'level':level, 'winner':winner if level != 'normal' else None,'healthy_since':healthy_since}, reasons
+    decision['winner'] = winner if level != 'normal' else None
+    return decision, reasons
 
 
 @contextlib.contextmanager
@@ -4199,7 +4401,7 @@ def acknowledge_pause(ident):
             atomic_json(BASE/'scheduler.json',previous,0o644)
 
 
-def coordinated_reason(job, available, psi):
+def coordinated_reason(job, available, psi, *, sample=None):
     """Workers elect the same winner under a short root-only scheduler lock."""
     with scheduler_lock():
         previous = scheduler_state()
@@ -4215,7 +4417,9 @@ def coordinated_reason(job, available, psi):
         ids = {r['id'] for r in rows}
         if job.name not in ids:
             fail('Réservation de tâche absente ; arrêt prudent.')
-        decision, reasons = schedule_policy(rows,available,psi,previous,preferred_task())
+        decision, reasons = schedule_policy(rows,available,psi,previous,preferred_task(),sample=sample)
+        if sample is not None:
+            sample['policy'] = dict(decision)
         grants &= ids
         if reasons[job.name] == 'run':
             grants.add(job.name)
@@ -5742,8 +5946,16 @@ def gui_main(abnormal, log_event):
             m = meminfo()
             power = power_snapshot()
             low_power = battery_low(power)
-            psi = memory_pressure()
-            psi_text = f'{psi:.2f} %' if psi is not None else 'non disponible'
+            memory_psi = psi_snapshot('memory')
+            io_psi = psi_snapshot('io')
+            psi = memory_pressure(memory_psi)
+            def psi_display(value):
+                return f'{value:.2f} %' if value is not None else 'n.d.'
+            psi_text = psi_display(psi)
+            some_text = psi_display(memory_psi.get('some_avg10'))
+            io_text = psi_display(io_psi.get('full_avg10'))
+            memory_note = (' — PSI élevé, RAM disponible suffisante' if psi is not None and psi >= PSI_LIMIT and
+                           m.get('MemAvailable',0) >= pressure_band(m.get('MemTotal')) else '')
             active = active_entries()
             states_by_unit = {r['unit']: r['service'] for r in active}
             live = [r for r in active if r['service'] not in INACTIVE_UNITS]
@@ -5914,9 +6126,10 @@ def gui_main(abnormal, log_event):
             refresh_notices()
             mem.set_text(f'RAM disponible : {gib(m.get("MemAvailable", 0))} / {gib(m.get("MemTotal", 0))}  |  '
                          f'SWAP libre : {gib(m.get("SwapFree", 0))} / {gib(m.get("SwapTotal", 0))}\n'
-                         f'PSI (full avg10) : {psi_text} — tâches actives : {task_count}/{MAX_PARALLEL}\n'
+                         f'PSI mémoire some/full avg10 : {some_text} / {psi_text} | I/O full avg10 : {io_text}{memory_note}\n'
+                         f'Tâches actives : {task_count}/{MAX_PARALLEL}\n'
                          + power_text(power) + (' — protection batterie active, branche le secteur.' if low_power else '\n'+power_warning(power) if power_warning(power) else ''))
-            can_start = not low_power and task_count < MAX_PARALLEL and all_known and own_tasks and (not live or (psi is not None and psi < PSI_LIMIT and m.get('MemAvailable',0) >= MIN_RECOVER))
+            can_start = not low_power and task_count < MAX_PARALLEL and all_known and own_tasks and (not live or parallel_memory_ok(m, psi))
         except Exception as exc:
             error = str(exc)
             global_busy = True
@@ -6530,17 +6743,162 @@ def self_test():
             decision,reasons=schedule_policy(rows,256*2**20,0,{},'1',0)
             self.assertEqual(reasons,{'0':'critical','1':'critical'})
             self.assertEqual(schedule_policy(rows,640*2**20,0,decision,'1',2)[0]['level'],'critical')
-            decision,reasons=schedule_policy(rows,4*2**30,0,decision,'1',3)
+            for moment in (3,5,7):
+                decision,reasons=schedule_policy(rows,4*2**30,0,decision,'1',moment)
+                self.assertEqual(decision['level'],'critical')
+            decision,reasons=schedule_policy(rows,4*2**30,0,decision,'1',9)
             self.assertEqual(decision['level'],'limited')
             self.assertEqual(reasons,{'0':'priority','1':'run'})
-            self.assertEqual(schedule_policy(rows,4*2**30,0,decision,'1',10)[0]['level'],'normal')
+            for moment in (11,13,15):
+                decision,reasons=schedule_policy(rows,4*2**30,0,decision,'1',moment)
+            self.assertEqual(decision['level'],'normal')
 
-        def test_parallel_psi_severe_even_with_ram(self):
-            self.assertEqual(schedule_policy(self.scheduler_rows(),8*2**30,12,{},None,0)[0]['level'],'critical')
+        def test_parallel_psi_high_with_ram_is_observation(self):
+            decision,reasons=schedule_policy(self.scheduler_rows(),8*2**30,12,{},None,0)
+            self.assertEqual(decision['level'],'normal')
+            self.assertEqual(decision['memory_cause'],'psi-high-with-ram')
+            self.assertEqual(reasons,{'0':'run','1':'run'})
 
         def test_parallel_oldest_after_cancel(self):
             rows=self.scheduler_rows(paused=(True,True)); rows[0]['cancel']=True
             self.assertEqual(schedule_policy(rows,2**30,0,{},None,0)[0]['winner'],'1')
+
+        def test_memory_psi_parser_units_and_resources(self):
+            p = parse_psi('some avg10=18.40 avg60=2.50 avg300=0.1 total=123456\nfull avg10=16.96 avg60=1.2 avg300=0.0 total=7890\n')
+            self.assertEqual(p['some_avg10'],18.4)
+            self.assertEqual(p['full_avg10'],16.96)
+            self.assertEqual(p['full_total'],7890)
+            self.assertEqual(memory_pressure(p),16.96)
+            self.assertEqual(parse_psi('full avg10=nan avg60=101 avg300=-1 total=-2\nsome avg10=bad'),{})
+            self.assertIsNone(memory_pressure({}))
+            with self.assertRaises(ValueError): psi_snapshot('../meminfo')
+
+        def test_memory_psi_high_ram_carrefour_no_pause(self):
+            rows=self.scheduler_rows(); prev={}
+            sample={'total_bytes':13*2**30,'dirty_bytes':2**30,'writeback_bytes':512*2**20,'psi_io':{'full_avg10':89.}}
+            for i in range(0,21):
+                prev,reasons=schedule_policy(rows,int(9.87*2**30),19.22,prev,None,i,sample=sample)
+                self.assertEqual(prev['level'],'normal')
+                self.assertEqual(prev['memory_cause'],'psi-high-with-ram')
+                self.assertEqual(reasons,{'0':'run','1':'run'})
+
+        def test_memory_psi_sustained_low_reserve(self):
+            prev={}; available=2**30; rows=self.scheduler_rows(paused=(True,True))
+            for i in range(7):
+                prev,reasons=schedule_policy(rows,available,15.,prev,None,i)
+                self.assertEqual(prev['level'],'critical' if i==6 else 'limited')
+            self.assertEqual(prev['memory_cause'],'sustained-psi-low-reserve')
+            self.assertEqual(reasons,{'0':'critical','1':'critical'})
+
+        def test_memory_rapid_concurrent_checks_do_not_advance_dwell(self):
+            prev={}
+            for i in range(100):
+                prev=memory_policy(2**30,12.,prev,10+i/1000)
+                self.assertNotEqual(prev['level'],'critical')
+            self.assertEqual(prev['severe_since'],10)
+
+        def test_memory_interrupted_signal_resets_dwell(self):
+            prev=memory_policy(2**30,12.,{},0)
+            prev=memory_policy(2**30,0.,prev,3)
+            prev=memory_policy(2**30,12.,prev,4)
+            prev=memory_policy(2**30,12.,prev,7)
+            self.assertNotEqual(prev['level'],'critical')
+            self.assertEqual(prev['severe_since'],4)
+
+        def test_memory_gap_does_not_confirm_pressure(self):
+            prev=memory_policy(2**30,15.,{},0)
+            prev=memory_policy(2**30,15.,prev,10)
+            self.assertNotEqual(prev['level'],'critical')
+            self.assertEqual(prev['severe_since'],10)
+
+        def test_memory_absolute_floor_without_psi_or_swap(self):
+            prev=memory_policy(511*2**20,None,{},0,sample={'swap_free_bytes':32*2**30})
+            self.assertEqual(prev['level'],'critical')
+            self.assertEqual(prev['memory_cause'],'absolute-low')
+            self.assertEqual(memory_policy(512*2**20,None,{},0)['level'],'limited')
+
+        def test_memory_missing_ram_not_assumed_safe(self):
+            for a in (None,True,-1,'bad'):
+                self.assertEqual(memory_policy(a,0,{},0)['memory_cause'],'memory-unavailable')
+            self.assertEqual(memory_policy(4*2**30,None,{},0)['memory_cause'],'psi-unavailable')
+
+        def test_memory_critical_recovery_gap_restarts_hold(self):
+            prev=memory_policy(100*2**20,0,{},0)
+            prev=memory_policy(8*2**30,0,prev,1)
+            self.assertEqual(prev['level'],'critical')
+            prev=memory_policy(8*2**30,0,prev,20)
+            self.assertEqual(prev['level'],'critical')
+            self.assertEqual(prev['healthy_since'],20)
+
+        def test_memory_io_and_dirty_not_a_pause_trigger(self):
+            sample={'total_bytes':16*2**30,'dirty_bytes':8*2**30,'writeback_bytes':4*2**30,
+                    'psi_io':{'some_avg10':99,'full_avg10':90},'swap_pages':{'pswpin':10000,'pswpout':100000}}
+            d,reasons=schedule_policy(self.scheduler_rows(),8*2**30,0,{},None,0,sample=sample)
+            self.assertEqual(d['level'],'normal')
+            self.assertEqual(reasons,{'0':'run','1':'run'})
+
+        def test_memory_parallel_admission_uses_same_correlation(self):
+            self.assertTrue(parallel_memory_ok({'MemAvailable':10*2**30,'MemTotal':13*2**30},19.22))
+            self.assertFalse(parallel_memory_ok({'MemAvailable':2**30,'MemTotal':13*2**30},19.22))
+            self.assertFalse(parallel_memory_ok({'MemAvailable':700*2**20},0))
+            self.assertFalse(parallel_memory_ok({'MemAvailable':10*2**30},None))
+            self.assertFalse(parallel_memory_ok({},0))
+
+        def test_memory_pressure_band_bounded(self):
+            self.assertEqual(pressure_band(None),PARALLEL_RECOVER)
+            self.assertEqual(pressure_band(4*2**30),PARALLEL_RECOVER)
+            self.assertEqual(pressure_band(64*2**30),4*2**30)
+
+        def test_memory_snapshot_retains_separate_psi_swap_and_writeback(self):
+            mem={'MemTotal':16*2**30,'MemAvailable':10*2**30,'Dirty':256*2**20,'Writeback':123,'SwapTotal':1000,'SwapFree':500}
+            with patch.object(module,'meminfo',return_value=mem),patch.object(module,'psi_snapshot',side_effect=lambda r:{'some_avg10':18,'full_avg10':3 if r=='memory' else 70}),patch.object(module,'swap_activity',return_value={'pswpin':12,'pswpout':45}),patch.object(module,'current_cgroup_memory',return_value={'memory.current':1234}):
+                s=memory_snapshot()
+            self.assertEqual(s['psi_full_avg10'],3)
+            self.assertEqual(s['psi_io']['full_avg10'],70)
+            self.assertEqual(s['dirty_bytes'],256*2**20)
+            self.assertEqual(s['writeback_bytes'],123)
+            self.assertEqual(s['swap_pages'],{'pswpin':12,'pswpout':45})
+            self.assertEqual(s['service_cgroup'],{'memory.current':1234})
+            self.assertIn('PSI I/O',memory_context_text(s))
+
+        def test_memory_guard_transition_no_pause_with_high_ram(self):
+            g=Guard(self.root,self.report); flush=Mock()
+            m={'MemAvailable':10*2**30,'MemTotal':13*2**30}
+            with patch.object(module,'meminfo',return_value=m),patch.object(module,'memory_pressure',return_value=19.22):
+                g.check(flush,force=True); g.check(flush,force=True)
+            flush.assert_not_called()
+            self.assertEqual(self.report.state['memory_events'][0]['cause'],'psi-high-with-ram')
+            self.assertEqual(self.report.state['memory_event_count'],1)
+            self.assertEqual(self.report.state['memory_last']['available_bytes'],m['MemAvailable'])
+
+        def test_memory_reporter_event_preserves_paused_status(self):
+            fake=Mock(); fake.state=dict(phase=2,percent=47,status='paused',message='Pause mémoire')
+            Reporter.memory_event(fake,dict(message='Observation mémoire'))
+            fake.emit.assert_called_once_with(2,47,'Pause mémoire',status='paused',force=True,journal_message='Observation mémoire')
+
+        def test_memory_swap_delta_cumulative_not_bytes(self):
+            g=Guard(self.root,self.report)
+            a=dict(sampled_monotonic=10,swap_pages={'pswpin':100,'pswpout':200},policy={'memory_cause':'normal'})
+            b=dict(sampled_monotonic=12,swap_pages={'pswpin':105,'pswpout':10},policy={'memory_cause':'normal'})
+            g.record_memory(a,'run'); g.record_memory(b,'run')
+            self.assertEqual(self.report.state['memory_last']['swap_delta_pages'],{'pswpin':5})
+            self.assertEqual(self.report.state['memory_last']['swap_delta_seconds'],2)
+            self.assertEqual(self.report.state['memory_event_count'],1)
+
+        def test_memory_single_task_limited_not_paused(self):
+            g=Guard(self.root,self.report); flush=Mock()
+            with patch.object(module,'meminfo',return_value={'MemAvailable':2**30}),patch.object(module,'memory_pressure',return_value=0.):
+                g.check(flush,force=True)
+            flush.assert_not_called()
+            self.assertEqual(self.report.state['memory_last']['policy']['level'],'limited')
+
+        def test_memory_guard_sync_error_no_pause_ack(self):
+            g=Guard(self.root,self.report);g.coordinated=True
+            flush=Mock(side_effect=RuntimeError('E/S'))
+            with patch.object(module,'coordinated_reason',return_value='critical'),patch.object(module,'acknowledge_pause') as ack:
+                with self.assertRaisesRegex(RuntimeError,'E/S'):g.check_coordinated(flush)
+            ack.assert_not_called()
+            self.assertFalse(any(x.get('status')=='paused' for x in self.report.events))
 
         def test_parallel_disk_conflict_replug_and_alias(self):
             d={'path':'/dev/sdb','major_minor':'8:16','sysfs':'/a','diskseq':'3','serial':'s'}
@@ -7081,11 +7439,13 @@ def self_test():
         def test_pression_memoire_et_reprise(self):
             guard = Guard(self.root, self.report)
             flush = Mock()
-            with patch.object(module, 'meminfo', side_effect=[{'MemAvailable': 100*2**20},
-                    {'MemAvailable': 100*2**20}, {'MemAvailable': 2*2**30}]), \
+            now=[0.0]
+            with patch.object(module, 'meminfo', side_effect=lambda: {'MemAvailable': 100*2**20 if now[0]<2 else 2*2**30}), \
                     patch.object(module, 'memory_pressure', return_value=0.0), \
-                    patch.object(time, 'sleep', return_value=None):
+                    patch.object(time, 'monotonic', side_effect=lambda: now[0]), \
+                    patch.object(time, 'sleep', side_effect=lambda n: now.__setitem__(0,now[0]+n)):
                 guard.check(flush, force=True)
+            self.assertEqual(now[0],8)
             flush.assert_called_once()
             self.assertTrue(any(x.get('status') == 'paused' for x in self.report.events))
             self.assertIn('Reprise', self.report.state['message'])
@@ -9383,6 +9743,10 @@ if __name__ == '__main__':
         elif sys.argv[1:] == ['--power-status']:
             reading = power_snapshot()
             print(json.dumps(dict(reading, risks=list(battery_risks(reading)), warning=power_warning(reading)), ensure_ascii=False, indent=2))
+        elif sys.argv[1:] == ['--memory-status']:
+            reading = memory_snapshot()
+            reading['instantaneous_policy'] = memory_policy(reading['available_bytes'],reading['psi_full_avg10'],{},sample=reading)
+            print(json.dumps(reading, ensure_ascii=False, indent=2, allow_nan=False))
         elif sys.argv[1:] == ['--list-usb']:
             print(json.dumps(load_diagnostics().discover(), ensure_ascii=False, indent=2))
         elif len(sys.argv) == 3 and sys.argv[1] == '--diagnostic-json':
