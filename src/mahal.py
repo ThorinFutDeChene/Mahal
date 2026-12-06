@@ -316,7 +316,7 @@ def volume_label(src, files, iso):
     return label or fallback
 
 
-VERSION = '2.0.0-rc4-dev16'
+VERSION = '2.0.0-rc4-dev17'
 # Keep the original root-owned job store and global lock for RC1/RC2 compatibility.
 # Changing it would hide earlier checkpoints and permit concurrent legacy workers.
 BASE = Path('/var/lib/thorinux-cle-usb-v2')
@@ -1054,6 +1054,178 @@ def unit_state(unit):
         return 'unknown'
 
 
+class SyncAudit:
+    """Append-only local trace of calls, not proof of persistence in flash.
+
+    One writer (the job service); two durable records per observed call.
+    Instrumentation failures are reported separately and never suppress a
+    failed synchronization or change its result. No target-device writes.
+    """
+    SCOPES = {'fdatasync':'file', 'syncfs':'filesystem',
+              'block_flush':'block-device', 'unspecified':'unspecified'}
+    BLOCK_KEYS = ('read_sectors','write_sectors','read_ops','write_ops',
+                  'read_ms','write_ms','busy_ms','queue_ms')
+
+    def __init__(self, clock, wall):
+        self.clock, self.wall = clock, wall
+        self.path = None
+        self.gid = None
+        self.reader = None
+        self.reader_error = None
+        self.sequence = 0
+        self.finished = 0
+        self.records = 0
+        self.errors = 0
+        self.last_error = None
+        self.telemetry_errors = 0
+        self.overhead_seconds = 0.0
+        self.last_fs_accepted = 0
+        self.write_phase_seconds = {}
+        self.by_method = {}
+        self.by_reason = {}
+        self.last = None
+
+    def attach(self, job, gid, expected):
+        self.path = Path(job) / 'sync-events.jsonl'
+        self.gid = gid
+        try:
+            self.reader = load_io_monitor().DiskReader(expected)
+        except Exception as exc:
+            self.reader_error = str(exc)[:512]
+
+    def context(self):
+        if self.path is None:
+            return {}
+        out = {}
+        try:
+            m = meminfo()
+            out.update(available_bytes=m.get('MemAvailable'), dirty_bytes=m.get('Dirty'),
+                       writeback_bytes=m.get('Writeback'), swap_free_bytes=m.get('SwapFree'),
+                       psi_memory_full_avg10=memory_pressure(),
+                       psi_io_full_avg10=psi_snapshot('io').get('full_avg10'))
+        except Exception as exc:
+            self.telemetry_errors += 1
+            out['memory_error'] = str(exc)[:512]
+        if self.reader is not None:
+            try:
+                counts, speed = self.reader.read()
+                out['block'] = counts
+                out['link_mbps'] = speed
+            except Exception as exc:
+                self.telemetry_errors += 1
+                out['block_error'] = str(exc)[:512]
+        elif self.reader_error:
+            self.telemetry_errors += 1
+            out['block_error'] = self.reader_error
+        return out
+
+    def append(self, event):
+        if self.path is None or self.errors:
+            return  # preserve any complete prefix after a journal failure
+        fd = None
+        try:
+            line = (json.dumps(event, ensure_ascii=True, separators=(',', ':'), allow_nan=False)+'\n').encode('ascii')
+            if len(line) > 65536:
+                raise ValueError('Entrée de trace trop longue.')
+            flags = os.O_WRONLY|os.O_APPEND|os.O_NOFOLLOW|os.O_NONBLOCK|os.O_CLOEXEC
+            created = False
+            try:
+                fd = os.open(self.path, flags|os.O_CREAT|os.O_EXCL, 0o640)
+                created = True
+            except FileExistsError:
+                fd = os.open(self.path, flags)
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid() or st.st_nlink != 1 or st.st_mode & 0o022:
+                raise RuntimeError('Journal de synchronisation non sûr.')
+            if created:
+                if os.geteuid() == 0:
+                    os.fchown(fd, 0, self.gid)
+                os.fchmod(fd, 0o640)
+            view = memoryview(line)
+            while view:
+                n = os.write(fd, view)
+                if not n:
+                    raise OSError('Écriture de journal incomplète.')
+                view = view[n:]
+            os.fsync(fd)
+            if created:
+                fsync_dir(self.path.parent)
+            self.records += 1
+        except Exception as exc:
+            self.errors += 1
+            self.last_error = str(exc)[:512] or type(exc).__name__
+        finally:
+            if fd is not None:
+                with contextlib.suppress(OSError): os.close(fd)
+
+    @classmethod
+    def block_delta(cls, before, after):
+        a, b = before.get('block'), after.get('block')
+        if not isinstance(a,dict) or not isinstance(b,dict):
+            return None
+        if any(type(a.get(k)) is not int or type(b.get(k)) is not int or b[k] < a[k] for k in cls.BLOCK_KEYS):
+            return None
+        d = {k:b[k]-a[k] for k in cls.BLOCK_KEYS}
+        d['read_bytes'] = d.pop('read_sectors')*512
+        d['write_bytes'] = d.pop('write_sectors')*512
+        return d
+
+    def begin(self, method, reason, phase, written, details):
+        t = self.clock()
+        self.sequence += 1
+        e = dict(schema=1, event='start', sequence=self.sequence, method=method,
+                 scope=self.SCOPES.get(method,'unspecified'), reason=reason, phase=phase,
+                 at=self.wall(), accepted_session_bytes=written,
+                 accepted_since_fs_sync_bytes=max(0,written-self.last_fs_accepted),
+                 details=dict(details), before=self.context())
+        self.append(e)
+        self.overhead_seconds += max(0.0,self.clock()-t)
+        return e
+
+    def end(self, entry, duration, error=None, *, invoked=True, validation_seconds=0.0):
+        t = self.clock()
+        after = self.context()
+        e = dict(entry, event='end', finished_at=self.wall(), seconds=duration,
+                 result=('refused' if not invoked else 'success' if error is None else 'error'),
+                 invoked=invoked, validation_seconds=validation_seconds, after=after,
+                 block_delta=self.block_delta(entry['before'],after),
+                 error=None if error is None else str(error)[:512],
+                 error_type=None if error is None else type(error).__name__)
+        self.finished += 1
+        if invoked and error is None and entry['method']=='syncfs':
+            self.last_fs_accepted = entry['accepted_session_bytes']
+        if invoked and entry['method']!='block_flush':
+            phase=entry['phase']
+            self.write_phase_seconds[phase]=self.write_phase_seconds.get(phase,0.0)+duration
+        for table,key in ((self.by_method,entry['method']),(self.by_reason,entry['reason'])):
+            row=table.setdefault(key,dict(calls=0,failures=0,refusals=0,seconds=0.0,min_seconds=None,max_seconds=0.0,
+                                         over_1s=0,over_10s=0,over_60s=0))
+            if not invoked:
+                row['refusals']+=1
+                continue
+            row['calls']+=1
+            row['failures']+=int(error is not None)
+            row['seconds']+=duration
+            row['min_seconds']=duration if row['min_seconds'] is None else min(row['min_seconds'],duration)
+            row['max_seconds']=max(row['max_seconds'],duration)
+            for limit in (1,10,60):
+                row['over_'+str(limit)+'s']+=int(duration>=limit)
+        self.last={k:e[k] for k in ('sequence','method','reason','phase','seconds','result','accepted_since_fs_sync_bytes')}
+        self.append(e)
+        self.overhead_seconds+=max(0.0,self.clock()-t)
+
+    def snapshot(self):
+        return dict(schema=1,journal=self.path.name if self.path is not None else None,
+                    started_calls=self.sequence,finished_calls=self.finished,durable_records=self.records,
+                    journal_errors=self.errors,last_journal_error=self.last_error,
+                    context_errors=self.telemetry_errors,overhead_seconds=self.overhead_seconds,
+                    journal_complete_so_far=self.path is not None and not self.errors and self.records==2*self.finished and self.sequence==self.finished,
+                    last_fs_sync_accepted_bytes=self.last_fs_accepted,
+                    write_phase_seconds=dict(self.write_phase_seconds),
+                    by_method={k:dict(v) for k,v in self.by_method.items()},
+                    by_reason={k:dict(v) for k,v in self.by_reason.items()},last=self.last)
+
+
 class SessionMetrics:
     """Monotonic session measurements, independent of the wall-clock timestamps.
 
@@ -1083,6 +1255,8 @@ class SessionMetrics:
                            resume_missing_files=0, resume_divergent_files=0,
                            resume_read_bytes=0, resume_checked_files=0)
         self.sync_seconds = 0.0
+        self.sync_audit = SyncAudit(clock, wall)
+        self.sync_pause_reason = None
         self.pause_since = None
         self.pause_reason = None
         self.pause_times = {}
@@ -1107,18 +1281,39 @@ class SessionMetrics:
         self.phase, self.since = phase, now
 
     @contextlib.contextmanager
-    def sync(self):
+    def sync(self, method='unspecified', reason='unspecified', *, validate=None, **details):
+        # Preserve the old write-sync counters; block buffer purges are traced
+        # separately and never charged against the copy-only time budget.
+        write_sync = method != 'block_flush'
+        if self.sync_pause_reason is not None:
+            details['pause_reason'] = self.sync_pause_reason
+        entry = self.sync_audit.begin(method, reason, self.phase, self.counts['written_bytes'], details)
+        checked = self.clock()
+        try:
+            if validate is not None:
+                validate()
+        except BaseException as exc:
+            self.sync_audit.end(entry, 0.0, exc, invoked=False, validation_seconds=max(0.0,self.clock()-checked))
+            raise
         start = self.clock()
-        self.sync_calls += 1
-        self.sync_active += 1
+        validation_seconds = max(0.0,start-checked)
+        if write_sync:
+            self.sync_calls += 1
+            self.sync_active += 1
+        error = None
         try:
             yield
-        except BaseException:
-            self.sync_failures += 1
+        except BaseException as exc:
+            error = exc
+            if write_sync:
+                self.sync_failures += 1
             raise
         finally:
-            self.sync_seconds += max(0.0, self.clock() - start)
-            self.sync_active -= 1
+            elapsed = max(0.0,self.clock()-start)
+            if write_sync:
+                self.sync_seconds += elapsed
+                self.sync_active -= 1
+            self.sync_audit.end(entry, elapsed, error, validation_seconds=validation_seconds)
 
     def mark_pause(self, reason=None):
         now = self.clock()
@@ -1160,9 +1355,11 @@ class SessionMetrics:
                     sync_active=bool(self.sync_active), final_sync_active=self.final_sync_active,
                     pause_seconds=wait,pause_seconds_by_reason=pauses,elapsed_excluding_pauses_seconds=max(0.0,seconds-wait),
                     sync_seconds=self.sync_seconds, sync_calls=self.sync_calls, sync_failures=self.sync_failures,
-                    periodic_sync_seconds=max(0.0, self.sync_seconds - (self.final_sync_seconds or 0.0)),
+                    sync_trace=self.sync_audit.snapshot(),
+                    copy_sync_seconds=self.sync_audit.write_phase_seconds.get('copy',0.0),
+                    periodic_sync_seconds=max(0.0, self.sync_audit.write_phase_seconds.get('copy',0.0) - (self.final_sync_seconds or 0.0)),
                     final_sync_seconds=self.final_sync_seconds, final_sync_success=self.final_sync_success,
-                    copy_excluding_sync_seconds=max(0.0, copy - self.sync_seconds) if copy is not None else None,
+                    copy_excluding_sync_seconds=max(0.0, copy - self.sync_audit.write_phase_seconds.get('copy',0.0)) if copy is not None else None,
                     copy_logical_bytes_per_second=rate(counts['written_bytes'], copy),
                     verified_logical_bytes_per_second=rate(counts['verified_bytes'], verify),
                     metadata=dict(self.metadata), previous_attempts=dict(self.previous),
@@ -1415,6 +1612,22 @@ def task_summary(state):
                   'Dernières transitions (journal complet : operations.log) :']
         for event in events[-12:]:
             lines.append(date(event.get('at')) + ' — ' + str(event.get('message') or ''))
+    trace = m.get('sync_trace')
+    if trace:
+        lines += ['', 'SYNCHRONISATIONS — INSTRUMENTATION',
+                  'Journal : ' + val(trace.get('journal')),
+                  'Appels commencés / terminés : ' + str(trace.get('started_calls',0)) + ' / ' + str(trace.get('finished_calls',0)),
+                  'Temps de copie dans les appels de synchronisation : ' + duration(m.get('copy_sync_seconds')),
+                  'Coût de collecte et de journalisation locale (hors appels) : ' + duration(trace.get('overhead_seconds')),
+                  'Trace complète au dernier état : ' + ('Oui' if trace.get('journal_complete_so_far') else 'Non / non confirmée'),
+                  'Erreurs de journal : ' + str(trace.get('journal_errors',0)) + ' ; ' + val(trace.get('last_journal_error')),
+                  'Erreurs de collecte : ' + str(trace.get('context_errors',0)),
+                  'Octets acceptés depuis la dernière synchronisation de volume : ' + volume(max(0,c['written_bytes']-trace.get('last_fs_sync_accepted_bytes',0))),
+                  'Les octets acceptés et les compteurs bloc ne certifient pas la persistance dans la mémoire flash.']
+        for title, table in (('Par méthode',trace.get('by_method') or {}),('Par déclencheur',trace.get('by_reason') or {})):
+            lines.append(title + ' :')
+            for name, row in sorted(table.items()):
+                lines.append(f"  {name} : {row['calls']} appels, {row['failures']} échecs, {row['refusals']} refus avant appel ; cumul {duration(row['seconds'])} ; moyenne {duration(row['seconds']/max(1,row['calls']))} ; max {duration(row['max_seconds'])} ; >=10 s : {row['over_10s']}")
     cancellation = state.get('cancellation')
     if cancellation:
         lines += ['', 'ANNULATION VOLONTAIRE',
@@ -1564,6 +1777,7 @@ class Reporter:
 
     def begin_session(self, config):
         self.metrics = SessionMetrics()
+        self.metrics.sync_audit.attach(self.job, self.gid, config['disk'])
         self.metrics.metadata.update(kernel=os.uname().release, machine=history_machine(),
             bios=optional_text('/sys/class/dmi/id/bios_version'), iso_bytes=config['iso_identity'][2])
         self.metrics.previous = previous_metrics(self.job, config)
@@ -1734,7 +1948,14 @@ class Guard:
         # All existing mount/identity and safe-point rules remain in force.
         # Never acknowledge a pause before its targeted synchronization succeeds.
         if flush or self.pause_flush:
-            (flush or self.pause_flush)()
+            metrics = self.reporter.metrics
+            if metrics is not None:
+                metrics.sync_pause_reason = reason
+            try:
+                (flush or self.pause_flush)()
+            finally:
+                if metrics is not None:
+                    metrics.sync_pause_reason = None
         phase, percent = self.reporter.state['phase'], self.reporter.state['percent']
         old_message = self.reporter.state['message']
         messages = {'manual':'Pause demandée.',
@@ -1794,9 +2015,12 @@ class FlushBatch:
         self.pending = False
         self.last = time.monotonic()
 
-    def flush(self):
-        self.check_mount()
-        with self.metrics.sync() if self.metrics else contextlib.nullcontext():
+    def flush(self, reason='explicit'):
+        if self.metrics is None:
+            self.check_mount()
+        with self.metrics.sync('syncfs', reason, validate=self.check_mount, batch_bytes=self.bytes,
+                batch_pending=self.pending, batch_age_seconds=max(0.0,time.monotonic()-self.last),
+                window_bytes=SYNC_WINDOW, window_seconds=SYNC_SECONDS) if self.metrics else contextlib.nullcontext():
             cmd('sync', '-f', self.dst)
         self.bytes = 0
         self.pending = False
@@ -1805,9 +2029,10 @@ class FlushBatch:
     def add(self, n):
         self.pending = True
         self.bytes += n
-        if self.bytes >= SYNC_WINDOW or time.monotonic() - self.last >= SYNC_SECONDS:
-            self.flush()
-
+        by_volume = self.bytes >= SYNC_WINDOW
+        by_time = time.monotonic() - self.last >= SYNC_SECONDS
+        if by_volume or by_time:
+            self.flush('batch_bytes_and_time' if by_volume and by_time else 'batch_bytes' if by_volume else 'batch_time')
 
 class DigestLengthError(RuntimeError):
     pass
@@ -1843,10 +2068,13 @@ def copy_file(source, target, size, guard, batch, tick, *, exclusive=False):
     with source.open('rb', buffering=0) as rf, target.open('xb' if exclusive else 'wb', buffering=0) as wf:
         advise(rf, sequential=True)
 
-        def flush_current():
+        def flush_current(reason):
             nonlocal flushed
-            batch.check_mount()
-            with metrics.sync() if metrics else contextlib.nullcontext():
+            if metrics is None:
+                batch.check_mount()
+            with metrics.sync('fdatasync', reason, validate=batch.check_mount, file_offset_bytes=done,
+                    file_bytes_since_fdatasync=done-flushed, file_size_bytes=size,
+                    window_bytes=CACHE_WINDOW) if metrics else contextlib.nullcontext():
                 os.fdatasync(wf.fileno())
             if done > flushed:
                 advise(wf, flushed, done - flushed)
@@ -1864,12 +2092,12 @@ def copy_file(source, target, size, guard, batch, tick, *, exclusive=False):
                     metrics.counts['written_bytes'] += n
             done += len(data)
             if done - flushed >= CACHE_WINDOW:
-                flush_current()
+                flush_current('file_cache_window')
             batch.add(len(data))
-            guard.check(lambda: (flush_current(), batch.flush()))
+            guard.check(lambda: (flush_current('pause_file'), batch.flush('pause_volume')))
             tick(len(data))
         if done >= CACHE_WINDOW:
-            flush_current()
+            flush_current('file_end')
         advise(rf)
     batch.add(0)
     if done != size:
@@ -2146,7 +2374,7 @@ def stage_copy(src, dst, dirs, files, guard, report, batch, resume, *, prepare_w
                     total=total, done=kept_bytes+written, written=written, copied=copied, retained=retained)
 
     for rel, size in planned:
-        guard.check(batch.flush)
+        guard.check(lambda: batch.flush('pause_between_files'))
         copy_file(src / rel, dst / rel, size, guard, batch, show)
         copied += 1
         metrics.counts['copied_files'] = copied
@@ -2155,7 +2383,7 @@ def stage_copy(src, dst, dirs, files, guard, report, batch, resume, *, prepare_w
     metrics.final_sync_active = True
     try:
         report.emit(2, 99, 'Synchronisation finale des écritures…', force=True)
-        batch.flush()
+        batch.flush('copy_final')
     except BaseException:
         metrics.final_sync_success = False
         raise
@@ -2772,7 +3000,7 @@ def stage_repair(src, dst, dirs, files, guard, report, batch, authorization, *, 
             target = repair_target(rel, ad, af)
             (dst / target).mkdir()  # no exist_ok: refuse concurrent additions
             batch.add(0)
-            batch.flush()
+            batch.flush('repair_directory')
             event('directory_created', path=rel.as_posix(), target=target.as_posix())
         total = sum(r['expected_bytes'] for r in planned)
         written = 0
@@ -2795,7 +3023,7 @@ def stage_repair(src, dst, dirs, files, guard, report, batch, authorization, *, 
             event('temporary_planned', path=rel.as_posix(), temporary=temp.as_posix())
             report.emit(2, state.get('percent', 50), 'Écriture temporaire : ' + rel.as_posix(), force=True)
             copy_file(src / rel, dst / temp, size, guard, batch, tick, exclusive=True)
-            batch.flush()
+            batch.flush('repair_temporary')
             # Best-effort targeted cache advice; the final cold pass is mandatory.
             with (dst / temp).open('rb', buffering=0) as f:
                 advise(f)
@@ -2810,7 +3038,7 @@ def stage_repair(src, dst, dirs, files, guard, report, batch, authorization, *, 
             batch.check_mount()
             os.replace(dst / temp, dst / target)
             batch.add(0)
-            batch.flush()
+            batch.flush('repair_replace')
             result['completed'].append(dict(path=rel.as_posix(), bytes=size, sha256=row['source_sha256']))
             result['pending_temp'] = result['pending_replace'] = None
             metrics.counts['copied_files'] = len(result['completed'])
@@ -2820,7 +3048,7 @@ def stage_repair(src, dst, dirs, files, guard, report, batch, authorization, *, 
         before = metrics.sync_seconds
         metrics.final_sync_active = True
         try:
-            batch.flush()
+            batch.flush('repair_final')
         except BaseException:
             metrics.final_sync_success = False
             raise
@@ -3372,6 +3600,12 @@ def perform(job, config, report, guard):
     if (p.get('label') or '').upper() != label.upper():
         fail('Étiquette inattendue après préparation de la clé.')
     metrics.metadata['filesystem'] = 'FAT32'
+    def preparation_flush_check():
+        fresh = current_disk(expected, user)
+        fresh_part = partition(fresh, part)
+        if (fresh_part.get('uuid') != part_uuid or fresh_part.get('partuuid') != p.get('partuuid') or
+                any(mounts(n) for n in walk(fresh)) or os.stat(part).st_rdev != part_device):
+            fail('Partition modifiée ou remontée avant synchronisation de la préparation.')
     if mode == 'create':
         # Complete minimal preparation durably before accepting a deferred
         # battery stop. Never flush a device identified only by its path.
@@ -3379,11 +3613,13 @@ def perform(job, config, report, guard):
         fresh_part = partition(fresh_disk, part)
         if fresh_part.get('uuid') != part_uuid or fresh_part.get('partuuid') != p.get('partuuid') or any(mounts(n) for n in walk(fresh_disk)):
             fail('Partition modifiée ou remontée avant synchronisation de la préparation.')
-        cmd('blockdev', '--flushbufs', part)
+        with metrics.sync('block_flush', 'preparation_partition', validate=preparation_flush_check):
+            cmd('blockdev', '--flushbufs', part)
         fresh_disk = current_disk(expected, user)
         if any(mounts(n) for n in walk(fresh_disk)) or partition(fresh_disk, part).get('partuuid') != p.get('partuuid'):
             fail('Partition modifiée ou remontée avant synchronisation GPT.')
-        cmd('blockdev', '--flushbufs', fresh_disk['path'])
+        with metrics.sync('block_flush', 'preparation_disk', validate=preparation_flush_check):
+            cmd('blockdev', '--flushbufs', fresh_disk['path'])
         device_check()
     cp['target'] = {'uuid': part_uuid, 'partuuid': p['partuuid'],
                     'label': label, 'path': part}
@@ -3410,8 +3646,9 @@ def perform(job, config, report, guard):
         return fresh
 
     def pause_flush():
-        mount_check()
-        cmd('sync', '-f', dst)
+        reason = ('battery_stop' if report.state.get('battery_stop') else 'user_cancel') if metrics.phase=='cleanup' else 'pause_mount'
+        with metrics.sync('syncfs', reason, validate=mount_check):
+            cmd('sync', '-f', dst)
 
     def reopen_usb(new_mode):
         nonlocal mount_mode
@@ -3421,7 +3658,8 @@ def perform(job, config, report, guard):
         guard.mount_check = None
         cmd('umount', '--', dst)
         checked_boundary()
-        cmd('blockdev', '--flushbufs', part)
+        with metrics.sync('block_flush', 'remount_'+new_mode, validate=checked_boundary):
+            cmd('blockdev', '--flushbufs', part)
         checked_boundary()
         guard.cancel(force_power=True)
         if source_identity(iso) != config['iso_identity']:
@@ -3448,7 +3686,8 @@ def perform(job, config, report, guard):
     guard.cancel(force_power=True)
     if mode != 'create':
         checked_boundary()
-        cmd('blockdev', '--flushbufs', part)
+        with metrics.sync('block_flush', 'initial_readonly', validate=checked_boundary):
+            cmd('blockdev', '--flushbufs', part)
         checked_boundary()
         guard.cancel(force_power=True)
     cmd('mount', '-o', mount_mode + ',nosuid,nodev,noexec,umask=077', part, dst)
@@ -6664,7 +6903,7 @@ def self_test():
             pass
         def add(self, n):
             pass
-        def flush(self):
+        def flush(self, reason='explicit'):
             self.flushes += 1
 
     class Tests(unittest.TestCase):
@@ -7288,6 +7527,113 @@ def self_test():
                     batch.flush()
             self.assertEqual(m.snapshot()['sync_calls'], 1)
             self.assertEqual(m.snapshot()['sync_failures'], 1)
+
+        def sync_trace_metrics(self):
+            m=SessionMetrics()
+            m.sync_audit.path=self.root/'sync-events.jsonl'
+            m.sync_audit.gid=os.getgid()
+            m.sync_audit.context=lambda: {}
+            return m
+
+        def sync_trace_rows(self,m):
+            return [json.loads(line) for line in m.sync_audit.path.read_text().splitlines()]
+
+        def test_sync_trace_pairs_and_scope(self):
+            m=self.sync_trace_metrics();m.switch('copy')
+            m.counts['written_bytes']=4096
+            with m.sync('fdatasync','file_end',file_bytes_since_fdatasync=4096): pass
+            with m.sync('syncfs','copy_final',batch_bytes=4096): pass
+            rows=self.sync_trace_rows(m)
+            self.assertEqual([x['event'] for x in rows],['start','end','start','end'])
+            self.assertEqual([x['sequence'] for x in rows],[1,1,2,2])
+            self.assertEqual(rows[1]['scope'],'file');self.assertEqual(rows[3]['scope'],'filesystem')
+            self.assertEqual(rows[2]['accepted_since_fs_sync_bytes'],4096)
+            self.assertEqual(m.sync_audit.last_fs_accepted,4096)
+            self.assertTrue(m.sync_audit.snapshot()['journal_complete_so_far'])
+
+        def test_sync_trace_error_does_not_confirm_checkpoint(self):
+            m=self.sync_trace_metrics();m.counts['written_bytes']=2048
+            with self.assertRaisesRegex(OSError,'USB EIO'):
+                with m.sync('syncfs','batch_bytes'): raise OSError('USB EIO')
+            self.assertEqual(m.sync_audit.last_fs_accepted,0)
+            self.assertEqual(m.sync_failures,1)
+            self.assertEqual(self.sync_trace_rows(m)[-1]['result'],'error')
+
+        def test_sync_trace_validation_refused_not_counted(self):
+            m=self.sync_trace_metrics();b=FlushBatch(self.dst,Mock(side_effect=RuntimeError('mount changed')),m)
+            with patch.object(module,'cmd') as command:
+                with self.assertRaisesRegex(RuntimeError,'mount changed'):b.flush()
+            command.assert_not_called();self.assertEqual(m.sync_calls,0)
+            row=self.sync_trace_rows(m)[-1]
+            self.assertEqual(row['result'],'refused');self.assertFalse(row['invoked'])
+            self.assertEqual(m.sync_audit.by_method['syncfs']['refusals'],1)
+
+        def test_sync_trace_block_purge_separate(self):
+            m=self.sync_trace_metrics();m.switch('copy')
+            with m.sync('block_flush','remount_ro'):pass
+            self.assertEqual(m.sync_calls,0);self.assertEqual(m.sync_seconds,0)
+            self.assertEqual(m.sync_audit.by_method['block_flush']['calls'],1)
+            self.assertNotIn('copy',m.sync_audit.write_phase_seconds)
+
+        def test_sync_trace_copy_vs_cleanup(self):
+            now=[0.0];m=SessionMetrics(lambda:now[0],lambda:100.)
+            m.switch('copy');now[0]=1
+            with m.sync('syncfs','batch_time'):now[0]=4
+            now[0]=5;m.switch('cleanup')
+            with m.sync('syncfs','battery_stop'):now[0]=9
+            a=m.snapshot()
+            self.assertEqual(a['sync_seconds'],7)
+            self.assertEqual(a['copy_sync_seconds'],3)
+            self.assertEqual(a['copy_excluding_sync_seconds'],2)
+            self.assertEqual(a['periodic_sync_seconds'],3)
+
+        def test_sync_trace_journal_error_does_not_hide_io_error(self):
+            m=self.sync_trace_metrics();m.sync_audit.path=self.root/'absent'/'sync.jsonl'
+            with self.assertRaisesRegex(OSError,'original'):
+                with m.sync('syncfs','batch_bytes'):raise OSError('original')
+            self.assertEqual(m.sync_failures,1)
+            self.assertGreater(m.sync_audit.errors,0)
+            self.assertFalse(m.sync_audit.snapshot()['journal_complete_so_far'])
+
+        def test_sync_trace_symlink_refused(self):
+            m=self.sync_trace_metrics();sentinel=self.root/'sentinel';sentinel.write_text('keep')
+            m.sync_audit.path.symlink_to(sentinel)
+            with m.sync('fdatasync','file_end'):pass
+            self.assertEqual(sentinel.read_text(),'keep')
+            self.assertFalse(m.sync_audit.snapshot()['journal_complete_so_far'])
+
+        def test_sync_trace_delta_bytes_and_reset(self):
+            a={k:10 for k in SyncAudit.BLOCK_KEYS};b={k:15 for k in SyncAudit.BLOCK_KEYS}
+            self.assertEqual(SyncAudit.block_delta({'block':a},{'block':b})['write_bytes'],2560)
+            b['write_sectors']=9
+            self.assertIsNone(SyncAudit.block_delta({'block':a},{'block':b}))
+            self.assertIsNone(SyncAudit.block_delta({},{}))
+
+        def test_sync_trace_batch_volume_trigger(self):
+            m=self.sync_trace_metrics();b=FlushBatch(self.dst,metrics=m)
+            with patch.object(module,'cmd') as command,patch.object(module,'SYNC_WINDOW',4),patch.object(module,'SYNC_SECONDS',100000):
+                b.add(3);command.assert_not_called();b.add(1)
+            command.assert_called_once_with('sync','-f',self.dst)
+            self.assertEqual(self.sync_trace_rows(m)[-1]['reason'],'batch_bytes')
+            self.assertEqual(b.bytes,0)
+
+        def test_sync_trace_batch_timer_trigger(self):
+            m=self.sync_trace_metrics();b=FlushBatch(self.dst,metrics=m);b.last-=100
+            with patch.object(module,'cmd') as command:
+                b.add(0)
+            command.assert_called_once_with('sync','-f',self.dst)
+            self.assertEqual(self.sync_trace_rows(m)[-1]['reason'],'batch_time')
+            self.assertEqual(self.sync_trace_rows(m)[-1]['details']['batch_bytes'],0)
+
+        def test_sync_trace_pause_cause(self):
+            m=self.sync_trace_metrics();m.sync_pause_reason='manual'
+            with m.sync('syncfs','pause_mount'):pass
+            self.assertEqual(self.sync_trace_rows(m)[-1]['details']['pause_reason'],'manual')
+
+        def test_sync_trace_started_only_after_abrupt_stop(self):
+            m=self.sync_trace_metrics();m.sync_audit.begin('syncfs','copy_final','copy',12,{})
+            self.assertEqual(len(self.sync_trace_rows(m)),1)
+            self.assertFalse(m.sync_audit.snapshot()['journal_complete_so_far'])
 
         def test_metrics_missing_and_divergent_observed(self):
             self.copy()

@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import stat
 import sys
 import tempfile
 import time
@@ -143,6 +144,7 @@ class Operation:
         self.history = self.root / 'Historique' / (self.name + '.json')
         self.io_log = self.root / 'Journaux' / (self.name + '_io.jsonl')
         self.verification_log = self.root / 'Journaux' / (self.name + '_verification.jsonl')
+        self.sync_log = self.root / 'Journaux' / (self.name + '_sync.jsonl')
         self.lock = self.index / (self.ident + '.lock')
         self.initial = dict(schema=1, id=self.ident, name=self.name, kind=kind, model=model or 'USB', iso=iso or None,
                             started=self.started, status='queued', message='Opération préparée.',
@@ -187,6 +189,15 @@ class Operation:
                 lines += ['Journal détaillé de vérification : ' + detail['verification_journal']]
             if detail.get('verification_export_error'):
                 lines += ['Export du journal de vérification : ' + str(detail['verification_export_error'])]
+            if detail.get('sync_journal'):
+                lines += ['Journal détaillé des synchronisations : ' + detail['sync_journal']]
+            if detail.get('sync_journal_status'):
+                check = detail['sync_journal_status']
+                lines += ['Appariement des appels : ' + ('complet' if check.get('complete') else 'non confirmé') +
+                          f" ({check.get('started',0)} commencés / {check.get('finished',0)} terminés)."]
+                if check.get('error'): lines += ['Trace : ' + str(check['error'])]
+            if detail.get('sync_export_error'):
+                lines += ['Export du journal de synchronisation : ' + str(detail['sync_export_error'])]
         atomic_text(self.report, '\n'.join(lines) + '\n')
         if record.get('engine') and isinstance(detail, dict) and detail.get('source_journal'):
             atomic_text(self.log.with_name(self.log.stem + '_service.log'), detail['source_journal'])
@@ -198,6 +209,8 @@ class Operation:
             index_entry['io_journal'] = str(self.io_log.relative_to(self.root))
         if record.get('engine') and isinstance(detail,dict) and detail.get('verification_journal'):
             index_entry['verification_journal'] = str(self.verification_log.relative_to(self.root))
+        if record.get('engine') and isinstance(detail,dict) and detail.get('sync_journal'):
+            index_entry['sync_journal'] = str(self.sync_log.relative_to(self.root))
         atomic_text(self.history, json.dumps(index_entry, ensure_ascii=False, indent=2) + '\n')
         atomic_text(self.record, json.dumps(record, ensure_ascii=False, indent=2) + '\n')
 
@@ -303,6 +316,48 @@ def append_io_journal(source, op, destination=None):
             return dst.tell()
 
 
+def sync_archive_status(path):
+    """Check paired start/end records at terminal reconciliation, bounded IO.
+
+    This is archive completeness only, not a successful USB operation.
+    The root service's result remains authoritative.
+    """
+    result=dict(started=0,finished=0,complete=False,unpaired_sequence=None,error=None)
+    pending=None
+    try:
+        fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK|os.O_CLOEXEC)
+        with os.fdopen(fd,'rb') as f:
+            st=os.fstat(f.fileno())
+            if not stat.S_ISREG(st.st_mode) or st.st_size>128*2**20:
+                raise ValueError('Journal non régulier ou trop volumineux pour contrôle automatique.')
+            while True:
+                line=f.readline(65537)
+                if not line: break
+                if len(line)>65536 or not line.endswith(b'\n'):
+                    raise ValueError('Dernière ligne incomplète ou excessive.')
+                e=json.loads(line)
+                if not isinstance(e,dict) or e.get('schema')!=1 or type(e.get('sequence')) is not int:
+                    raise ValueError('Entrée de synchronisation invalide.')
+                if e.get('event')=='start':
+                    if pending is not None or e['sequence']!=result['started']+1:
+                        raise ValueError('Début non apparié ou séquence discontinue.')
+                    result['started']+=1
+                    pending=tuple(e.get(k) for k in ('sequence','method','reason','phase'))
+                    result['unpaired_sequence']=pending[0]
+                elif e.get('event')=='end':
+                    if pending is None or pending!=tuple(e.get(k) for k in ('sequence','method','reason','phase')) or e.get('result') not in ('success','error','refused'):
+                        raise ValueError('Fin sans début correspondant.')
+                    result['finished']+=1
+                    pending=None; result['unpaired_sequence']=None
+                else:
+                    raise ValueError('Type d’événement inconnu.')
+        result['complete']=pending is None
+        if pending is not None: result['error']='Appel commencé ; résultat non enregistré.'
+    except (OSError,ValueError,TypeError) as exc:
+        result['error']=str(exc)
+    return result
+
+
 def engine_sync(job, *, root=None, index=None, unit_state=None):
     require_user()
     if not re.fullmatch(r'[0-9a-f]{32}', job.name):
@@ -354,7 +409,25 @@ def engine_sync(job, *, root=None, index=None, unit_state=None):
             detail['verification_journal'] = op.verification_log.name
     except (OSError,ValueError) as exc:
         detail['verification_export_error'] = str(exc)
-    key = f'{s["updated"]}:{status}:{len(original)}:{io_updated}:{io_size}:{detail.get("io_error")}:{verification_size}:{detail.get("verification_export_error")}'
+    sync_size = None
+    try:
+        source = job/'sync-events.jsonl'
+        if source.is_file():
+            sync_size = append_io_journal(source, op, op.sync_log)
+            detail['sync_journal'] = op.sync_log.name
+            if status in TERMINAL:
+                check = sync_archive_status(source)
+                trace = (s.get('metrics') or {}).get('sync_trace') or {}
+                # State may be older than the journal after abrupt termination.
+                if (trace.get('journal_errors') or sync_size != source.stat().st_size or
+                        check['started'] < trace.get('started_calls',0)):
+                    check.update(complete=False,error=check.get('error') or 'Collecte ou export incomplet.')
+                detail['sync_journal_status'] = check
+        elif ((s.get('metrics') or {}).get('sync_trace') or {}).get('started_calls'):
+            detail['sync_export_error'] = 'Journal source absent malgré des appels comptabilisés.'
+    except (OSError,ValueError) as exc:
+        detail['sync_export_error'] = str(exc)
+    key = f'{s["updated"]}:{status}:{len(original)}:{io_updated}:{io_size}:{detail.get("io_error")}:{verification_size}:{detail.get("verification_export_error")}:{sync_size}:{detail.get("sync_export_error")}:{detail.get("sync_journal_status")}'
     path = op.event(message, status, detail, engine=True, key=key, source_updated=s['updated'])
     return path, status
 
@@ -560,6 +633,47 @@ def self_test():
             with self.assertRaisesRegex(ValueError,'différent'):
                 append_io_journal(source,op,op.verification_log)
             self.assertEqual(op.verification_log.read_text(),'bad\n')
+
+        def sync_fixture(self,event,sequence=1,**change):
+            d=dict(schema=1,event=event,sequence=sequence,method='syncfs',reason='copy_final',phase='copy')
+            if event=='end':d.update(result='success')
+            d.update(change);return json.dumps(d)+'\n'
+
+        def test_sync_archive_pairs(self):
+            p=Path(self.temp.name)/'sync.jsonl';atomic_text(p,self.sync_fixture('start')+self.sync_fixture('end'))
+            r=sync_archive_status(p);self.assertTrue(r['complete']);self.assertEqual(r['finished'],1)
+
+        def test_sync_archive_unpaired(self):
+            p=Path(self.temp.name)/'sync.jsonl';atomic_text(p,self.sync_fixture('start'))
+            r=sync_archive_status(p);self.assertFalse(r['complete']);self.assertEqual(r['unpaired_sequence'],1)
+
+        def test_sync_archive_wrong_pair_and_truncated(self):
+            p=Path(self.temp.name)/'sync.jsonl'
+            for tail in (self.sync_fixture('end',2),'{"event":',self.sync_fixture('end',reason='other')):
+                atomic_text(p,self.sync_fixture('start')+tail)
+                self.assertFalse(sync_archive_status(p)['complete'])
+
+        def test_sync_archive_refusal_is_paired_not_success(self):
+            p=Path(self.temp.name)/'sync.jsonl';atomic_text(p,self.sync_fixture('start')+self.sync_fixture('end',result='refused'))
+            self.assertTrue(sync_archive_status(p)['complete'])
+
+        def test_sync_archive_incremental_and_terminal(self):
+            job=Path(self.temp.name)/('7'*32);job.mkdir()
+            state=dict(mode='create',iso='ref.iso',started=10,updated=11,status='running',message='Copie',unit='a',bilan='Bilan')
+            atomic_text(job/'state.json',json.dumps(state))
+            source=job/'sync-events.jsonl';atomic_text(source,self.sync_fixture('start'))
+            path,_=engine_sync(job,root=self.root,index=self.index)
+            journal=next((self.root/'Journaux').glob('*_sync.jsonl'))
+            self.assertEqual(journal.read_text(),source.read_text())
+            with source.open('a') as f:f.write(self.sync_fixture('end')+self.sync_fixture('start',2))
+            state.update(status='interrupted',updated=12);atomic_text(job/'state.json',json.dumps(state))
+            for i in range(2):engine_sync(job,root=self.root,index=self.index)
+            self.assertEqual(journal.read_text(),source.read_text())
+            detail=read_json(path.with_suffix('.json'))['detail']
+            self.assertFalse(detail['sync_journal_status']['complete'])
+            self.assertEqual(detail['sync_journal_status']['unpaired_sequence'],2)
+            history=next((self.root/'Historique').glob('*.json'))
+            self.assertEqual(self.root/read_json(history)['sync_journal'],journal)
 
         def test_no_duplicates_engine(self):
             job = Path(self.temp.name) / ('b'*32); job.mkdir()
