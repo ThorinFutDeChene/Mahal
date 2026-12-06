@@ -98,7 +98,7 @@ def prerequisites(fs):
     return tools
 
 
-def run_tool(argv, fds):
+def run_tool(argv, fds, *, capture=None):
     """Fixed arguments, no shell. Children retain the common lock until exit.
 
     Do not kill mkfs/parted to meet an artificial deadline. A blocked kernel
@@ -106,17 +106,24 @@ def run_tool(argv, fds):
     exit code as success. All tools are selected from the fixed system PATH.
     """
     with tempfile.TemporaryFile() as output:
-        result=subprocess.run(argv,stdin=subprocess.DEVNULL,stdout=output,stderr=subprocess.STDOUT,
-                              pass_fds=tuple(fds),env={'PATH':TOOL_PATH,'LC_ALL':'C'},check=False)
-        size=os.fstat(output.fileno()).st_size
-        if size>MAX_OUTPUT:
-            output.seek(size-16384)
-        else:
-            output.seek(0)
-        text=output.read(min(size,MAX_OUTPUT)).decode('utf-8','replace')
-        # The protected report stays bounded even for unexpected verbose tools.
-        return dict(code=result.returncode,output=text[:16384] if size<=16384 else text[-16384:],
-                    output_bytes=size,output_truncated=size>16384)
+        result=None; error=None
+        try:
+            result=subprocess.run(argv,stdin=subprocess.DEVNULL,stdout=output,stderr=subprocess.STDOUT,
+                                  pass_fds=tuple(fds),env={'PATH':TOOL_PATH,'LC_ALL':'C'},check=False)
+            size=os.fstat(output.fileno()).st_size
+            if size>MAX_OUTPUT:
+                output.seek(size-16384)
+            else:
+                output.seek(0)
+            text=output.read(min(size,MAX_OUTPUT)).decode('utf-8','replace')
+            return dict(code=result.returncode,output=text[:16384] if size<=16384 else text[-16384:],
+                        output_bytes=size,output_truncated=size>16384)
+        except BaseException as exc:
+            error=str(exc) or type(exc).__name__; raise
+        finally:
+            if capture is not None:
+                capture.from_file(output,code=result.returncode if result is not None else None,
+                                  complete=result is not None,error=error)
 
 
 @contextlib.contextmanager
@@ -206,7 +213,7 @@ def blkid_result(text,fs):
     return values
 
 
-def run(engine,request,user,lock_fd,save,*,stop=lambda:False):
+def run(engine,request,user,lock_fd,save,*,stop=lambda:False,archive_factory=None):
     """Return a report, never a global capacity or integrity verdict."""
     r=dict(schema=1,protocol='test-volume-preparation-v1',status='running',ready=False,
            operation_id=request['operation_id'],requested_filesystem=request['filesystem'],
@@ -236,7 +243,16 @@ def run(engine,request,user,lock_fd,save,*,stop=lambda:False):
             if validate_call is not None: validate_call()
         except Exception as exc:
             event.update(result='refused',error=str(exc)); save(r); raise
-        result=run_tool([tools[name],*map(str,args)],(lock_fd,*extra_fds))
+        capture=archive_factory(name) if archive_factory is not None and name in ('fsck.fat','fsck.exfat') else None
+        try:
+            if capture is None:
+                result=run_tool([tools[name],*map(str,args)],(lock_fd,*extra_fds))
+            else:
+                result=run_tool([tools[name],*map(str,args)],(lock_fd,*extra_fds),capture=capture)
+        finally:
+            if capture is not None:
+                event['tool_archive']=capture.finish()
+                save(r)
         event.update(result='finished',**result); save(r)
         require(result['code']==0 and result['output_bytes']<=MAX_OUTPUT,
                 name+' : échec ou sortie excessive (code '+str(result['code'])+').')
@@ -368,7 +384,8 @@ def supervise(engine,payload):
             stopped=True
         previous={sig:signal.signal(sig,on_stop) for sig in (signal.SIGTERM,signal.SIGINT)}
         try:
-            result=run(engine,request,user,fd,save,stop=lambda:stopped)
+            archive_factory=engine.load_tool_output().protected_factory(engine,uid,gid,request['operation_id'])
+            result=run(engine,request,user,fd,save,stop=lambda:stopped,archive_factory=archive_factory)
             print(json.dumps(result,ensure_ascii=True,allow_nan=False),flush=True)
             return 0 if result['ready'] else 1
         finally:

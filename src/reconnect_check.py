@@ -155,7 +155,7 @@ def f3_manifest(items, ref):
     return items
 
 
-def f3_scan(dfd, ref, f3, benchmark, check, emit, lock_fd):
+def f3_scan(dfd, ref, f3, benchmark, check, emit, lock_fd, *, archive_factory=None):
     r=dict(verified_bytes=0,ok_bytes=None,lost_bytes=None,cleanup='retained')
     tfd=None; start=time.monotonic()
     try:
@@ -165,7 +165,7 @@ def f3_scan(dfd, ref, f3, benchmark, check, emit, lock_fd):
             check(); st=os.stat(ref['directory'],dir_fd=dfd,follow_symlinks=False)
             require(stat.S_ISDIR(st.st_mode) and f3.same_inode(st,os.fstat(tfd)) and benchmark.fd_mount(tfd)==benchmark.fd_mount(dfd) and os.listdir(dfd)==[ref['directory']], 'Dossier F3 ou montage modifié.')
         guard(); items=f3_manifest(f3.inventory(tfd),ref); before=f3.signature(items)
-        rc,output=f3.run_tool(f3.F3_READ,tfd,ref['count'],guard,emit,'read',ref['bytes'],lock_fd)
+        rc,output=f3.run_recorded(r,archive_factory,f3.F3_READ,tfd,ref['count'],guard,emit,'read',ref['bytes'],lock_fd)
         r.update(f3read_exit=rc,f3read_output_tail=output)
         guard(); require(f3.signature(f3_manifest(f3.inventory(tfd),ref))==before,'Inventaire modifié pendant F3read.')
         counts=f3.parse_summary(output,ref['bytes']); r.update(counts,verified_bytes=counts['ok_bytes']+counts['lost_bytes'])
@@ -246,7 +246,11 @@ def worker(engine,req,lock_fd,*,raw_fd=None):
         proof=transition(ref,expected,engine.boot_id())
         support=engine.support_metadata(disk)
         check()
-        r=raw_scan(raw_fd,ref,raw.pattern,check,emit) if raw_fd is not None else f3_scan(fd,ref,b.load_f3(),b,check,emit,lock_fd)
+        if raw_fd is not None:
+            r=raw_scan(raw_fd,ref,raw.pattern,check,emit)
+        else:
+            archives=engine.load_tool_output().user_factory(engine,req.get('operation_id'),fd)
+            r=f3_scan(fd,ref,b.load_f3(),b,check,emit,lock_fd,archive_factory=archives)
         r.update(profile=kind,schema=2,bytes=ref['bytes'],reference=ref,origin_report=ref['origin'],written_bytes=0,read_only=True,boot_id=engine.boot_id(),reconnection=proof,disk=expected,support=support,environment=dict(kernel=os.uname().release,machine=engine.history_machine()),mahal_version=engine.VERSION,timestamp=dt.datetime.now(dt.timezone.utc).isoformat())
         if kind=='f3-read': r['volume']=dict(filesystem=ref['filesystem'],uuid=ref['uuid'],partuuid=ref['partuuid'],capacity_bytes=ref['volume_bytes'])
         r.update(power.audit())
@@ -389,6 +393,7 @@ def show_dialog(parent,engine,reports,user):
     if not h.show_selection_warning(parent,reports,req['reference']['support'],'verify',engine.user_dir(os.getuid())): return
     if not engine.confirm_power(parent): return
     kind=req['reference']['kind']; op=reports.Operation('relecture-brute' if kind=='raw-read' else 'relecture-f3',req['reference']['support']['model'])
+    if kind=='f3-read': req['operation_id']=op.ident
     detail=dict(profile=kind,reference=req['reference'],origin_report=req['reference']['origin'],disk=req['disk'],support=req['reference']['support'],bytes=req['reference']['bytes'],written_bytes=0,read_only=True,environment=dict(kernel=os.uname().release,machine=engine.history_machine()),mahal_version=engine.VERSION)
     op.event('Relecture RO demandée après reconnexion déclarée.',detail=detail)
     p=Gtk.Dialog(title='Mahal — Relecture en cours',transient_for=parent,modal=True); p.set_default_size(780,450)

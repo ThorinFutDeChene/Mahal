@@ -132,7 +132,7 @@ def tool_available():
     return all(os.path.isfile(p) and os.access(p, os.X_OK) for p in (F3_WRITE,F3_READ))
 
 
-def run_tool(tool, tfd, count, check, emit, phase, total, lock_fd=None):
+def run_tool(tool, tfd, count, check, emit, phase, total, lock_fd=None, *, capture=None):
     """Run fixed distro binaries inside the descriptor-pinned test directory.
 
     Forward a read-only system lock fd so an orphaned tool still holds the
@@ -156,7 +156,9 @@ def run_tool(tool, tfd, count, check, emit, phase, total, lock_fd=None):
             if ready:
                 data = os.read(proc.stdout.fileno(),65536)
                 if not data:
+                    if capture is not None: capture.eof=True
                     break
+                if capture is not None: capture.feed(data)
                 tail.extend(data)
                 if len(tail) > TAIL_LIMIT:
                     del tail[:-TAIL_LIMIT]
@@ -186,10 +188,40 @@ def run_tool(tool, tfd, count, check, emit, phase, total, lock_fd=None):
                 with contextlib.suppress(ProcessLookupError):
                     proc.kill()
                 proc.wait()
+        # After a cooperative stop, retain any remaining pipe bytes. Never
+        # wait indefinitely for a descriptor inherited by an unrelated child.
+        if capture is not None:
+            capture.code=proc.returncode
+            try:
+                deadline=time.monotonic()+2
+                while not capture.eof and time.monotonic()<deadline:
+                    if not select.select([proc.stdout],[],[],.1)[0]: continue
+                    data=os.read(proc.stdout.fileno(),65536)
+                    if not data:
+                        capture.eof=True; break
+                    capture.feed(data)
+            except OSError:
+                # Missing EOF is reflected in the archive; the original tool
+                # exception and its cancellation semantics remain unchanged.
+                capture.eof=False
         proc.stdout.close()
 
 
-def run(dfd, guard, cancelled, emit, *, fd_mount, lock_fd=None, retain=False, write_only=False):
+def run_recorded(report, factory, tool, tfd, count, check, emit, phase, total, lock_fd):
+    if factory is None:
+        return run_tool(tool,tfd,count,check,emit,phase,total,lock_fd)
+    capture=factory(Path(tool).name)
+    error=None
+    try:
+        return run_tool(tool,tfd,count,check,emit,phase,total,lock_fd,capture=capture)
+    except BaseException as exc:
+        error=str(exc) or type(exc).__name__
+        raise
+    finally:
+        report.setdefault('tool_outputs',{})[phase]=capture.finish(error=error)
+
+
+def run(dfd, guard, cancelled, emit, *, fd_mount, lock_fd=None, retain=False, write_only=False, archive_factory=None):
     report = dict(profile='f3-free-space',status='error',integrity=None,
                   verdict='inconclusive',bytes=0,cleanup='not-created',sync_confirmed=False,
                   method='f3write + fsync ciblé + f3read ; sans reconnexion',
@@ -233,7 +265,7 @@ def run(dfd, guard, cancelled, emit, *, fd_mount, lock_fd=None, retain=False, wr
         count=min(MAX_FILES,(free+GIB-1)//GIB+1)
         emit('write',0,free,None,'F3 : remplissage de l’espace libre ; ne retirez pas la clé.')
         start=time.monotonic()
-        rc,output=run_tool(F3_WRITE,tfd,count,check,emit,'write',free,lock_fd)
+        rc,output=run_recorded(report,archive_factory,F3_WRITE,tfd,count,check,emit,'write',free,lock_fd)
         report.update(f3write_exit=rc,f3write_output_tail=output,write_seconds=time.monotonic()-start)
         if rc!=0:
             raise RuntimeError('Échec f3write ; résultat non concluant.')
@@ -262,7 +294,7 @@ def run(dfd, guard, cancelled, emit, *, fd_mount, lock_fd=None, retain=False, wr
             return report
         emit('read',0,total,None,'F3 : relecture et contrôle des secteurs écrits.')
         start=time.monotonic()
-        rc,output=run_tool(F3_READ,tfd,len(items),check,emit,'read',total,lock_fd)
+        rc,output=run_recorded(report,archive_factory,F3_READ,tfd,len(items),check,emit,'read',total,lock_fd)
         report.update(f3read_exit=rc,f3read_output_tail=output,read_seconds=time.monotonic()-start)
         check()
         if signature(inventory(tfd))!=before:
@@ -333,8 +365,10 @@ def summary(r):
     if isinstance(r.get('coverage_fraction'),(int,float)):
         lines.append(f"Couverture de l’espace libre initial : {100*r['coverage_fraction']:.2f} %")
     for key,label in [('free_before_bytes','Espace libre initial'),('written_bytes','Écrit'),('verified_bytes','Vérifié'),('ok_bytes','Données conformes'),('lost_bytes','Données perdues'),('corrupted_bytes','Corrompu'),('changed_bytes','Modifié'),('overwritten_bytes','Écrasé')]:
-        if key in r:
+        if type(r.get(key)) is int:
             lines.append(f'{label} : {r[key]/MIB:.2f} Mio ({r[key]} octets)')
+        elif key in r:
+            lines.append(label+' : non mesuré')
     if r.get('error'):
         lines.append(r['error'])
     if r.get('cleanup')=='retained':
@@ -347,7 +381,15 @@ def summary(r):
         t=r.get('cold_transition') or {}
         lines.append('Cycle à froid : démontage '+str(t.get('unmounted'))+' ; FSCK -n '+str(t.get('fsck_exit'))+' ; purge '+str(t.get('flush_confirmed'))+' ; montage RO '+str(t.get('mounted_ro'))+'.')
         if t.get('seconds') is not None: lines.append(f"Transition : {t['seconds']:.2f} s")
+        a=t.get('fsck_archive') or {}
+        if a:
+            lines.append('Sortie FSCK : '+str(a.get('user_file') or a.get('file') or 'indisponible')+' — '+
+                         ('intégrale' if a.get('complete') else 'partielle / non confirmée')+
+                         (' ; export utilisateur non confirmé' if a.get('exported') is False else ''))
     lines.append('Test de volume, pas de certification de toute la mémoire. Pas de reconnexion entre écriture et lecture.')
+    for label, archive in (r.get('tool_outputs') or {}).items():
+        lines.append('Sortie '+str(label)+' : '+str(archive.get('file') or 'indisponible')+' — '+
+                     ('intégrale' if archive.get('complete') else 'partielle / non confirmée'))
     return '\n'.join(lines)
 
 
@@ -537,6 +579,36 @@ def self_test():
                 r=run(self.fd,self.guard,lambda:False,lambda *e:None,fd_mount=self.mount)
             self.assertIn('non installé',r['error'])
             self.assertEqual(os.listdir(self.fd),[])
+        def test_original_output_capture(self):
+            import importlib.util
+            spec=importlib.util.spec_from_file_location('mahal_archive_test',Path(__file__).with_name('tool_output.py'))
+            archive=importlib.util.module_from_spec(spec);spec.loader.exec_module(archive)
+            with tempfile.TemporaryDirectory() as external:
+                folder=Path(external);script=folder/'f3write'
+                data=b'begin\r'+b'x'*(TAIL_LIMIT+4096)+b'\xff\x00end\n'
+                script.write_text('#!/usr/bin/python3\nimport os\nos.write(1,b"begin\\r"+b"x"*'+str(TAIL_LIMIT+4096)+'+b"\\xff\\x00end\\n")\n')
+                script.chmod(0o700); report={}
+                with patch.object(module,'F3_WRITE',str(script)):
+                    rc,out=run_recorded(report,lambda tool:archive.Capture(folder,'a'*32,tool),str(script),self.fd,1,lambda:None,lambda *e:None,'write',SIZE,None)
+                a=report['tool_outputs']['write']
+                self.assertEqual(rc,0);self.assertTrue(a['complete'],a)
+                self.assertEqual((folder/a['file']).read_bytes(),data)
+                self.assertNotIn('begin',out);self.assertTrue(out.endswith('end\n'))
+        def test_partial_output_capture_after_cancellation(self):
+            import importlib.util
+            spec=importlib.util.spec_from_file_location('mahal_archive_test',Path(__file__).with_name('tool_output.py'))
+            archive=importlib.util.module_from_spec(spec);spec.loader.exec_module(archive)
+            with tempfile.TemporaryDirectory() as external:
+                folder=Path(external);script=folder/'f3write'
+                script.write_text('#!/usr/bin/python3\nimport os,time\nos.write(1,b"prefix\\r")\ntime.sleep(10)\n');script.chmod(0o700)
+                a=archive.Capture(folder,'a'*32,'f3write');report={}
+                def check():
+                    if a.observed: raise Stop('cancelled')
+                with patch.object(module,'F3_WRITE',str(script)):
+                    with self.assertRaises(Stop):
+                        run_recorded(report,lambda tool:a,str(script),self.fd,1,check,lambda *e:None,'write',SIZE,None)
+                saved=report['tool_outputs']['write'];self.assertNotEqual(saved['returncode'],0)
+                self.assertEqual((folder/saved['file']).read_bytes(),b'prefix\r');self.assertEqual(saved['tool_error'],'cancelled')
         def test_subprocess_cwd_and_lock_fd(self):
             with tempfile.TemporaryDirectory() as external:
                 script=Path(external)/'f3-fake'

@@ -629,7 +629,8 @@ def worker(engine, payload, selection, lock_fd=None):
         guard = MountGuard(path, dfd, node['maj:min'], payload['disk'])
         usb = engine.load_diagnostics().usb_details(engine.load_diagnostics().block_sysfs(disk['kname']))
         if kind == 'f3-free-space':
-            report = load_f3().run(dfd, guard, cancelled, emit, fd_mount=fd_mount, lock_fd=lock_fd, retain=selection=='f3-keep')
+            archive_factory=engine.load_tool_output().user_factory(engine,payload.get('operation_id'),dfd)
+            report = load_f3().run(dfd, guard, cancelled, emit, fd_mount=fd_mount, lock_fd=lock_fd, retain=selection=='f3-keep',archive_factory=archive_factory)
         else:
             report = (run_small_files(dfd, guard, cancelled, emit) if kind == "small-files"
                       else run_io(dfd, total, guard, cancelled, emit))
@@ -902,7 +903,7 @@ def show_dialog(parent, payload, executable, reports, *, raw=False, history_cont
             payload.update(confirmation='F3FROID',boot_id=Path('/proc/sys/kernel/random/boot_id').read_text().strip())
         try:
             operation = reports.Operation({'small-files':'benchmark-petits-fichiers','prolonged':'benchmark-prolonge','sequential':'benchmark-sequentiel','f3-free-space':'integrite-f3','raw-full':'integrite-bloc','f3probe':'capacite-f3probe','f3-clean':'nettoyage-f3'}[kind], payload['disk'].get('model') or 'USB')
-            if selection=='f3-cold': payload['operation_id']=operation.ident
+            if is_f3: payload['operation_id']=operation.ident
             progress_detail = dict(history_context or {})
             progress_detail.update(profile=kind, disk=dict(payload['disk']), status='running', verdict='inconclusive')
             if selection=='f3-cold': progress_detail['protocol']='f3-cold-v1'

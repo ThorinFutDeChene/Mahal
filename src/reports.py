@@ -24,6 +24,21 @@ LABEL = {'success': 'Réussie', 'error': 'Échouée', 'cancelled': 'Annulée',
 STORE = Path('/var/lib/thorinux-cle-usb-v2')
 
 
+def load_tool_output():
+    import importlib.util
+    name = 'mahal_tool_output'
+    if name not in sys.modules:
+        spec = importlib.util.spec_from_file_location(name, Path(__file__).with_name('tool_output.py'))
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[name] = module
+        try:
+            spec.loader.exec_module(module)
+        except BaseException:
+            sys.modules.pop(name, None)
+            raise
+    return sys.modules[name]
+
+
 def require_user():
     if os.geteuid() == 0 or os.getuid() == 0:
         raise RuntimeError('Les rapports utilisateur ne doivent jamais être écrits en root.')
@@ -175,7 +190,12 @@ class Operation:
             lines += ['', 'Journal source complet : ' + self.log.stem + '_service.log',
                       'Mesures détaillées et journal source également disponibles dans le fichier JSON associé.']
         elif detail is not None:
-            lines += ['', 'DÉTAILS', detail if isinstance(detail, str) else json.dumps(detail, ensure_ascii=False, indent=2)]
+            shown=detail
+            if isinstance(detail,dict) and isinstance(detail.get('tool_output_original'),dict):
+                shown=dict(detail)
+                shown['tool_output_original']={k:v for k,v in detail['tool_output_original'].items() if k!='data_b64'}
+                shown['tool_output_original']['data_location']='Octets originaux base64 dans le rapport JSON associé.'
+            lines += ['', 'DÉTAILS', shown if isinstance(shown,str) else json.dumps(shown,ensure_ascii=False,indent=2)]
         elif record.get('detail') is not None:
             lines += ['', 'DÉTAILS', str(record['detail'])]
         if record.get('engine') and isinstance(detail, dict):
@@ -198,6 +218,13 @@ class Operation:
                 if check.get('error'): lines += ['Trace : ' + str(check['error'])]
             if detail.get('sync_export_error'):
                 lines += ['Export du journal de synchronisation : ' + str(detail['sync_export_error'])]
+            if detail.get('fsck_archive'):
+                archive=detail['fsck_archive']
+                lines += ['Sortie originale FSCK : '+str(archive.get('file'))+' — '+
+                          ('intégrale' if archive.get('complete') else 'partielle / non confirmée'),
+                          'SHA-256 : '+str(archive.get('sha256'))]
+            if detail.get('fsck_archive_error'):
+                lines += ['Export FSCK non confirmé : '+str(detail['fsck_archive_error'])]
         atomic_text(self.report, '\n'.join(lines) + '\n')
         if record.get('engine') and isinstance(detail, dict) and detail.get('source_journal'):
             atomic_text(self.log.with_name(self.log.stem + '_service.log'), detail['source_journal'])
@@ -427,7 +454,13 @@ def engine_sync(job, *, root=None, index=None, unit_state=None):
             detail['sync_export_error'] = 'Journal source absent malgré des appels comptabilisés.'
     except (OSError,ValueError) as exc:
         detail['sync_export_error'] = str(exc)
-    key = f'{s["updated"]}:{status}:{len(original)}:{io_updated}:{io_size}:{detail.get("io_error")}:{verification_size}:{detail.get("verification_export_error")}:{sync_size}:{detail.get("sync_export_error")}:{detail.get("sync_journal_status")}'
+    fat=s.get('fat_check') or {}
+    if fat and (fat.get('status')!='running' or status in TERMINAL):
+        try:
+            detail['fsck_archive']=load_tool_output().export_engine_fsck(job,op,fat,status)
+        except (OSError,ValueError,TypeError) as exc:
+            detail['fsck_archive_error']=str(exc)
+    key = f'{s["updated"]}:{status}:{len(original)}:{io_updated}:{io_size}:{detail.get("io_error")}:{verification_size}:{detail.get("verification_export_error")}:{sync_size}:{detail.get("sync_export_error")}:{detail.get("sync_journal_status")}:{detail.get("fsck_archive")}:{detail.get("fsck_archive_error")}'
     path = op.event(message, status, detail, engine=True, key=key, source_updated=s['updated'])
     return path, status
 

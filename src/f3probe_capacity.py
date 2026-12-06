@@ -270,6 +270,7 @@ def run(engine, expected, fd, lock_fd, emit):
             with subprocess.Popen(command(probe,version),stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,
                                   env=child_env,pass_fds=(fd,lock_fd),start_new_session=True) as proc:
                 rc,data,truncated,reason,seconds=collect(proc,check,emit)
+            r['tool_output_original']=engine.load_tool_output().inline_bytes(data,truncated=truncated,returncode=rc)
             clean=data.replace(MARK,b'')
             try:
                 text=clean.decode('utf-8'); encoding_ok=True

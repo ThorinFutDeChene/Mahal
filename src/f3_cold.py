@@ -96,7 +96,7 @@ def partition_geometry(engine, fd, request):
             raw.ioctl_number(fd,raw.BLKGETSIZE64,'=Q') == v['size'], 'Instance ou capacité du volume modifiée.')
 
 
-def flush_partition(engine, request, user, lock_fd, check):
+def flush_partition(engine, request, user, lock_fd, check, *, capture=None):
     """Fixed root action. No user archive, filesystem path or shell command."""
     check(); _, node, _ = selected(engine, request,user,mounted=False)
     v = request['selected_volume']; tool = fsck_tool(node['fstype'])
@@ -106,25 +106,36 @@ def flush_partition(engine, request, user, lock_fd, check):
             check(); partition_geometry(engine,fd,request); selected(engine,request,user,mounted=False)
         boundary()
         with tempfile.TemporaryFile() as log:
-            proc = subprocess.Popen([tool,'-n',f'/proc/self/fd/{fd}'], pass_fds=(fd,lock_fd),
-                                    stdin=subprocess.DEVNULL,stdout=log,stderr=subprocess.STDOUT,
-                                    env={'LC_ALL':'C','PATH':'/usr/sbin:/usr/bin:/sbin:/bin'})
-            started=time.monotonic()
+            proc=None; rc=None; completed=False; error=None
             try:
+                proc = subprocess.Popen([tool,'-n',f'/proc/self/fd/{fd}'], pass_fds=(fd,lock_fd),
+                                        stdin=subprocess.DEVNULL,stdout=log,stderr=subprocess.STDOUT,
+                                        env={'LC_ALL':'C','PATH':'/usr/sbin:/usr/bin:/sbin:/bin'})
+                started=time.monotonic()
                 while proc.poll() is None:
                     boundary()
                     require(time.monotonic()-started < FSCK_TIMEOUT and os.fstat(log.fileno()).st_size <= FSCK_MAX,
                             'Contrôle structurel trop long ou sortie excessive.')
                     time.sleep(.25)
+                rc=proc.returncode; completed=True
                 boundary()
                 require(os.fstat(log.fileno()).st_size <= FSCK_MAX,'Sortie FSCK excessive.')
-                log.seek(max(0,os.fstat(log.fileno()).st_size-8192)); output=log.read(8192).decode('utf-8','replace')
-                rc=proc.returncode
+                # The exact bytes are in the protected archive, not on the
+                # control socket. Bound even JSON-escaped non-ASCII excerpts.
+                log.seek(max(0,os.fstat(log.fileno()).st_size-1500)); output=log.read(1500).decode('utf-8','replace')
+            except BaseException as exc:
+                error=str(exc) or type(exc).__name__
+                raise
             finally:
-                if proc.poll() is None:
-                    proc.terminate()
-                    try: proc.wait(timeout=5)
-                    except subprocess.TimeoutExpired: proc.kill(); proc.wait()
+                try:
+                    if proc is not None and proc.poll() is None:
+                        proc.terminate()
+                        try: proc.wait(timeout=5)
+                        except subprocess.TimeoutExpired: proc.kill(); proc.wait()
+                finally:
+                    if capture is not None:
+                        capture.from_file(log,code=proc.returncode if proc is not None else None,
+                                          complete=completed,error=error)
         reply=dict(ok=False,fsck_exit=rc,fsck_output_tail=output,flush_confirmed=False)
         if rc != 0:
             reply['error']='FSCK sans réparation non concluant ou anomalie détectée ; aucune lecture F3 autorisée.'
@@ -164,9 +175,16 @@ def supervise(engine, uid, gid, request, lock_fd):
                     engine.require_safe_power()
                     require(proc.poll() is None and not select.select([parent],[],[],0)[0],
                             'Worker arrêté ou transition annulée.')
-                try: reply=flush_partition(engine,q,user,lock_fd,check)
+                tool_name={'vfat':'fsck.fat','exfat':'fsck.exfat'}[q['selected_volume']['fstype']]
+                capture=engine.load_tool_output().protected_factory(engine,uid,gid,q['operation_id'])(tool_name)
+                reply=None
+                try: reply=flush_partition(engine,q,user,lock_fd,check,capture=capture)
                 except Exception as exc: reply=dict(ok=False,flush_confirmed=False,error=str(exc)[:1000])
-                parent.sendall(json.dumps(reply,ensure_ascii=True).encode('ascii'))
+                finally: archive=capture.finish(error=reply.get('error') if reply is not None else 'Transition interrompue.')
+                reply['fsck_archive']=archive
+                encoded=json.dumps(reply,ensure_ascii=False).encode('utf-8')
+                require(len(encoded)<MAX_REPLY,'Réponse de contrôle excessive ; archive protégée conservée.')
+                parent.sendall(encoded)
             return proc.wait(timeout=10)
         finally:
             if proc.poll() is None:
@@ -261,7 +279,8 @@ def worker(engine,q,lock_fd,channel):
         def cancelled():
             try: check(); return False
             except InterruptedError: return True
-        result=f3.run(dfd,guard,cancelled,emit,fd_mount=b.fd_mount,lock_fd=lock_fd,retain=True,write_only=True)
+        archives=engine.load_tool_output().user_factory(engine,q['operation_id'],dfd)
+        result=f3.run(dfd,guard,cancelled,emit,fd_mount=b.fd_mount,lock_fd=lock_fd,retain=True,write_only=True,archive_factory=archives)
         report.update(result); report['protocol']=PROTOCOL; report['cold_transition']=trans
         os.close(dfd); dfd=None
         if result.get('write_ready') is not True: return finish(b,report,state,started)
@@ -275,6 +294,8 @@ def worker(engine,q,lock_fd,channel):
         selected(engine,q,user,mounted=False); trans['unmounted']=True
         emit('sync',report['bytes'],report['bytes'],None,'F3 : FSCK sans réparation et purge ciblée des buffers bloc.')
         reply=request_flush(channel,check); trans.update(reply)
+        if isinstance(reply.get('fsck_archive'),dict):
+            trans['fsck_archive']=engine.load_tool_output().export_protected(engine,reply['fsck_archive'],q['operation_id'])
         require(reply.get('ok') is True and reply.get('flush_confirmed') is True and reply.get('fsck_exit')==0,
                 reply.get('error') or 'Purge ciblée non confirmée.')
         check(); selected(engine,q,user,mounted=False)
@@ -294,8 +315,12 @@ def worker(engine,q,lock_fd,channel):
             if time.monotonic()-last_guard>=.5:
                 require(mount_guard(engine,readq,user,dfd,ro=True)==final,'Montage modifié pendant F3read.'); last_guard=time.monotonic()
         read_check(); report['error']=None
-        result=recheck.f3_scan(dfd,ref,f3,b,read_check,emit,lock_fd)
+        archives=engine.load_tool_output().user_factory(engine,q['operation_id'],dfd)
+        result=recheck.f3_scan(dfd,ref,f3,b,read_check,emit,lock_fd,archive_factory=archives)
+        original_outputs=dict(report.get('tool_outputs') or {})
         report.update(result)
+        original_outputs.update(result.get('tool_outputs') or {})
+        if original_outputs: report['tool_outputs']=original_outputs
         if report['verdict']=='no_anomaly': report['verdict']='no_anomaly_in_tested_space'
         report['method']='F3write + fsync + démontage + FSCK -n + BLKFLSBUF + remontage RO + F3read'
         report['limitations']=['Périmètre : espace libre initial, pas tous les secteurs du disque.','Pas de reconnexion physique ; cache interne non garanti invalidé.','Fichiers conservés ; aucune certification de fiabilité ni réhabilitation automatique.']
@@ -599,7 +624,7 @@ def self_test(f3, benchmark, history):
             def flush(*a):
                 calls.append('flush'); return dict(ok=flush_ok,flush_confirmed=flush_ok,fsck_exit=0 if flush_ok else 1)
             def mount(*a): calls.append(a[0])
-            def scan(*a):
+            def scan(*a,**kw):
                 calls.append('read'); return rc.f3_scan.return_value
             rc.f3_scan.side_effect=scan
             with patch.object(module,'stop_monitor',return_value=(lambda **kw:None,{})),patch.object(module,'selected',return_value=({},self.node,{})),patch.object(module,'mount_guard',side_effect=[initial,final,final]),patch.object(module,'udisks',side_effect=mount),patch.object(module,'request_flush',side_effect=flush),patch.object(os,'fstatvfs',return_value=Mock(f_flag=os.ST_RDONLY)):

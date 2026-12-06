@@ -316,7 +316,7 @@ def volume_label(src, files, iso):
     return label or fallback
 
 
-VERSION = '2.0.0-rc4-dev19'
+VERSION = '2.0.0-rc4-dev20'
 # Keep the original root-owned job store and global lock for RC1/RC2 compatibility.
 # Changing it would hide earlier checkpoints and permit concurrent legacy workers.
 BASE = Path('/var/lib/thorinux-cle-usb-v2')
@@ -5180,6 +5180,21 @@ def load_io_monitor():
     return sys.modules[name]
 
 
+def load_tool_output():
+    import importlib.util
+    name = 'mahal_tool_output'
+    if name not in sys.modules:
+        spec = importlib.util.spec_from_file_location(name, Path(__file__).with_name('tool_output.py'))
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[name] = module
+        try:
+            spec.loader.exec_module(module)
+        except BaseException:
+            sys.modules.pop(name, None)
+            raise
+    return sys.modules[name]
+
+
 def load_reports():
     import importlib.util
     name = 'mahal_reports'
@@ -6939,6 +6954,11 @@ def gui_main(abnormal, log_event):
                         value=json.loads(result.stdout)
                         if not isinstance(value,dict) or value.get('protocol')!='test-volume-preparation-v1' or value.get('operation_id')!=request['operation_id'] or value.get('disk')!=request['disk']:
                             raise ValueError('Réponse de préparation non concordante.')
+                        # The privileged process only wrote to the protected store.
+                        # Export each FSCK output under the invoking user's rights.
+                        for event in value.get('events', []):
+                            if isinstance(event,dict) and isinstance(event.get('tool_archive'),dict):
+                                event['tool_archive']=load_tool_output().export_protected(sys.modules[__name__],event['tool_archive'],request['operation_id'])
                         detail['result']=value
                         ok=(result.returncode==0 and value.get('status')=='success' and value.get('ready') is True
                             and all(value.get(k) is True for k in ('partition_created','format_confirmed','sync_confirmed','fsck_clean')))
@@ -10414,8 +10434,9 @@ if __name__ == '__main__':
             probe_result = load_benchmark().load_probe().self_test(qualification_module)
             cold_result = load_f3_cold().self_test(load_benchmark().load_f3(),load_benchmark(),qualification_module)
             prepare_result = load_test_volume_prepare().self_test()
+            archive_result = load_tool_output().self_test()
             reread_result = load_reconnect_check().self_test(qualification_module, load_raw_integrity(), load_benchmark().load_f3(), load_benchmark())
-            sys.exit(1 if engine_result or diagnostic_result or file_diagnostic_result or update_result or ports_result or benchmark_result or f3_result or raw_result or reports_result or monitor_result or progress_result or comparison_result or qualification_result or exchange_result or probe_result or reread_result or cold_result or prepare_result else 0)
+            sys.exit(1 if engine_result or diagnostic_result or file_diagnostic_result or update_result or ports_result or benchmark_result or f3_result or raw_result or reports_result or monitor_result or progress_result or comparison_result or qualification_result or exchange_result or probe_result or reread_result or cold_result or prepare_result or archive_result else 0)
         elif len(sys.argv) == 3 and sys.argv[1] == '--prepare-test-volume':
             sys.exit(load_test_volume_prepare().supervise(sys.modules[__name__],sys.argv[2]))
         elif len(sys.argv) == 4 and sys.argv[1] == '--benchmark':
