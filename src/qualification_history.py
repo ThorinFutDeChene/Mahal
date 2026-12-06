@@ -457,6 +457,9 @@ def load_exchange():
 
 def normalize_import(value,source):
     exchange=load_exchange()
+    if isinstance(value,dict) and value.get('type')==exchange.QUALIFICATION_TYPE:
+        import sys
+        return exchange.load_qualification_exchange().normalize(value,source,sys.modules[__name__])
     if isinstance(value,dict) and value.get('type')==exchange.NOTE_TYPE:
         note=exchange.validate_note(value)
         i=identity_fields(note['support'])
@@ -622,9 +625,10 @@ def show_dialog(parent, root, legacy_benchmark=None, legacy_diagnostic=None):
         raise RuntimeError('Consulter l’historique sans sudo.')
     d=Gtk.Dialog(title='Mahal — Historique de qualification USB',transient_for=parent,modal=True)
     d.set_default_size(1100,650); d.add_button('Fermer',Gtk.ResponseType.CLOSE)
-    import_button=d.add_button('Importer diagnostic USB',1)
+    import_button=d.add_button('Importer diagnostic / qualification',1)
     note_button=d.add_button('Importer F3probe (texte)',2)
-    import_button.set_sensitive(False); note_button.set_sensitive(False)
+    export_button=d.add_button('Exporter qualification',3)
+    import_button.set_sensitive(False); note_button.set_sensitive(False); export_button.set_sensitive(False)
     d.set_default_response(Gtk.ResponseType.CLOSE)
     box=d.get_content_area(); box.set_spacing(8); box.set_border_width(10)
     note=Gtk.Label(label='Archives locales et imports externes déclarés : résultats indépendants, aucune certification du support.',xalign=0); note.set_line_wrap(True); box.pack_start(note,False,False,0)
@@ -641,7 +645,7 @@ def show_dialog(parent, root, legacy_benchmark=None, legacy_diagnostic=None):
     status=Gtk.Label(label='Lecture des rapports…',xalign=0); status.set_line_wrap(True); box.pack_start(status,False,False,0)
     data={'alive':True,'history':None,'shown':[]}
     def refill(*_):
-        h=data['history']; store.clear(); data['shown']=[]
+        h=data['history']; store.clear(); data['shown']=[]; export_button.set_sensitive(False)
         if not h:
             note_button.set_sensitive(False); return
         gid=combo.get_active_id(); q=search.get_text().casefold(); selected=next((g for g in h['groups'] if g['id']==gid),None)
@@ -668,10 +672,19 @@ def show_dialog(parent, root, legacy_benchmark=None, legacy_diagnostic=None):
         if h['errors']: detail += '\n\nAvertissements de lecture :\n'+'\n'.join(h['errors'][:50])
         view.get_buffer().set_text(detail)
     def chosen(sel):
+        export_button.set_sensitive(False)
         model,it=sel.get_selected()
         if it is not None:
             n=model.get_value(it,5)
-            if 0<=n<len(data['shown']): view.get_buffer().set_text(row_text(data['shown'][n]))
+            if 0<=n<len(data['shown']):
+                row=data['shown'][n]
+                view.get_buffer().set_text(row_text(row))
+                try:
+                    load_exchange().load_qualification_exchange().make(row)
+                except (ValueError,TypeError,KeyError,AttributeError,RuntimeError,OverflowError):
+                    pass
+                else:
+                    export_button.set_sensitive(import_button.get_sensitive())
     tree.get_selection().connect('changed',chosen); combo.connect('changed',refill); search.connect('search-changed',refill)
     def done(h,error):
         if not data['alive']: return False
@@ -692,7 +705,15 @@ def show_dialog(parent, root, legacy_benchmark=None, legacy_diagnostic=None):
     try:
         while True:
             response=d.run()
-            if response not in (1,2): break
+            if response not in (1,2,3): break
+            if response==3:
+                model,it=tree.get_selection().get_selected()
+                if it is not None:
+                    n=model.get_value(it,5)
+                    if 0<=n<len(data['shown']):
+                        exchange=load_exchange()
+                        exchange.load_qualification_exchange().export_dialog(d,root,data['shown'][n],exchange)
+                continue
             if response==2:
                 h=data['history'] or {}; gid=combo.get_active_id()
                 selected=next((g for g in h.get('groups',[]) if g['id']==gid),None)
@@ -702,7 +723,7 @@ def show_dialog(parent, root, legacy_benchmark=None, legacy_diagnostic=None):
                 accepted=load_exchange().import_dialog(d,root)
             if accepted:
                 data['history']=None; store.clear(); data['shown']=[]
-                import_button.set_sensitive(False); note_button.set_sensitive(False)
+                import_button.set_sensitive(False); note_button.set_sensitive(False); export_button.set_sensitive(False)
                 status.set_text('Actualisation des rapports après import…')
                 threading.Thread(target=work,daemon=True).start()
     finally: data['alive']=False; d.destroy()

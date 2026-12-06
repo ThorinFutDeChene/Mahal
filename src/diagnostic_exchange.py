@@ -23,6 +23,7 @@ FAT_MAX = 2**32 - 1
 REF_TYPE = 'mahal-file-reference'
 RESULT_TYPE = 'mahal-external-file-result'
 NOTE_TYPE = 'mahal-external-tool-note'
+QUALIFICATION_TYPE = 'mahal-external-qualification'
 PROTOCOL = 'manual-ro-remount-v1'
 IMPORT_DIR = 'Imports USB'
 LABELS = {'conforming': 'Deux lectures conformes au fichier de référence',
@@ -289,7 +290,24 @@ def read_log(path):
     return data.decode('utf-8')
 
 
+def load_qualification_exchange():
+    # The standalone DEV10 reader still handles its own diagnostic formats.
+    # Only the full Mahal installation needs this module for DEV21 transfers.
+    import importlib.util
+    import sys
+    name='mahal_qualification_exchange'
+    if name not in sys.modules:
+        spec=importlib.util.spec_from_file_location(name,Path(__file__).with_name('qualification_exchange.py'))
+        module=importlib.util.module_from_spec(spec); sys.modules[name]=module
+        try: spec.loader.exec_module(module)
+        except BaseException:
+            sys.modules.pop(name,None); raise
+    return sys.modules[name]
+
+
 def preview(value):
+    if isinstance(value,dict) and value.get('type')==QUALIFICATION_TYPE:
+        return load_qualification_exchange().preview(value)
     if isinstance(value,dict) and value.get('type')==NOTE_TYPE:
         n=validate_note(value); s=n['support']
         return ('Relevé F3probe externe — association déclarée, sortie non interprétée\n'+
@@ -309,7 +327,9 @@ def preview(value):
 
 def import_result(root,value):
     require_user()
-    if isinstance(value,dict) and value.get('type')==NOTE_TYPE: validate_note(value)
+    if isinstance(value,dict) and value.get('type')==QUALIFICATION_TYPE:
+        load_qualification_exchange().validate(value)
+    elif isinstance(value,dict) and value.get('type')==NOTE_TYPE: validate_note(value)
     else: validate_result(value)
     folder=Path(root)/IMPORT_DIR; folder.mkdir(mode=0o700,parents=True,exist_ok=True)
     path=folder/('externe-'+value['sha256']+'.json')
@@ -533,7 +553,7 @@ def collect(ref_file,root,out,previous=None):
 def import_dialog(parent,root,*,note_support=None):
     require_user()
     from gi.repository import Gtk
-    title='Importer une sortie F3probe (texte)' if note_support is not None else 'Importer un diagnostic USB externe (JSON)'
+    title='Importer une sortie F3probe (texte)' if note_support is not None else 'Importer un diagnostic / une qualification USB externe (JSON)'
     d=Gtk.FileChooserDialog(title=title,transient_for=parent,action=Gtk.FileChooserAction.OPEN)
     d.add_buttons('Annuler',Gtk.ResponseType.CANCEL,'Consulter',Gtk.ResponseType.OK)
     d.set_local_only(True)
@@ -555,7 +575,7 @@ def import_dialog(parent,root,*,note_support=None):
         finally: d.destroy()
         if not accepted: return False
         path,created=import_result(root,value)
-        msg=Gtk.MessageDialog(transient_for=parent,modal=True,message_type=Gtk.MessageType.INFO,buttons=Gtk.ButtonsType.OK,text='Diagnostic importé' if created else 'Diagnostic déjà importé')
+        msg=Gtk.MessageDialog(transient_for=parent,modal=True,message_type=Gtk.MessageType.INFO,buttons=Gtk.ButtonsType.OK,text='Résultat externe importé' if created else 'Résultat externe déjà importé')
         msg.format_secondary_text(str(path)); msg.run(); msg.destroy(); return True
     except (OSError,ValueError,TypeError,KeyError,AttributeError,RuntimeError,RecursionError,OverflowError) as exc:
         msg=Gtk.MessageDialog(transient_for=parent,modal=True,message_type=Gtk.MessageType.ERROR,buttons=Gtk.ButtonsType.OK,text='Import refusé'); msg.format_secondary_text(str(exc)); msg.run(); msg.destroy(); return False

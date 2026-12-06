@@ -316,7 +316,7 @@ def volume_label(src, files, iso):
     return label or fallback
 
 
-VERSION = '2.0.0-rc4-dev20'
+VERSION = '2.0.0-rc4-dev21'
 # Keep the original root-owned job store and global lock for RC1/RC2 compatibility.
 # Changing it would hide earlier checkpoints and permit concurrent legacy workers.
 BASE = Path('/var/lib/thorinux-cle-usb-v2')
@@ -10431,12 +10431,13 @@ if __name__ == '__main__':
             qualification_module = load_qualification_history()
             qualification_result = qualification_module.self_test()
             exchange_result = qualification_module.load_exchange().self_test(qualification_module)
+            qualification_exchange_result = qualification_module.load_exchange().load_qualification_exchange().self_test(qualification_module,qualification_module.load_exchange())
             probe_result = load_benchmark().load_probe().self_test(qualification_module)
             cold_result = load_f3_cold().self_test(load_benchmark().load_f3(),load_benchmark(),qualification_module)
             prepare_result = load_test_volume_prepare().self_test()
             archive_result = load_tool_output().self_test()
             reread_result = load_reconnect_check().self_test(qualification_module, load_raw_integrity(), load_benchmark().load_f3(), load_benchmark())
-            sys.exit(1 if engine_result or diagnostic_result or file_diagnostic_result or update_result or ports_result or benchmark_result or f3_result or raw_result or reports_result or monitor_result or progress_result or comparison_result or qualification_result or exchange_result or probe_result or reread_result or cold_result or prepare_result or archive_result else 0)
+            sys.exit(1 if engine_result or diagnostic_result or file_diagnostic_result or update_result or ports_result or benchmark_result or f3_result or raw_result or reports_result or monitor_result or progress_result or comparison_result or qualification_result or exchange_result or probe_result or reread_result or cold_result or prepare_result or archive_result or qualification_exchange_result else 0)
         elif len(sys.argv) == 3 and sys.argv[1] == '--prepare-test-volume':
             sys.exit(load_test_volume_prepare().supervise(sys.modules[__name__],sys.argv[2]))
         elif len(sys.argv) == 4 and sys.argv[1] == '--benchmark':
@@ -10483,6 +10484,15 @@ if __name__ == '__main__':
             print(exchange.preview(value))
             path, created = exchange.import_result(reports.ensure_folders(), value)
             print(('Import enregistré : ' if created else 'Déjà importé : ') + str(path))
+        elif len(sys.argv) == 4 and sys.argv[1] == '--export-usb-qualification' and sys.argv[3] == '--confirm':
+            reports = load_reports(); reports.require_user()
+            module = load_qualification_history(); exchange = module.load_exchange()
+            transfer = exchange.load_qualification_exchange()
+            root = reports.ensure_folders()
+            row = transfer.local_row(module.load_history(root,*module.legacy_paths()),sys.argv[2])
+            print(transfer.preview(transfer.make(row)))
+            path,created = transfer.export_record(root,row,exchange)
+            print(('Export enregistré : ' if created else 'Déjà exporté : ') + str(path))
         elif sys.argv[1:] == ['--qualification-history-json']:
             load_reports().require_user()
             module = load_qualification_history()
