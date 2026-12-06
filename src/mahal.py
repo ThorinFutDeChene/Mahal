@@ -316,7 +316,7 @@ def volume_label(src, files, iso):
     return label or fallback
 
 
-VERSION = '2.0.0-rc4-dev21'
+VERSION = '2.0.0-rc4-dev22'
 # Keep the original root-owned job store and global lock for RC1/RC2 compatibility.
 # Changing it would hide earlier checkpoints and permit concurrent legacy workers.
 BASE = Path('/var/lib/thorinux-cle-usb-v2')
@@ -5135,6 +5135,22 @@ def load_qualification_history():
     return sys.modules[name]
 
 
+def load_graph_archive():
+    import importlib.util
+    import sys
+    name = 'mahal_graph_archive'
+    if name not in sys.modules:
+        spec = importlib.util.spec_from_file_location(name, Path(__file__).with_name('graph_archive.py'))
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[name] = module
+        try:
+            spec.loader.exec_module(module)
+        except BaseException:
+            sys.modules.pop(name, None)
+            raise
+    return sys.modules[name]
+
+
 def load_comparison():
     import importlib.util
     name = 'mahal_comparison'
@@ -5596,7 +5612,7 @@ def gui_main(abnormal, log_event):
                     data['graph_window'].present()
                     return
                 try:
-                    d = progress_view.show_graph(window, user_dir(uid)/current, tab.get_text(), Gtk, GLib)
+                    d = load_graph_archive().show_graph(window, user_dir(uid)/current/'io-samples.jsonl', current, tab.get_text(), reports.documents_root(), Gtk, GLib, live=True)
                     data['graph_window'] = d
                     d.connect('destroy', lambda *_: data.pop('graph_window', None))
                 except Exception as exc:
@@ -10428,6 +10444,7 @@ if __name__ == '__main__':
             monitor_result = load_io_monitor().self_test()
             progress_result = load_progress().self_test()
             comparison_result = load_comparison().self_test()
+            graph_result = load_graph_archive().self_test()
             qualification_module = load_qualification_history()
             qualification_result = qualification_module.self_test()
             exchange_result = qualification_module.load_exchange().self_test(qualification_module)
@@ -10437,7 +10454,7 @@ if __name__ == '__main__':
             prepare_result = load_test_volume_prepare().self_test()
             archive_result = load_tool_output().self_test()
             reread_result = load_reconnect_check().self_test(qualification_module, load_raw_integrity(), load_benchmark().load_f3(), load_benchmark())
-            sys.exit(1 if engine_result or diagnostic_result or file_diagnostic_result or update_result or ports_result or benchmark_result or f3_result or raw_result or reports_result or monitor_result or progress_result or comparison_result or qualification_result or exchange_result or probe_result or reread_result or cold_result or prepare_result or archive_result or qualification_exchange_result else 0)
+            sys.exit(1 if engine_result or diagnostic_result or file_diagnostic_result or update_result or ports_result or benchmark_result or f3_result or raw_result or reports_result or monitor_result or progress_result or comparison_result or qualification_result or exchange_result or probe_result or reread_result or cold_result or prepare_result or archive_result or qualification_exchange_result or graph_result else 0)
         elif len(sys.argv) == 3 and sys.argv[1] == '--prepare-test-volume':
             sys.exit(load_test_volume_prepare().supervise(sys.modules[__name__],sys.argv[2]))
         elif len(sys.argv) == 4 and sys.argv[1] == '--benchmark':

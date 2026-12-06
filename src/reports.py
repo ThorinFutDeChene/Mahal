@@ -24,6 +24,22 @@ LABEL = {'success': 'Réussie', 'error': 'Échouée', 'cancelled': 'Annulée',
 STORE = Path('/var/lib/thorinux-cle-usb-v2')
 
 
+def load_graph_archive():
+    import importlib.util
+    import sys
+    name = 'mahal_graph_archive'
+    if name not in sys.modules:
+        spec = importlib.util.spec_from_file_location(name, Path(__file__).with_name('graph_archive.py'))
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[name] = module
+        try:
+            spec.loader.exec_module(module)
+        except BaseException:
+            sys.modules.pop(name, None)
+            raise
+    return sys.modules[name]
+
+
 def load_tool_output():
     import importlib.util
     name = 'mahal_tool_output'
@@ -225,6 +241,11 @@ class Operation:
                           'SHA-256 : '+str(archive.get('sha256'))]
             if detail.get('fsck_archive_error'):
                 lines += ['Export FSCK non confirmé : '+str(detail['fsck_archive_error'])]
+            if detail.get('graph_archive'):
+                graph=detail['graph_archive']
+                lines += ['Graphique de session : Graphiques/'+graph['name']+' — '+('journal partiel / non confirmé' if graph['partial'] else 'relevés observés'), 'SHA-256 du journal source : '+graph['source_sha256']]
+            if detail.get('graph_archive_error'):
+                lines += ['Graphique PNG non confirmé : '+str(detail['graph_archive_error'])]
         atomic_text(self.report, '\n'.join(lines) + '\n')
         if record.get('engine') and isinstance(detail, dict) and detail.get('source_journal'):
             atomic_text(self.log.with_name(self.log.stem + '_service.log'), detail['source_journal'])
@@ -238,6 +259,8 @@ class Operation:
             index_entry['verification_journal'] = str(self.verification_log.relative_to(self.root))
         if record.get('engine') and isinstance(detail,dict) and detail.get('sync_journal'):
             index_entry['sync_journal'] = str(self.sync_log.relative_to(self.root))
+        if record.get('engine') and isinstance(detail,dict) and detail.get('graph_archive'):
+            index_entry['graph_archive']='Graphiques/'+detail['graph_archive']['name']
         atomic_text(self.history, json.dumps(index_entry, ensure_ascii=False, indent=2) + '\n')
         atomic_text(self.record, json.dumps(record, ensure_ascii=False, indent=2) + '\n')
 
@@ -454,13 +477,24 @@ def engine_sync(job, *, root=None, index=None, unit_state=None):
             detail['sync_export_error'] = 'Journal source absent malgré des appels comptabilisés.'
     except (OSError,ValueError) as exc:
         detail['sync_export_error'] = str(exc)
+    # Render only a terminal snapshot, directly from the protected source,
+    # not from a possibly modified user copy. No graph error changes status.
+    source=job/'io-samples.jsonl'
+    if status in TERMINAL and (source.is_file() or detail.get('io_monitor')):
+        try:
+            io_summary=detail.get('io_monitor') or {}
+            incomplete=bool(detail.get('io_error') or io_summary.get('finished') is not True or
+                            io_size!=source.lstat().st_size or io_summary.get('monitor_failure'))
+            detail['graph_archive']=load_graph_archive().automatic(op.root,op.ident,source,status,incomplete=incomplete)
+        except Exception as exc:
+            detail['graph_archive_error']=str(exc)
     fat=s.get('fat_check') or {}
     if fat and (fat.get('status')!='running' or status in TERMINAL):
         try:
             detail['fsck_archive']=load_tool_output().export_engine_fsck(job,op,fat,status)
         except (OSError,ValueError,TypeError) as exc:
             detail['fsck_archive_error']=str(exc)
-    key = f'{s["updated"]}:{status}:{len(original)}:{io_updated}:{io_size}:{detail.get("io_error")}:{verification_size}:{detail.get("verification_export_error")}:{sync_size}:{detail.get("sync_export_error")}:{detail.get("sync_journal_status")}:{detail.get("fsck_archive")}:{detail.get("fsck_archive_error")}'
+    key = f'{s["updated"]}:{status}:{len(original)}:{io_updated}:{io_size}:{detail.get("io_error")}:{verification_size}:{detail.get("verification_export_error")}:{sync_size}:{detail.get("sync_export_error")}:{detail.get("sync_journal_status")}:{detail.get("fsck_archive")}:{detail.get("fsck_archive_error")}:{detail.get("graph_archive")}:{detail.get("graph_archive_error")}'
     path = op.event(message, status, detail, engine=True, key=key, source_updated=s['updated'])
     return path, status
 
@@ -708,6 +742,26 @@ def self_test():
             history=next((self.root/'Historique').glob('*.json'))
             self.assertEqual(self.root/read_json(history)['sync_journal'],journal)
 
+        def test_terminal_graph_and_no_duplicate(self):
+            job=Path(self.temp.name)/('c'*32);job.mkdir()
+            state=dict(mode='verify',iso='ref.iso',started=10,updated=11,status='success',message='OK',unit='a',bilan='Bilan')
+            atomic_text(job/'state.json',json.dumps(state))
+            atomic_text(job/'io-summary.json',json.dumps(dict(schema=1,updated=12,text='Bloc',finished=True)))
+            source=job/'io-samples.jsonl'
+            atomic_text(source,''.join(json.dumps(dict(type='sample',elapsed=t,status='ok',phase='verify',paused=False,interval_phase='verify',values=dict(read_Bps=1024,write_Bps=0)))+'\n' for t in (0,1,2)))
+            for i in range(2): path,status=engine_sync(job,root=self.root,index=self.index)
+            self.assertEqual(status,'success');detail=read_json(path.with_suffix('.json'))['detail']
+            self.assertEqual(detail['graph_archive']['samples'],3);self.assertFalse(detail['graph_archive']['partial'])
+            graphs=list((self.root/'Graphiques').glob('*.png'));self.assertEqual(len(graphs),1)
+            self.assertEqual(graphs[0].read_bytes()[:8],b'\x89PNG\r\n\x1a\n');self.assertIn(graphs[0].name,path.read_text())
+            self.assertEqual(len(next((self.root/'Journaux').glob('*.log')).read_text().splitlines()),1)
+        def test_graph_error_does_not_change_operation(self):
+            job=Path(self.temp.name)/('c'*32);job.mkdir()
+            atomic_text(job/'state.json',json.dumps(dict(mode='verify',iso='ref.iso',started=10,updated=11,status='success',message='OK',unit='a')))
+            atomic_text(job/'io-samples.jsonl','bad journal\n')
+            path,status=engine_sync(job,root=self.root,index=self.index)
+            self.assertEqual(status,'success');detail=read_json(path.with_suffix('.json'))['detail']
+            self.assertIn('graph_archive_error',detail);self.assertIn('io_journal',detail)
         def test_no_duplicates_engine(self):
             job = Path(self.temp.name) / ('b'*32); job.mkdir()
             atomic_text(job/'state.json', json.dumps(dict(mode='verify', iso='a.iso', started=10,

@@ -361,6 +361,22 @@ def chart_data(reference, rows, limit=20):
     return chosen, maximum, len(group)
 
 
+def load_graph_archive():
+    import importlib.util
+    import sys
+    name = 'mahal_graph_archive'
+    if name not in sys.modules:
+        spec = importlib.util.spec_from_file_location(name, Path(__file__).with_name('graph_archive.py'))
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[name] = module
+        try:
+            spec.loader.exec_module(module)
+        except BaseException:
+            sys.modules.pop(name, None)
+            raise
+    return sys.modules[name]
+
+
 def show_dialog(parent, root, legacy):
     if os.getuid() == 0 or os.geteuid() == 0:
         raise RuntimeError('Comparatif disponible uniquement dans la session utilisateur.')
@@ -378,6 +394,7 @@ def show_dialog(parent, root, legacy):
     query = Gtk.SearchEntry(); query.set_placeholder_text('Clé, série, port, format, ISO, version, méthode…'); bar.pack_start(query,True,True,0)
     reload_button = Gtk.Button(label='Actualiser'); bar.pack_start(reload_button,False,False,0)
     chart_button = Gtk.Button(label='Comparer la mesure sélectionnée'); chart_button.set_sensitive(False); bar.pack_start(chart_button,False,False,0)
+    session_button = Gtk.Button(label='Graphique de session'); session_button.set_sensitive(False); bar.pack_start(session_button,False,False,0)
     status = Gtk.Label(xalign=0); status.set_line_wrap(True); box.pack_start(status,False,False,0)
     # Visible strings + hidden numeric sort keys for read/write rates.
     store = Gtk.ListStore(int,*([str]*12),float,float)
@@ -407,6 +424,7 @@ def show_dialog(parent, root, legacy):
         details.get_buffer().set_text(detail_text(row) if row else ('Sélectionnez une mesure pour consulter ses détails.\n'+'\n'.join(state['errors'][:20])))
         copy.set_sensitive(row is not None)
         chart_button.set_sensitive(bool(row and row['cohort']) and not state['loading'])
+        session_button.set_sensitive(bool(row and row['kind'] in ENGINE_MODES) and not state['loading'])
 
     def redraw(*_):
         store.clear()
@@ -433,7 +451,7 @@ def show_dialog(parent, root, legacy):
     def reload(*_):
         if state['loading']:
             return
-        state['loading']=True; reload_button.set_sensitive(False); chart_button.set_sensitive(False)
+        state['loading']=True; reload_button.set_sensitive(False); chart_button.set_sensitive(False); session_button.set_sensitive(False)
         status.set_text('Lecture des archives locales…')
         def work():
             try:
@@ -468,8 +486,29 @@ def show_dialog(parent, root, legacy):
                 line=Gtk.Box(spacing=8); lab=Gtk.Label(label=title,xalign=0); lab.set_width_chars(13); line.pack_start(lab,False,False,0)
                 p=Gtk.ProgressBar(); p.set_show_text(True); p.set_fraction(r[k]/maximum if maximum else 0); p.set_text(numeric(r[k],MIB,' Mio/s')); line.pack_start(p,True,True,0)
                 body.pack_start(line,False,False,0)
+        export=Gtk.Button(label='Exporter le comparatif PNG')
+        export_info=Gtk.Label(xalign=0,wrap=True,selectable=True)
+        area.pack_start(export,False,False,0); area.pack_start(export_info,False,False,0)
+        def save_chart(*_):
+            try:
+                printable=[dict(r,date_label=date_label(r['date'])) for r in group]
+                path=load_graph_archive().comparison_png(root,row,printable,maximum,total)
+                export_info.set_text('PNG enregistré : '+str(path))
+            except Exception as exc: export_info.set_text('Export impossible : '+str(exc))
+        export.connect('clicked',save_chart)
         d.show_all(); d.run(); d.destroy()
 
+    def session(*_):
+        row=selected()
+        if not row or row['kind'] not in ENGINE_MODES: return
+        try:
+            module=load_graph_archive(); path=module.archive_path(root,row)
+            module.show_graph(dialog,path,row['id'],value_label(row['model']),root,Gtk,GLib)
+        except Exception as exc:
+            msg=Gtk.MessageDialog(transient_for=dialog,modal=True,message_type=Gtk.MessageType.WARNING,buttons=Gtk.ButtonsType.OK,text='Graphique indisponible')
+            msg.format_secondary_text(str(exc)); msg.run(); msg.destroy()
+
+    session_button.connect('clicked',session)
     selection.connect('changed',on_select); kinds.connect('changed',redraw); query.connect('search-changed',redraw)
     reload_button.connect('clicked',reload); chart_button.connect('clicked',compare); copy.connect('clicked',clipboard)
     dialog.show_all(); reload(); dialog.run(); state['alive']=False; dialog.destroy()
