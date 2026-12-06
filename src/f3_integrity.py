@@ -162,6 +162,7 @@ def run_tool(tool, tfd, count, check, emit, phase, total, lock_fd=None, *, captu
                 tail.extend(data)
                 if len(tail) > TAIL_LIMIT:
                     del tail[:-TAIL_LIMIT]
+            if capture is not None: capture.sync_if_due()
             now = time.monotonic()
             if now - last >= 1:
                 text = tail.decode('utf-8','replace')
@@ -175,6 +176,7 @@ def run_tool(tool, tfd, count, check, emit, phase, total, lock_fd=None, *, captu
         # EOF can precede exit; keep checking while the child finishes.
         while proc.poll() is None:
             check()
+            if capture is not None: capture.sync_if_due()
             time.sleep(.1)
         check()
         return proc.returncode,tail.decode('utf-8','replace')

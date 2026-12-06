@@ -98,13 +98,16 @@ def prerequisites(fs):
     return tools
 
 
-def run_tool(argv, fds, *, capture=None):
+def run_tool(argv, fds, *, capture=None, check=lambda:None):
     """Fixed arguments, no shell. Children retain the common lock until exit.
 
     Do not kill mkfs/parted to meet an artificial deadline. A blocked kernel
     call may delay a stop. Report bounded output and never treat a nonzero
     exit code as success. All tools are selected from the fixed system PATH.
     """
+    if capture is not None:
+        code,text,size=capture.collect_fsck(argv,fds,{'PATH':TOOL_PATH,'LC_ALL':'C'},check=check,limit=MAX_OUTPUT)
+        return dict(code=code,output=text,output_bytes=size,output_truncated=size>16384)
     with tempfile.TemporaryFile() as output:
         result=None; error=None
         try:
@@ -248,7 +251,7 @@ def run(engine,request,user,lock_fd,save,*,stop=lambda:False,archive_factory=Non
             if capture is None:
                 result=run_tool([tools[name],*map(str,args)],(lock_fd,*extra_fds))
             else:
-                result=run_tool([tools[name],*map(str,args)],(lock_fd,*extra_fds),capture=capture)
+                result=run_tool([tools[name],*map(str,args)],(lock_fd,*extra_fds),capture=capture,check=validate_call or (lambda:None))
         finally:
             if capture is not None:
                 event['tool_archive']=capture.finish()

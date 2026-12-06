@@ -316,7 +316,7 @@ def volume_label(src, files, iso):
     return label or fallback
 
 
-VERSION = '2.0.0-rc4-dev26'
+VERSION = '2.0.0-rc4-dev27'
 # Keep the original root-owned job store and global lock for RC1/RC2 compatibility.
 # Changing it would hide earlier checkpoints and permit concurrent legacy workers.
 BASE = Path('/var/lib/thorinux-cle-usb-v2')
@@ -5902,6 +5902,7 @@ def gui_main(abnormal, log_event):
     box.pack_start(reports_row, False, False, 0)
     report_sync_busy = False
     report_sync_initial = True
+    report_recovery_notice = ''
 
     def sync_reports():
         nonlocal report_sync_busy, report_sync_initial
@@ -5910,25 +5911,31 @@ def gui_main(abnormal, log_event):
         report_sync_busy = True
         initial = report_sync_initial
         report_sync_initial = False
-        def finished_sync(root, errors):
-            nonlocal report_sync_busy
+        def finished_sync(root, errors, notice):
+            nonlocal report_sync_busy, report_recovery_notice
             report_sync_busy = False
-            reports_info.set_text(('Rapports : ' + str(root)) if not errors else
-                'Rapports : export incomplet, journaux internes conservés. ' + errors[0])
+            if notice is not None: report_recovery_notice=notice
+            text=('Rapports : ' + str(root)) if not errors else 'Rapports : export incomplet, journaux internes conservés. ' + errors[0]
+            reports_info.set_text(text+('\n'+report_recovery_notice if report_recovery_notice else ''))
             return False
         def work():
-            root, errors = None, []
+            root, errors, notice = None, [], None
             try:
                 root = reports.ensure_folders()
                 if initial:
                     errors += reports.reconcile_user(root)
                     errors += reports.reconcile_engine(uid, unit_state, root)
+                    recovered=load_tool_output().reconcile(sys.modules[__name__])
+                    errors += recovered['errors']
+                    if recovered['recovered'] or recovered['active']:
+                        notice=(f"Archives récupérées/vérifiées : {recovered['recovered']} ; partielles : {recovered['partial_archives']} ; actives ignorées : {recovered['active']}. "
+                                'Voir Journaux/Archives recuperees ; aucun verdict modifié.')
                 else:
                     for job in user_jobs(uid, recent=2):
                         reports.engine_sync(job, root=root, unit_state=unit_state)
             except Exception as exc:
                 errors.append(str(exc))
-            GLib.idle_add(finished_sync, root, errors)
+            GLib.idle_add(finished_sync, root, errors, notice)
         threading.Thread(target=work, daemon=True).start()
         return True
 
@@ -10801,6 +10808,10 @@ if __name__ == '__main__':
             legacy = Path(os.environ.get('XDG_DATA_HOME') or Path.home()/'.local/share')/'mahal'/'benchmarks'
             rows, errors = load_comparison().load_history(load_reports().documents_root(),legacy)
             print(json.dumps(dict(schema=1, rows=rows, errors=errors), ensure_ascii=False, indent=2, allow_nan=False))
+        elif len(sys.argv) in (2,3) and sys.argv[1]=='--recover-tool-outputs':
+            result=load_tool_output().reconcile(sys.modules[__name__],operation=sys.argv[2] if len(sys.argv)==3 else None)
+            print(json.dumps(result,ensure_ascii=False,indent=2,allow_nan=False))
+            sys.exit(1 if result['partial_scan'] else 0)
         elif sys.argv[1:] == ['--power-status']:
             reading = power_snapshot()
             print(json.dumps(dict(reading, risks=list(battery_risks(reading)), warning=power_warning(reading)), ensure_ascii=False, indent=2))

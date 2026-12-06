@@ -105,37 +105,43 @@ def flush_partition(engine, request, user, lock_fd, check, *, capture=None):
         def boundary():
             check(); partition_geometry(engine,fd,request); selected(engine,request,user,mounted=False)
         boundary()
-        with tempfile.TemporaryFile() as log:
-            proc=None; rc=None; completed=False; error=None
-            try:
-                proc = subprocess.Popen([tool,'-n',f'/proc/self/fd/{fd}'], pass_fds=(fd,lock_fd),
-                                        stdin=subprocess.DEVNULL,stdout=log,stderr=subprocess.STDOUT,
-                                        env={'LC_ALL':'C','PATH':'/usr/sbin:/usr/bin:/sbin:/bin'})
-                started=time.monotonic()
-                while proc.poll() is None:
-                    boundary()
-                    require(time.monotonic()-started < FSCK_TIMEOUT and os.fstat(log.fileno()).st_size <= FSCK_MAX,
-                            'Contrôle structurel trop long ou sortie excessive.')
-                    time.sleep(.25)
-                rc=proc.returncode; completed=True
-                boundary()
-                require(os.fstat(log.fileno()).st_size <= FSCK_MAX,'Sortie FSCK excessive.')
-                # The exact bytes are in the protected archive, not on the
-                # control socket. Bound even JSON-escaped non-ASCII excerpts.
-                log.seek(max(0,os.fstat(log.fileno()).st_size-1500)); output=log.read(1500).decode('utf-8','replace')
-            except BaseException as exc:
-                error=str(exc) or type(exc).__name__
-                raise
-            finally:
+        if capture is not None:
+            rc,tail,_=capture.collect_fsck([tool,'-n',f'/proc/self/fd/{fd}'],(fd,lock_fd),
+                {'LC_ALL':'C','PATH':'/usr/sbin:/usr/bin:/sbin:/bin'},check=boundary,
+                limit=FSCK_MAX,timeout=FSCK_TIMEOUT)
+            output=tail[-1500:]
+        else:
+            with tempfile.TemporaryFile() as log:
+                proc=None; rc=None; completed=False; error=None
                 try:
-                    if proc is not None and proc.poll() is None:
-                        proc.terminate()
-                        try: proc.wait(timeout=5)
-                        except subprocess.TimeoutExpired: proc.kill(); proc.wait()
+                    proc = subprocess.Popen([tool,'-n',f'/proc/self/fd/{fd}'], pass_fds=(fd,lock_fd),
+                                            stdin=subprocess.DEVNULL,stdout=log,stderr=subprocess.STDOUT,
+                                            env={'LC_ALL':'C','PATH':'/usr/sbin:/usr/bin:/sbin:/bin'})
+                    started=time.monotonic()
+                    while proc.poll() is None:
+                        boundary()
+                        require(time.monotonic()-started < FSCK_TIMEOUT and os.fstat(log.fileno()).st_size <= FSCK_MAX,
+                                'Contrôle structurel trop long ou sortie excessive.')
+                        time.sleep(.25)
+                    rc=proc.returncode; completed=True
+                    boundary()
+                    require(os.fstat(log.fileno()).st_size <= FSCK_MAX,'Sortie FSCK excessive.')
+                    # The exact bytes are in the protected archive, not on the
+                    # control socket. Bound even JSON-escaped non-ASCII excerpts.
+                    log.seek(max(0,os.fstat(log.fileno()).st_size-1500)); output=log.read(1500).decode('utf-8','replace')
+                except BaseException as exc:
+                    error=str(exc) or type(exc).__name__
+                    raise
                 finally:
-                    if capture is not None:
-                        capture.from_file(log,code=proc.returncode if proc is not None else None,
-                                          complete=completed,error=error)
+                    try:
+                        if proc is not None and proc.poll() is None:
+                            proc.terminate()
+                            try: proc.wait(timeout=5)
+                            except subprocess.TimeoutExpired: proc.kill(); proc.wait()
+                    finally:
+                        if capture is not None:
+                            capture.from_file(log,code=proc.returncode if proc is not None else None,
+                                              complete=completed,error=error)
         reply=dict(ok=False,fsck_exit=rc,fsck_output_tail=output,flush_confirmed=False)
         if rc != 0:
             reply['error']='FSCK sans réparation non concluant ou anomalie détectée ; aucune lecture F3 autorisée.'
