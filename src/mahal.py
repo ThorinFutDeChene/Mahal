@@ -316,7 +316,7 @@ def volume_label(src, files, iso):
     return label or fallback
 
 
-VERSION = '2.0.0-rc4-dev25'
+VERSION = '2.0.0-rc4-dev26'
 # Keep the original root-owned job store and global lock for RC1/RC2 compatibility.
 # Changing it would hide earlier checkpoints and permit concurrent legacy workers.
 BASE = Path('/var/lib/thorinux-cle-usb-v2')
@@ -374,22 +374,32 @@ def power_snapshot(root=None):
                   warning_percent=BATTERY_WARNING_PERCENT,
                   reserve_limit_seconds=BATTERY_RESERVE_SECONDS,
                   seconds_to_stop=None, estimate_method=None,
-                  health_percent=None, health_complete=False)
+                  health_percent=None, health_complete=False,
+                  source_quality='uncertain', power_issues=[], external_supplies=[])
     try:
         supplies = sorted(root.iterdir())
     except OSError:
+        result['power_issues'] = ['inventory_incomplete']
         return result
     external = []
     packs = []
+    absent_packs = 0
+    inventory_incomplete = False
     for path in supplies:
         kind, scope = read(path, 'type'), read(path, 'scope')
         if scope == 'Device':
             continue
+        if kind in (None, 'Unknown'):
+            inventory_incomplete = True
         if kind == 'Battery':
-            if read(path, 'present') == '0':
-                continue
             if scope != 'System' and path.name.lower().startswith(('hid-', 'hid_', 'bluez', 'ps-controller')):
                 continue
+            present = read(path, 'present')
+            if present == '0':
+                absent_packs += 1
+                continue
+            if present not in (None, '1'):
+                inventory_incomplete = True
             cap = number(path, 'capacity')
             cap = cap if cap is not None and cap <= 100 else None
             packs.append(dict(name=path.name, status=read(path, 'status'), capacity=cap,
@@ -402,6 +412,8 @@ def power_snapshot(root=None):
         elif kind in ('Mains', 'USB', 'USB_DCP', 'USB_CDP', 'USB_ACA', 'USB_C',
                       'USB_PD', 'USB_PD_DRP', 'USB_PD_PPS', 'Wireless', 'UPS', 'BrickID', 'Apple_Brick_ID'):
             online = read(path, 'online')
+            result['external_supplies'].append(dict(name=path.name, type=kind,
+                online=(online == '1') if online in ('0','1') else None))
             if online in ('0','1'):
                 external.append(online == '1')
     health = []
@@ -438,11 +450,37 @@ def power_snapshot(root=None):
     if any(external):
         result['source'] = 'ac'
     elif not packs:
-        result['source'] = 'no-battery' if supplies else 'unknown'
+        # A peripheral alone, an unreadable inventory or an empty directory
+        # does not establish that this computer has no system battery.
+        result['source'] = 'no-battery' if (external or absent_packs) and not inventory_incomplete else 'unknown'
     elif any(b['status'] == 'Charging' for b in packs):
         result['source'] = 'ac' if not external else 'unknown'
     elif external or any(b['status'] == 'Discharging' for b in packs):
         result['source'] = 'battery'
+    # Source classification remains separate from confidence. In particular,
+    # do not change the historical battery stop rule while AC is declared.
+    issues = result['power_issues']
+    if inventory_incomplete:
+        issues.append('inventory_incomplete')
+    if result['source'] == 'ac':
+        if not any(external):
+            issues.append('ac_inferred')
+        elif all(s['type']=='UPS' for s in result['external_supplies'] if s['online'] is True):
+            issues.append('ups_only')
+        if any(b['status']=='Discharging' for b in packs):
+            issues.append('ac_discharging')
+        if any(b['status'] not in ('Charging','Discharging','Full','Not charging') for b in packs):
+            issues.append('pack_status_unknown')
+    elif result['source'] == 'unknown' and external and any(b['status']=='Charging' for b in packs):
+        issues.append('offline_charging')
+    elif result['source'] == 'no-battery':
+        issues.append('no_battery_unconfirmed')
+    if not any(external) and any(s['online'] is None for s in result['external_supplies']):
+        issues.append('external_online_unknown')
+    if 'ac_discharging' in issues or 'offline_charging' in issues:
+        result['source_quality'] = 'contradictory'
+    elif not issues and result['source'] in ('ac','battery'):
+        result['source_quality'] = 'confirmed'
     # No assumption that an inactive second pack will discharge next. Estimate
     # only when every present pack provides consistent, same-unit telemetry and
     # reports Discharging. A capacity-only reading still protects below 10%.
@@ -474,12 +512,26 @@ def reserve_seconds(power):
     return None
 
 
+POWER_ISSUE_LABELS = {
+    'inventory_incomplete': 'inventaire des alimentations incomplet',
+    'ac_inferred': 'secteur déduit de la charge, sans source externe active confirmée',
+    'ups_only': 'onduleur seul déclaré actif ; alimentation amont non confirmée',
+    'ac_discharging': 'alimentation déclarée active mais batterie en décharge',
+    'pack_status_unknown': 'état de charge ou de décharge d’une batterie inconnu',
+    'offline_charging': 'sources externes déclarées hors ligne mais batterie en charge',
+    'no_battery_unconfirmed': 'aucune batterie présente détectée, alimentation externe non confirmée',
+    'external_online_unknown': 'état en ligne de sources externes indisponible',
+}
+
+
 def battery_risks(power):
+    # Ignore unrecognized codes in older or imported display data.
+    issues = power.get('power_issues')
+    risks = [k for k in POWER_ISSUE_LABELS if isinstance(issues,list) and k in issues]
     if power.get('source') == 'unknown':
-        return ('source_unknown',)
+        return ('source_unknown', *risks)
     if power.get('source') != 'battery':
-        return ()
-    risks = []
+        return tuple(risks)
     percent = power.get('percent')
     if percent is None:
         risks.append('charge_unknown')
@@ -499,6 +551,8 @@ def battery_risks(power):
 def power_text(power):
     source = {'ac':'secteur', 'battery':'batterie', 'no-battery':'aucune batterie détectée',
               'unknown':'alimentation indéterminée'}.get(power.get('source'),'alimentation indéterminée')
+    if power.get('source') == 'ac' and power.get('source_quality') in ('uncertain','contradictory'):
+        source = 'secteur déclaré ou déduit, à vérifier'
     percent = power.get('percent')
     text = 'Alimentation : ' + source + (f' — {percent:.1f} %' if percent is not None else '')
     health = power.get('health_percent')
@@ -518,9 +572,15 @@ def power_warning(power):
               'low_charge':f'charge à {BATTERY_WARNING_PERCENT} % ou moins',
               'worn_battery':'capacité pleine nettement réduite', 'estimate_unknown':'autonomie non estimable',
               'short_reserve':'réserve estimée courte avant le seuil de protection'}
-    if power.get('source') not in ('battery','unknown'):
+    labels.update(POWER_ISSUE_LABELS)
+    source = power.get('source')
+    if source not in ('battery','unknown') and not risks:
         return ''
-    return ('Secteur recommandé avant une opération longue.' + (' ' + '; '.join(labels[r] for r in risks) + '.' if risks else '') +
+    detail = (' ' + '; '.join(labels[r] for r in risks) + '.') if risks else ''
+    if source in ('ac','no-battery'):
+        return ('Alimentation à vérifier avant une opération longue.' + detail +
+                ' Vérifie le chargeur, la puissance disponible et les batteries. Aucun arrêt automatique sur ce seul constat ; une coupure reste possible.')
+    return ('Secteur recommandé avant une opération longue.' + detail +
             ' Une estimation ne garantit pas la durée restante ; une coupure brutale reste possible.')
 
 
@@ -545,7 +605,7 @@ def confirm_power(parent):
     if not warning:
         return True
     d = Gtk.MessageDialog(transient_for=parent,modal=True,message_type=Gtk.MessageType.WARNING,
-                          buttons=Gtk.ButtonsType.OK_CANCEL,text='Confirmer le lancement sans secteur confirmé ?')
+                          buttons=Gtk.ButtonsType.OK_CANCEL,text='Alimentation à vérifier : confirmer le lancement ?')
     d.format_secondary_text(power_text(reading)+'\n'+warning)
     d.set_default_response(Gtk.ResponseType.CANCEL)
     try: return d.run()==Gtk.ResponseType.OK
@@ -611,7 +671,7 @@ class BatteryMonitor:
             self.triggered = dict(power, detected_at=time.time(), stop_reason=stop_reason,
                                   reserve_confirmations=self.risk_count)
         risks = battery_risks(power)
-        key = (power.get('source'), risks, stop_reason)
+        key = (power.get('source'), power.get('source_quality'), risks, stop_reason)
         if key != self.event_key:
             self.event_key = key
             unplugged = bool(previous and previous.get('source')=='ac' and power.get('source')=='battery')
@@ -2082,6 +2142,8 @@ class AdaptiveSyncPolicy:
         reason = None
         if source == 'battery':
             reason = 'battery'
+        elif source == 'ac' and power.get('source_quality') != 'confirmed':
+            reason = 'ac-contradictory' if power.get('source_quality')=='contradictory' else 'ac-unconfirmed'
         elif available is not None and available < PARALLEL_LIMIT:
             reason = 'low-memory-reserve'
         elif level in ('limited', 'critical'):
@@ -2093,7 +2155,7 @@ class AdaptiveSyncPolicy:
             decision = dict(profile='protected', reason=reason, file_bytes=32*self.MIB,
                             volume_bytes=128*self.MIB, volume_seconds=5)
         else:
-            known = (source == 'ac' and fresh and total is not None and total > 0 and
+            known = (source == 'ac' and power.get('source_quality')=='confirmed' and fresh and total is not None and total > 0 and
                      available is not None and available <= total and backlog is not None and
                      psi is not None and io is not None and level == 'normal')
             healthy = (known and available >= pressure_band(total) and psi <= 2.0 and io <= 5.0 and
@@ -8009,7 +8071,7 @@ def self_test():
             return sample
 
         def adaptive_choice(self, p, t, **changes):
-            return p.choose(self.adaptive_sample(t, **changes), {'source':'ac'}, t, t)
+            return p.choose(self.adaptive_sample(t, **changes), {'source':'ac','source_quality':'confirmed'}, t, t)
 
         def adaptive_ready(self):
             policy = AdaptiveSyncPolicy()
@@ -8034,7 +8096,7 @@ def self_test():
         def test_adaptive_stale_or_repeated_sample_no_expansion(self):
             p = self.adaptive_ready()
             self.assertEqual(self.adaptive_choice(p,6)['profile'],'expanded')
-            self.assertEqual(p.choose(self.adaptive_sample(6),{'source':'ac'},10,10)['profile'],'historical')
+            self.assertEqual(p.choose(self.adaptive_sample(6),{'source':'ac','source_quality':'confirmed'},10,10)['profile'],'historical')
             p = AdaptiveSyncPolicy()
             self.adaptive_choice(p,0)
             for i in range(10):
@@ -9464,9 +9526,102 @@ def self_test():
             self.power_supply('AC',type='Mains',online=1)
             self.power_supply('BAT0',type='Battery',status='Discharging',energy_full=100,energy_now=1,power_now=100,energy_full_design=400)
             r=power_snapshot(); self.assertEqual(r['source'],'ac')
-            self.assertIsNone(reserve_seconds(r)); self.assertFalse(battery_low(r)); self.assertEqual(power_warning(r),'')
+            self.assertIsNone(reserve_seconds(r)); self.assertFalse(battery_low(r)); self.assertIn('ac_discharging',battery_risks(r)); self.assertTrue(power_warning(r))
             monitor=BatteryMonitor(lambda:r,lambda:0)
             self.assertIsNone(monitor.poll(force=True))
+
+        def test_power_confirmed_ac_at_one_percent(self):
+            self.power_supply('AC',type='Mains',online=1)
+            self.power_supply('BAT0',type='Battery',status='Charging',capacity=1)
+            r=power_snapshot(); self.assertEqual(r['source_quality'],'confirmed')
+            self.assertEqual(r['external_supplies'],[dict(name='AC',type='Mains',online=True)])
+            self.assertFalse(battery_low(r)); self.assertEqual(power_warning(r),'')
+
+        def test_power_ac_discharging_warning_no_stop(self):
+            self.power_supply('AC',type='USB_PD',online=1)
+            self.power_supply('BAT0',type='Battery',status='Discharging',capacity=1)
+            r=require_safe_power(); self.assertEqual(r['source'],'ac')
+            self.assertEqual(r['source_quality'],'contradictory')
+            self.assertIn('ac_discharging',r['power_issues']); self.assertIsNone(reserve_seconds(r))
+            self.assertIn('décharge',power_warning(r)); self.assertIsNone(BatteryMonitor(lambda:r,lambda:0).poll())
+
+        def test_power_inferred_ac_not_confirmed(self):
+            self.power_supply('BAT0',type='Battery',status='Charging',capacity=9)
+            r=power_snapshot(); self.assertEqual(r['source'],'ac'); self.assertEqual(r['source_quality'],'uncertain')
+            self.assertIn('ac_inferred',battery_risks(r)); self.assertFalse(battery_low(r))
+
+        def test_power_offline_charging_contradiction(self):
+            self.power_supply('AC',type='Mains',online=0)
+            self.power_supply('BAT0',type='Battery',status='Charging',capacity=5)
+            r=power_snapshot(); self.assertEqual(r['source'],'unknown'); self.assertEqual(r['source_quality'],'contradictory')
+            self.assertIn('offline_charging',battery_risks(r)); self.assertFalse(battery_low(r))
+
+        def test_power_ups_alone_uncertain(self):
+            self.power_supply('UPS',type='UPS',online=1)
+            r=power_snapshot(); self.assertEqual(r['source'],'ac'); self.assertIn('ups_only',r['power_issues'])
+            self.assertNotEqual(r['source_quality'],'confirmed')
+            self.power_supply('AC',type='Mains',online=1)
+            self.assertEqual(power_snapshot()['source_quality'],'confirmed')
+
+        def test_power_unknown_status_on_ac(self):
+            self.power_supply('AC',type='Mains',online=1)
+            self.power_supply('BAT0',type='Battery',status='Unknown',capacity=50)
+            r=power_snapshot(); self.assertEqual(r['source_quality'],'uncertain'); self.assertIn('pack_status_unknown',battery_risks(r))
+
+        def test_power_peripheral_only_not_desktop_proof(self):
+            self.power_supply('mouse',type='Battery',scope='Device',capacity=1,status='Discharging')
+            self.power_supply('hid-keyboard',type='Battery',capacity=1,status='Discharging')
+            r=power_snapshot(); self.assertEqual(r['source'],'unknown'); self.assertEqual(r['batteries'],[])
+            self.assertNotEqual(r['source_quality'],'confirmed')
+
+        def test_power_missing_type_and_invalid_online(self):
+            self.power_supply('unreadable')
+            self.power_supply('AC',type='Mains',online='invalid')
+            r=power_snapshot(); self.assertEqual(r['source'],'unknown')
+            self.assertIn('inventory_incomplete',r['power_issues']); self.assertIn('external_online_unknown',r['power_issues'])
+            self.assertIsNone(r['external_supplies'][0]['online'])
+
+        def test_power_desktop_known_online_and_absent_pack(self):
+            self.power_supply('AC',type='Mains',online=1)
+            self.power_supply('BAT0',type='Battery',present=0,status='Discharging',capacity=0)
+            self.assertEqual(power_snapshot()['source_quality'],'confirmed')
+            (self.power_root/'AC'/'online').write_text('0')
+            r=power_snapshot(); self.assertEqual(r['source'],'no-battery'); self.assertEqual(r['source_quality'],'uncertain')
+            self.assertIn('no_battery_unconfirmed',battery_risks(r))
+
+        def test_power_multiple_supplies_and_normal_idle_pack(self):
+            self.power_supply('AC',type='Mains',online=1)
+            self.power_supply('USB',type='USB_PD',online=0)
+            self.power_supply('BAT0',type='Battery',status='Not charging',capacity=80)
+            self.power_supply('BAT1',type='Battery',status='Full',capacity=100)
+            self.assertEqual(power_snapshot()['source_quality'],'confirmed')
+            (self.power_root/'BAT1'/'status').write_text('Discharging')
+            self.assertEqual(power_snapshot()['source_quality'],'contradictory')
+
+        def test_power_monitor_ac_contradiction_and_recovery(self):
+            self.power_supply('AC',type='Mains',online=1)
+            b=self.power_supply('BAT0',type='Battery',status='Charging',capacity=9)
+            clock=[0.0]; events=[]; monitor=BatteryMonitor(power_snapshot,lambda:clock[0],events.append)
+            self.assertIsNone(monitor.poll()); (b/'status').write_text('Discharging'); clock[0]=1
+            self.assertIsNone(monitor.poll()); self.assertIn('ac_discharging',events[-1]['risks'])
+            clock[0]=2; self.assertIsNone(monitor.poll()); self.assertEqual(len(events),2)
+            (b/'status').write_text('Charging'); clock[0]=3; self.assertIsNone(monitor.poll())
+            self.assertEqual(events[-1]['reading']['source_quality'],'confirmed'); self.assertEqual(len(events),3)
+            (self.power_root/'AC'/'online').write_text('0'); (b/'status').write_text('Discharging'); clock[0]=4
+            self.assertEqual(monitor.poll()['stop_reason'],'charge_threshold')
+
+        def test_power_adaptive_uncertain_ac_resets_expansion(self):
+            for quality in ('contradictory','uncertain',None):
+                p=self.adaptive_ready(); self.assertEqual(p.last['profile'],'expanded')
+                d=p.choose(self.adaptive_sample(7),dict(source='ac',source_quality=quality),7,7)
+                self.assertEqual((d['profile'],d['file_bytes'],d['volume_bytes'],d['volume_seconds']),('protected',32*2**20,128*2**20,5))
+                self.assertEqual(p.fast_batches,0); self.assertIsNone(p.healthy_since)
+                self.assertEqual(self.adaptive_choice(p,8)['profile'],'historical')
+
+        def test_power_adaptive_stale_quality_not_current(self):
+            p=self.adaptive_ready()
+            self.assertEqual(p.choose(self.adaptive_sample(10),dict(source='ac',source_quality='contradictory'),6,10)['profile'],'historical')
+            self.assertEqual(p.fast_batches,0)
 
         def test_power_warning_not_stop_on_age_or_unknown(self):
             r=dict(source='battery',percent=19,health_percent=30)

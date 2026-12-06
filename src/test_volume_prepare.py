@@ -44,8 +44,8 @@ def layout(engine, disk):
 
 def power(engine):
     reading = engine.require_safe_power()
-    require(reading.get('source') in ('ac','no-battery'),
-            'Préparation destructive : secteur confirmé ou poste sans batterie requis.')
+    require(reading.get('source')=='ac' and reading.get('source_quality')=='confirmed',
+            'Préparation destructive : alimentation externe cohérente confirmée requise. Vérifie le secteur et les batteries.')
     return reading
 
 
@@ -451,7 +451,7 @@ def self_test():
     boot_check=check_boot_sector
     class Tests(unittest.TestCase):
         def setUp(self):
-            self.e=Mock(); self.e.boot_id.return_value='boot'; self.e.require_safe_power.return_value={'source':'ac'}
+            self.e=Mock(); self.e.boot_id.return_value='boot'; self.e.require_safe_power.return_value={'source':'ac','source_quality':'confirmed'}
             self.expected=dict(path='/dev/sdz',major_minor='65:144',diskseq='18',size=1024*MIB,model='Test',serial='ABCD',sysfs='/sys/test')
             self.disk=dict(path='/dev/sdz',kname='sdz',type='disk',size=self.expected['size'],pttype='dos',ro=False,children=[],**{'maj:min':'65:144'})
             self.support=dict(model='Test',capacity_bytes=self.expected['size'],serial='ABCD',usb_serial='ABCD',vid='1234',pid='5678')
@@ -534,6 +534,13 @@ def self_test():
             self.assertFalse(r['ready']);self.assertTrue(r['partition_created']);self.assertNotIn('mkfs.fat',self.names());self.assertEqual(sync_fd.call_count,1)
         def test_battery_before_gpt(self):
             self.e.require_safe_power.return_value={'source':'battery'};self.assertFalse(self.run_case()['ready']);self.assertEqual(self.calls,[])
+        def test_power_uncertain_before_gpt(self):
+            for reading in (dict(source='ac',source_quality='contradictory'),dict(source='ac',source_quality='uncertain'),dict(source='ac'),dict(source='no-battery',source_quality='uncertain'),dict(source='unknown')):
+                self.e.require_safe_power.return_value=reading
+                self.assertFalse(self.run_case()['ready']); self.assertEqual(self.calls,[])
+        def test_power_contradiction_after_gpt(self):
+            self.after_gpt=lambda:setattr(self.e.require_safe_power,'return_value',dict(source='ac',source_quality='contradictory'))
+            r=self.run_case(); self.assertFalse(r['ready']); self.assertTrue(r['partition_created']); self.assertNotIn('mkfs.fat',self.names())
         def test_battery_after_gpt(self):
             self.after_gpt=lambda:setattr(self.e.require_safe_power,'return_value',{'source':'battery'})
             r=self.run_case();self.assertFalse(r['ready']);self.assertTrue(r['partition_created']);self.assertNotIn('mkfs.fat',self.names())
