@@ -213,7 +213,7 @@ def user_factory(engine, operation=None, target_fd=None):
     operation = uuid.uuid4().hex if operation is None else ident(operation)
     def make(tool):
         try:
-            reports=engine.load_reports(); reports.require_user()
+            reports=engine.load_reports(); reports.require_user(); reports.require_storage()
             root=reports.documents_root()
             # Never create directories on an unverified external volume.
             existing=root/'Journaux'
@@ -286,7 +286,7 @@ def export_protected(engine, record, operation):
         data,size=read_regular(source,name,0,limit)
         require(size==r.get('stored_bytes')==len(data) and hashlib.sha256(data).hexdigest()==r.get('sha256'),
                 'Taille ou empreinte du journal protégé différente.')
-        reports=engine.load_reports(); folder=reports.documents_root()/'Journaux'
+        reports=engine.load_reports(); reports.require_storage(); folder=reports.documents_root()/'Journaux'
         engine.local_block_path(folder)
         export_bytes(folder,name,data)
         export_bytes(folder,name+'.json',json_bytes(r))
@@ -306,6 +306,7 @@ def export_engine_fsck(job, op, fat, status):
            stored_bytes=len(data),observed_bytes=size,sha256=hashlib.sha256(data).hexdigest(),
            complete=complete,status='complete' if complete else 'partial',truncated=size>len(data),
            returncode=fat.get('returncode'),operation_status=status)
+    op.check_storage()
     folder=op.root/'Journaux'
     dev=folder.stat().st_dev
     require(f'{os.major(dev)}:{os.minor(dev)}' != (fat.get('partition') or {}).get('maj:min'),

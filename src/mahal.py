@@ -316,7 +316,7 @@ def volume_label(src, files, iso):
     return label or fallback
 
 
-VERSION = '2.0.0-rc4-dev23'
+VERSION = '2.0.0-rc4-dev24'
 # Keep the original root-owned job store and global lock for RC1/RC2 compatibility.
 # Changing it would hide earlier checkpoints and permit concurrent legacy workers.
 BASE = Path('/var/lib/thorinux-cle-usb-v2')
@@ -3606,6 +3606,7 @@ def fat_preflight(job, expected, user, selected, report, guard, gid):
 
 
 def perform(job, config, report, guard):
+    require_job_storage(config,job)
     if config.get('file_diagnostic'):
         return load_file_diagnostic().perform(sys.modules[__name__], job, config, report, guard)
     mode = config['mode']
@@ -3687,6 +3688,7 @@ def perform(job, config, report, guard):
     metrics.switch('unmount_initial')
     report.emit(1, 40, 'Démontage des volumes USB.', force=True)
     selected_before_unmount = volume_identity(selected)
+    require_job_storage(config,job)
     no_active_swap(disk)
     unmount_user_volumes(disk)
     disk = destructive_boundary(expected, user, selected_before_unmount)
@@ -3695,6 +3697,7 @@ def perform(job, config, report, guard):
         metrics.switch('partition')
         report.emit(1, 50, 'Création GPT / EFI (effacement confirmé).', force=True)
         source_not_on_target(iso, disk)
+        require_job_storage(config,job)
         guard.cancel(force_power=True)  # last safe battery stop before the GPT/FAT32 transaction
         disk = destructive_boundary(expected, user, selected_before_unmount)
         cmd('parted', '--script', '--align', 'optimal', dev, 'mklabel', 'gpt',
@@ -3723,6 +3726,8 @@ def perform(job, config, report, guard):
         guard.cancel(check_power=False)
         metrics.switch('format')
         report.emit(1, 75, 'Formatage FAT32.', force=True)
+        require_job_storage(config,job)
+        guard.cancel(check_power=False)
         disk = destructive_boundary(expected, user, prepared_partition)
         partition(disk, part)
         cmd('mkfs.fat', '-F', '32', '-n', label, part)
@@ -3820,6 +3825,10 @@ def perform(job, config, report, guard):
         guard.cancel(force_power=True)
         if source_identity(iso) != config['iso_identity']:
             fail('L’image ISO a changé ; remontage refusé.')
+        if new_mode=='rw':
+            require_job_storage(config,job)
+            checked_boundary()
+            guard.cancel(force_power=True)
         mount_mode = new_mode
         cmd('mount', '-o', new_mode + ',nosuid,nodev,noexec,umask=077', part, dst)
         mount_check()
@@ -4321,12 +4330,45 @@ def auth_uid():
     return uid
 
 
+def require_system_storage(uid):
+    guard=load_storage_guard().Guard()
+    # Do not scan BASE recursively: active jobs may intentionally contain
+    # mounted ISO and USB working directories.
+    guard.directory(BASE); guard.directory(user_dir(uid))
+
+
+def require_report_storage(uid):
+    # Resolve XDG Documents with exactly the same nonprivileged environment
+    # and fallback as the independent report watcher. Never execute a command
+    # or open a destination supplied by an archive as root.
+    if type(uid) is not int or uid<=0:
+        fail('Identité utilisateur invalide pour le contrôle des rapports.')
+    entry=pwd.getpwuid(uid)
+    try:
+        result=subprocess.run(['/usr/bin/setpriv','--reuid='+str(uid),'--regid='+str(entry.pw_gid),
+            '--init-groups','--no-new-privs','--inh-caps=-all','--ambient-caps=-all',
+            '--bounding-set=-all','--reset-env','/usr/bin/python3','-I','-B',
+            '/opt/mahal/reports.py','--check-storage'],stdin=subprocess.DEVNULL,
+            capture_output=True,text=True,errors='replace',timeout=15,check=False)
+    except (OSError,subprocess.SubprocessError) as exc:
+        fail('Stockage des rapports non confirmé : '+str(exc))
+    if result.returncode!=0:
+        fail('Stockage des rapports non confirmé : '+(result.stderr or result.stdout or str(result.returncode))[-1600:].strip())
+
+
+def require_job_storage(config, job=None):
+    require_system_storage(config['uid'])
+    if job is not None: load_storage_guard().Guard().directory(job)
+    require_report_storage(config['uid'])
+
+
 def prepare_launch(uid):
     os.environ['PATH'] = '/usr/sbin:/usr/bin:/sbin:/bin'
     controllers = Path('/sys/fs/cgroup/cgroup.controllers')
     if not controllers.exists() or 'memory' not in controllers.read_text().split():
         fail('La V2 nécessite systemd et le contrôleur mémoire cgroups v2.')
     gid = pwd.getpwuid(uid).pw_gid
+    require_system_storage(uid)
     protected_dir(BASE)
     protected_dir(user_dir(uid), 0o750, gid)
     return gid
@@ -4831,6 +4873,7 @@ def launch_locked(config, previous_checkpoint=None):
     config['unit'] = unit
     require_safe_power()
     disk, _, _ = ensure_selected(config)
+    require_job_storage(config)
     reservations = admit_task(config, disk)
     config['initial_support'] = support_metadata(disk)
     load_qualification_history().protected_launch_guard(config, config['initial_support'], user_dir(uid))
@@ -4848,6 +4891,8 @@ def launch_locked(config, previous_checkpoint=None):
     # Telemetry belongs to the immutable task version, not a future installed module.
     shutil.copyfile(Path(__file__).with_name('io_monitor.py'), job / 'io_monitor.py')
     os.chmod(job / 'io_monitor.py', 0o600)
+    shutil.copyfile(Path(__file__).with_name('storage_guard.py'),job/'storage_guard.py')
+    os.chmod(job/'storage_guard.py',0o600)
     if config.get('file_diagnostic'):
         shutil.copyfile(Path(__file__).with_name('file_diagnostic.py'), job / 'file_diagnostic.py')
         os.chmod(job / 'file_diagnostic.py', 0o600)
@@ -5211,6 +5256,22 @@ def load_tool_output():
     return sys.modules[name]
 
 
+def load_storage_guard():
+    import importlib.util
+    import sys
+    name = 'mahal_storage_guard'
+    if name not in sys.modules:
+        spec = importlib.util.spec_from_file_location(name, Path(__file__).with_name('storage_guard.py'))
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[name] = module
+        try:
+            spec.loader.exec_module(module)
+        except BaseException:
+            sys.modules.pop(name, None)
+            raise
+    return sys.modules[name]
+
+
 def load_reports():
     import importlib.util
     name = 'mahal_reports'
@@ -5331,6 +5392,7 @@ def privileged_benchmark(payload, size):
         fail('Benchmark réservé au paquet Debian installé.')
     kind, _ = load_benchmark().profile(size)
     os.environ['PATH'] = '/usr/sbin:/usr/bin:/sbin:/bin'
+    require_system_storage(uid)
     protected_dir(BASE)
     gid = pwd.getpwuid(uid).pw_gid
     fd = os.open(BASE / 'launch.lock', os.O_RDONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
@@ -5344,6 +5406,7 @@ def privileged_benchmark(payload, size):
             fail('Une opération ou une mise à jour Mahal est déjà en cours.')
         ensure_idle()
         require_safe_power()
+        require_report_storage(uid)
         if size == 'f3-cold':
             return load_f3_cold().supervise(sys.modules[__name__],uid,gid,json.loads(payload),fd)
         if kind == 'f3-clean':
@@ -5414,6 +5477,7 @@ def benchmark_worker(payload, size, fd_text):
         fail('Verrou de benchmark absent ou invalide.')
     fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     try:
+        load_reports().require_storage()
         if size == 'f3-clean':
             return load_f3_cold().clean_worker(sys.modules[__name__],json.loads(payload),fd)
         if size == 'f3-read':
@@ -5436,6 +5500,7 @@ def f3_cold_worker(payload, fd_text, socket_text):
     fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
     try:
         with socket.socket(fileno=sfd) as channel:
+            load_reports().require_storage()
             if channel.family!=socket.AF_UNIX or channel.getsockopt(socket.SOL_SOCKET,socket.SO_TYPE)!=socket.SOCK_SEQPACKET:
                 fail('Canal de transition invalide.')
             return load_f3_cold().worker(sys.modules[__name__],json.loads(payload),fd,channel)
@@ -5456,6 +5521,7 @@ def raw_worker(payload, raw_fd_text, lock_fd_text, *, probe=False, reread=False)
         fail('Verrou système absent ou invalide.')
     fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     try:
+        load_reports().require_storage()
         if reread:
             return load_reconnect_check().worker(sys.modules[__name__], json.loads(payload), lock_fd, raw_fd=fd)
         if probe:
@@ -5477,18 +5543,22 @@ def gui():
     legacy = state_home / 'thorinux-cle-usb-v2'
     # Canonical GUI state, while holding the old lock if a legacy RC2 exists.
     local = state_home / 'mahal'
+    storage=load_storage_guard().Guard()
+    storage.tree(local);storage.tree(legacy)
     local.mkdir(mode=0o700, parents=True, exist_ok=True)
     with contextlib.ExitStack() as stack:
         try:
             for path in ([legacy, local] if legacy.is_dir() else [local]):
-                lock = stack.enter_context((path / 'gui.lock').open('a'))
+                lock=stack.enter_context(os.fdopen(load_storage_guard().Guard().open_file(path/'gui.lock',os.O_CREAT|os.O_RDWR),'a'))
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             fail('Une interface Mahal ou RC2 est déjà ouverte.')
         marker = local / 'gui-session.json'
+        storage=load_storage_guard().Guard();storage.file(marker)
         if legacy.is_dir() and not marker.exists():
             with contextlib.suppress(OSError, ValueError):
-                atomic_json(marker, read_json(legacy / 'gui-session.json'))
+                storage.file(legacy/'gui-session.json')
+                storage.atomic_text(marker,json.dumps(read_json(legacy/'gui-session.json'),ensure_ascii=False)+'\n')
             # The original legacy logs are preserved, not moved.
         previous = None
         try:
@@ -5497,9 +5567,10 @@ def gui():
             pass
         abnormal = bool(previous and previous.get('status') == 'open')
         session = dict(status='open', pid=os.getpid(), started=time.time(), boot_id=boot_id())
-        atomic_json(marker, session)
+        load_storage_guard().Guard().atomic_text(marker,json.dumps(session,ensure_ascii=False)+'\n')
         def log_event(message):
-            with (local / 'gui-events.log').open('a', encoding='utf-8') as f:
+            fd=load_storage_guard().Guard().open_file(local/'gui-events.log',os.O_CREAT|os.O_APPEND|os.O_WRONLY)
+            with os.fdopen(fd,'a',encoding='utf-8') as f:
                 f.write(time.strftime('%Y-%m-%d %H:%M:%S') + ' ' + message + '\n')
                 f.flush()
                 os.fsync(f.fileno())
@@ -5508,7 +5579,7 @@ def gui():
         log_event('Ouverture interface ' + VERSION)
         restart = gui_main(abnormal, log_event)
         session.update(status='closed', closed=time.time())
-        atomic_json(marker, session)
+        load_storage_guard().Guard().atomic_text(marker,json.dumps(session,ensure_ascii=False)+'\n')
         log_event('Fermeture normale de l’interface (service indépendant).')
     if restart:
         os.execv('/usr/bin/mahal', ['mahal'])
@@ -5800,7 +5871,7 @@ def gui_main(abnormal, log_event):
         refresh()
         try:
             module = load_qualification_history()
-            module.show_dialog(window, reports.documents_root(), *module.legacy_paths())
+            module.show_dialog(window, reports.documents_root(), *module.legacy_paths(),storage_check=reports.require_storage)
         except Exception as exc:
             dialog('Historique de qualification indisponible', str(exc), Gtk.MessageType.ERROR)
         finally:
@@ -5949,6 +6020,7 @@ def gui_main(abnormal, log_event):
         if args[0] in ('--launch', '--recover', '--diagnose-file'):
             try:
                 refresh()
+                reports.require_storage()
                 if not confirm_power(window):
                     launching = False
                     refresh()
@@ -5956,7 +6028,7 @@ def gui_main(abnormal, log_event):
             except Exception as exc:
                 launching = False
                 refresh()
-                dialog('Alimentation indisponible', str(exc), Gtk.MessageType.WARNING)
+                dialog('Précontrôles indisponibles', str(exc), Gtk.MessageType.WARNING)
                 return
             manual_results.pop(None, None)
         refresh()
@@ -6018,15 +6090,8 @@ def gui_main(abnormal, log_event):
             iso = Path(filename).resolve(strict=True)
             disk, node, _ = resolve_usb_volume(expected, volume, user, mode)
             source_not_on_target(iso, disk)
-            # The user document path must not be on the selected medium.
-            destination = reports.documents_root()
-            existing = destination
-            while not existing.exists() and existing != existing.parent:
-                existing = existing.parent
-            st = existing.stat()
-            if any(n['maj:min'] == f'{os.major(st.st_dev)}:{os.minor(st.st_dev)}' for n in walk(disk)):
-                fail('Le dossier Mahal se trouve sur le support sélectionné. Aucun effacement ni écriture.')
-            reports.ensure_folders(destination)
+            # Check all managed paths in the actual GTK session environment.
+            reports.ensure_folders()
             detail = (f"Disque : {disk['path']} — {disk.get('model') or 'USB'} — {gib(disk['size'])}\n"
                       f"Série : {expected.get('serial') or 'inconnue'}\n"
                       f"Volume : {node['path']} — {node.get('label') or 'sans étiquette'} — {gib(node['size'])}\nISO : {iso.name}\n")
@@ -6834,13 +6899,7 @@ def gui_main(abnormal, log_event):
             if not choice:
                 return
             disk, node, path = resolve_usb_volume(choice['disk'], choice['volume'], user, 'benchmark')
-            destination = reports.documents_root()
-            existing = destination
-            while not existing.exists() and existing != existing.parent:
-                existing = existing.parent
-            st = existing.stat()
-            if any(n['maj:min'] == f'{os.major(st.st_dev)}:{os.minor(st.st_dev)}' for n in walk(disk)):
-                fail('Le dossier Mahal se trouve sur le support à tester.')
+            reports.require_storage()
             payload = dict(path=path, disk=choice['disk'], major_minor=node['maj:min'],
                            uuid=node.get('uuid'), partuuid=node.get('partuuid'))
             context = dict(support=support_metadata(disk), environment=dict(kernel=os.uname().release, machine=history_machine()),
@@ -6872,10 +6931,7 @@ def gui_main(abnormal, log_event):
                 return
             expected = choice['disk']
             load_raw_integrity().check_target(sys.modules[__name__], expected, user)
-            root = reports.ensure_folders()
-            reports.state_root().mkdir(mode=0o700,parents=True,exist_ok=True)
-            for path in (root, root/'Rapports', root/'Journaux', root/'Historique', reports.state_root()):
-                local_block_path(path)
+            reports.require_storage()
             payload = dict(path=expected['path'], disk=expected, boot_id=boot_id())
             disk = current_disk(expected, user)
             context = dict(support=support_metadata(disk), environment=dict(kernel=os.uname().release, machine=history_machine()),
@@ -6939,10 +6995,7 @@ def gui_main(abnormal, log_event):
             request=prep.choose_format(window,engine,choice,user)
             if request is None:
                 return
-            root=reports.ensure_folders()
-            reports.state_root().mkdir(mode=0o700,parents=True,exist_ok=True)
-            for path in (root,root/'Rapports',root/'Journaux',root/'Historique',reports.state_root()):
-                local_block_path(path)
+            reports.require_storage()
             audit=str(prep.audit_path(engine,uid,request['operation_id']))
             op=reports.Operation('preparation-volume',request['support']['model'],ident=request['operation_id'])
             op.event('Préparation destructive demandée ; autorisation et contrôles système requis.',
@@ -7212,6 +7265,9 @@ def self_test():
             power_patch = patch.object(module, 'POWER_SUPPLY', self.power_root)
             power_patch.start()
             self.addCleanup(power_patch.stop)
+            self.real_report_storage=require_report_storage
+            for name in ('require_system_storage','require_report_storage','require_job_storage'):
+                p=patch.object(module,name);p.start();self.addCleanup(p.stop)
             self.src = self.root / 'src'
             self.dst = self.root / 'dst'
             self.src.mkdir()
@@ -8592,6 +8648,15 @@ def self_test():
                     privileged_update('v2.0.0', 'stable', '1', '2', '3')
                 protected.assert_not_called()
 
+        def test_report_storage_check_runs_unprivileged(self):
+            with patch.object(module.pwd,'getpwuid',return_value=Mock(pw_gid=1000)),patch.object(subprocess,'run',return_value=Mock(returncode=0)) as run:
+                self.real_report_storage(1000)
+                argv=run.call_args.args[0]
+                self.assertEqual(argv[0],'/usr/bin/setpriv');self.assertIn('--reuid=1000',argv);self.assertIn('--regid=1000',argv)
+                self.assertIn('--bounding-set=-all',argv);self.assertIn('--reset-env',argv)
+                self.assertEqual(argv[-2:],['/opt/mahal/reports.py','--check-storage'])
+                run.return_value=Mock(returncode=1,stderr='USB',stdout='')
+                with self.assertRaisesRegex(RuntimeError,'USB'): self.real_report_storage(1000)
         def test_report_watcher_drops_privileges(self):
             with patch.object(Path, 'is_file', return_value=True),                     patch.object(subprocess, 'Popen') as popen:
                 report_watcher(self.root, {'uid': 1000, 'gid': 1000})
@@ -9797,6 +9862,11 @@ def self_test():
             prepared = dict(disk, children=[fresh])
             current = [disk]
             commands, boundaries = [], []
+            storage_calls=[]
+            def storage_check(*args):
+                storage_calls.append(args)
+                if (refusal=='storage-gpt' and len(storage_calls)==3) or (refusal=='storage-mkfs' and len(storage_calls)==4):
+                    fail('Stockage Mahal non sûr')
             def command(*args):
                 commands.append(args[0])
                 if args[0] == 'parted':
@@ -9815,8 +9885,9 @@ def self_test():
                     patch.object(module,'no_active_swap'),patch.object(module,'require_unmounted_target',side_effect=unmounted), \
                     patch.object(module,'inventory',return_value=(self.dirs,self.files)), \
                     patch.object(module,'loop_inventory',return_value=[]),patch.object(module,'mount_entries',return_value=[]), \
-                    patch.object(module,'run_wim_verify'),patch.object(os,'fchown'),patch.object(module,'cmd',side_effect=command):
-                with self.assertRaisesRegex(RuntimeError,'Montage bloc résiduel|changé avant écriture'):
+                    patch.object(module,'run_wim_verify'),patch.object(os,'fchown'),patch.object(module,'cmd',side_effect=command), \
+                    patch.object(module,'require_job_storage',side_effect=storage_check):
+                with self.assertRaisesRegex(RuntimeError,'Montage bloc résiduel|changé avant écriture|Stockage Mahal non sûr'):
                     perform(job,config,self.report,self.guard)
             return commands
 
@@ -9826,6 +9897,10 @@ def self_test():
         def test_audit_perform_refuses_before_mkfs(self):
             self.assertEqual(self.audit_preparation_boundary_fixture('format'),['mount','parted','partprobe','udevadm'])
 
+        def test_storage_refusal_before_parted(self):
+            self.assertEqual(self.audit_preparation_boundary_fixture('storage-gpt'),['mount'])
+        def test_storage_refusal_before_mkfs(self):
+            self.assertEqual(self.audit_preparation_boundary_fixture('storage-mkfs'),['mount','parted','partprobe','udevadm'])
         def test_audit_source_on_fuse_tree_even_with_different_device(self):
             disk, part, expected = self.volume_fixture()
             part['mountpoints']=[str(self.src)]
@@ -10441,6 +10516,7 @@ if __name__ == '__main__':
             f3_result = load_benchmark().load_f3().self_test()
             raw_result = load_raw_integrity().self_test()
             reports_result = load_reports().self_test()
+            storage_result = load_storage_guard().self_test()
             monitor_result = load_io_monitor().self_test()
             progress_result = load_progress().self_test()
             comparison_result = load_comparison().self_test()
@@ -10454,7 +10530,7 @@ if __name__ == '__main__':
             prepare_result = load_test_volume_prepare().self_test()
             archive_result = load_tool_output().self_test()
             reread_result = load_reconnect_check().self_test(qualification_module, load_raw_integrity(), load_benchmark().load_f3(), load_benchmark())
-            sys.exit(1 if engine_result or diagnostic_result or file_diagnostic_result or update_result or ports_result or benchmark_result or f3_result or raw_result or reports_result or monitor_result or progress_result or comparison_result or qualification_result or exchange_result or probe_result or reread_result or cold_result or prepare_result or archive_result or qualification_exchange_result or graph_result else 0)
+            sys.exit(1 if engine_result or diagnostic_result or file_diagnostic_result or update_result or ports_result or benchmark_result or f3_result or raw_result or reports_result or monitor_result or progress_result or comparison_result or qualification_result or exchange_result or probe_result or reread_result or cold_result or prepare_result or archive_result or qualification_exchange_result or graph_result or storage_result else 0)
         elif len(sys.argv) == 3 and sys.argv[1] == '--prepare-test-volume':
             sys.exit(load_test_volume_prepare().supervise(sys.modules[__name__],sys.argv[2]))
         elif len(sys.argv) == 4 and sys.argv[1] == '--benchmark':

@@ -213,7 +213,7 @@ def blkid_result(text,fs):
     return values
 
 
-def run(engine,request,user,lock_fd,save,*,stop=lambda:False,archive_factory=None):
+def run(engine,request,user,lock_fd,save,*,stop=lambda:False,archive_factory=None,storage_check=lambda:None):
     """Return a report, never a global capacity or integrity verdict."""
     r=dict(schema=1,protocol='test-volume-preparation-v1',status='running',ready=False,
            operation_id=request['operation_id'],requested_filesystem=request['filesystem'],
@@ -234,7 +234,7 @@ def run(engine,request,user,lock_fd,save,*,stop=lambda:False,archive_factory=Non
     def check_stop():
         require(not stop(),'Arrêt demandé ; aucune nouvelle étape destructive.')
     def safe_start():
-        check_stop(); return power(engine)
+        check_stop(); storage_check(); check_stop(); return power(engine)
     def tool(name,*args,extra_fds=(),validate_call=None):
         event=dict(at=time.time(),phase=r['phase'],tool=name,result='planned')
         r['events'].append(event); save(r)
@@ -357,6 +357,7 @@ def supervise(engine,payload):
     uid=engine.auth_uid(); require(engine.installed_location(),'Action réservée au paquet Debian installé.')
     os.environ['PATH']=TOOL_PATH
     entry=engine.pwd.getpwuid(uid); user=entry.pw_name; gid=entry.pw_gid
+    engine.require_system_storage(uid)
     engine.protected_dir(engine.BASE)
     fd=os.open(engine.BASE/'launch.lock',os.O_RDWR|os.O_CREAT|os.O_NOFOLLOW|os.O_CLOEXEC,0o600)
     try:
@@ -369,6 +370,7 @@ def supervise(engine,payload):
         require(len(payload)<=65536,'Requête trop longue.')
         request=json.loads(payload)
         validate(engine,request,user)
+        engine.require_report_storage(uid)
         engine.local_block_path(engine.documents_for_uid(uid)); engine.local_block_path(entry.pw_dir)
         engine.local_block_path(engine.BASE)
         power(engine)
@@ -385,7 +387,9 @@ def supervise(engine,payload):
         previous={sig:signal.signal(sig,on_stop) for sig in (signal.SIGTERM,signal.SIGINT)}
         try:
             archive_factory=engine.load_tool_output().protected_factory(engine,uid,gid,request['operation_id'])
-            result=run(engine,request,user,fd,save,stop=lambda:stopped,archive_factory=archive_factory)
+            def storage_check():
+                engine.require_system_storage(uid);engine.require_report_storage(uid)
+            result=run(engine,request,user,fd,save,stop=lambda:stopped,archive_factory=archive_factory,storage_check=storage_check)
             print(json.dumps(result,ensure_ascii=True,allow_nan=False),flush=True)
             return 0 if result['ready'] else 1
         finally:
@@ -519,6 +523,15 @@ def self_test():
             self.assertFalse(self.run_case()['ready']);self.assertNotIn('mkfs.fat',self.names())
         def test_wrong_partition_geometry(self):
             partition_geometry.side_effect=RuntimeError('taille inattendue');self.assertFalse(self.run_case()['ready']);self.assertNotIn('mkfs.fat',self.names())
+        def test_storage_before_gpt(self):
+            def check(): raise RuntimeError('Stockage Mahal non sûr')
+            r=run(self.e,self.q,'test',99,lambda r:self.reports.append(copy.deepcopy(r)),storage_check=check)
+            self.assertFalse(r['ready']);self.assertFalse(r['destructive_started']);self.assertEqual(self.calls,[])
+        def test_storage_after_gpt_before_mkfs(self):
+            def check():
+                if 'parted' in self.names(): raise RuntimeError('Stockage Mahal non sûr')
+            r=run(self.e,self.q,'test',99,lambda r:self.reports.append(copy.deepcopy(r)),storage_check=check)
+            self.assertFalse(r['ready']);self.assertTrue(r['partition_created']);self.assertNotIn('mkfs.fat',self.names());self.assertEqual(sync_fd.call_count,1)
         def test_battery_before_gpt(self):
             self.e.require_safe_power.return_value={'source':'battery'};self.assertFalse(self.run_case()['ready']);self.assertEqual(self.calls,[])
         def test_battery_after_gpt(self):

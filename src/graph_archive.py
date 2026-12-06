@@ -247,12 +247,30 @@ def png_bytes(draw,width,height):
     return buffer.getvalue()
 
 
+def load_storage_guard():
+    import importlib.util
+    import sys
+    name = 'mahal_storage_guard'
+    if name not in sys.modules:
+        spec = importlib.util.spec_from_file_location(name, Path(__file__).with_name('storage_guard.py'))
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[name] = module
+        try:
+            spec.loader.exec_module(module)
+        except BaseException:
+            sys.modules.pop(name, None)
+            raise
+    return sys.modules[name]
+
+
 def publish_png(root,ident,label,data):
     """User-only, content-addressed PNG, atomic no-clobber publication."""
     if os.getuid()==0 or os.geteuid()==0: raise RuntimeError('Export graphique interdit en root.')
     if not re.fullmatch(r'[0-9a-f]{32}',ident) or not re.fullmatch(r'[a-z0-9-]{1,30}',label): raise ValueError('Identifiant graphique invalide.')
-    folder=Path(root)/'Graphiques'; folder.mkdir(mode=0o700,parents=True,exist_ok=True)
-    dfd=os.open(folder,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC)
+    folder=Path(root)/'Graphiques'
+    guard=load_storage_guard().Guard();guard.tree(folder)
+    folder.mkdir(mode=0o700,parents=True,exist_ok=True)
+    dfd=guard.open_directory(folder,no_follow=True)
     name=ident+'_'+label+'_'+hashlib.sha256(data).hexdigest()[:20]+'.png'
     tmp=None
     try:
@@ -436,6 +454,7 @@ def self_test():
     class Tests(unittest.TestCase):
         def setUp(self):
             t=tempfile.TemporaryDirectory();self.addCleanup(t.cleanup);self.root=Path(t.name);self.path=self.root/'io.jsonl';self.ident='a'*32
+            p=patch.object(load_storage_guard().Guard,'mount',return_value=None);p.start();self.addCleanup(p.stop)
         def row(self,t,**kw):
             r=dict(type='sample',elapsed=t,phase='copy',paused=False,status='ok',interval_phase='copy',values={'read_Bps':1048576,'write_Bps':2097152,'read_latency_ms':3,'write_latency_ms':4,'read_iops':10,'write_iops':20,'busy_percent':90,'in_flight':1,'average_queue':.5})
             r.update(kw);return r
@@ -504,6 +523,11 @@ def self_test():
         def test_png_render_and_idempotence(self):
             self.user();s=self.write(self.row(0),self.row(1),self.row(2,phase='verify'),{'type':'kernel'},self.row(3))
             p=export_session(self.root,self.ident,s);self.assertTrue(p.read_bytes().startswith(b'\x89PNG\r\n\x1a\n'));self.assertEqual(p,export_session(self.root,self.ident,s));self.assertEqual(len(list(p.parent.glob('*.png'))),1)
+        def test_png_storage_refusal_before_directory_creation(self):
+            self.user()
+            with patch.object(load_storage_guard().Guard,'tree',side_effect=RuntimeError('USB')):
+                with self.assertRaisesRegex(RuntimeError,'USB'): publish_png(self.root,self.ident,'session',b'png')
+            self.assertFalse((self.root/'Graphiques').exists())
         def test_png_collision_refused(self):
             self.user();p=publish_png(self.root,self.ident,'session',b'original');p.write_bytes(b'changed')
             with self.assertRaises(ValueError):publish_png(self.root,self.ident,'session',b'original')

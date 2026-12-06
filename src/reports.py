@@ -24,6 +24,22 @@ LABEL = {'success': 'Réussie', 'error': 'Échouée', 'cancelled': 'Annulée',
 STORE = Path('/var/lib/thorinux-cle-usb-v2')
 
 
+def load_storage_guard():
+    import importlib.util
+    import sys
+    name = 'mahal_storage_guard'
+    if name not in sys.modules:
+        spec = importlib.util.spec_from_file_location(name, Path(__file__).with_name('storage_guard.py'))
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[name] = module
+        try:
+            spec.loader.exec_module(module)
+        except BaseException:
+            sys.modules.pop(name, None)
+            raise
+    return sys.modules[name]
+
+
 def load_graph_archive():
     import importlib.util
     import sys
@@ -77,9 +93,27 @@ def state_root():
     return Path(os.environ.get('XDG_STATE_HOME') or Path.home() / '.local/state') / 'mahal' / 'reports'
 
 
-def ensure_folders(root=None):
+def internal_storage_paths():
+    state = Path(os.environ.get('XDG_STATE_HOME') or Path.home()/'.local/state')
+    data = Path(os.environ.get('XDG_DATA_HOME') or Path.home()/'.local/share')/'mahal'
+    config = Path(os.environ.get('XDG_CONFIG_HOME') or Path.home()/'.config')/'mahal'
+    return (state/'mahal', state/'thorinux-cle-usb-v2', data, data/'benchmarks',
+            data/'diagnostics', data/'usb-ports', config)
+
+
+def require_storage(root=None, index=None, *, files=()):
     require_user()
     root = Path(root) if root is not None else documents_root()
+    index = Path(index) if index is not None else state_root()
+    guard = load_storage_guard().check_paths(root,index,internal=internal_storage_paths())
+    for path in files: guard.file(path)
+    return guard
+
+
+def ensure_folders(root=None, *, index=None):
+    require_user()
+    root = Path(root) if root is not None else documents_root()
+    require_storage(root,index)
     for path in (root, root / 'Rapports', root / 'Journaux', root / 'Benchmarks', root / 'Historique'):
         path.mkdir(mode=0o700, parents=True, exist_ok=True)
     return root
@@ -152,8 +186,8 @@ def interrupted_detail(record, status, message):
 class Operation:
     """One record with an append-only journal and atomic report snapshots."""
     def __init__(self, kind, model=None, iso=None, *, ident=None, started=None, root=None, index=None):
-        self.root = ensure_folders(root)
         self.index = Path(index) if index is not None else state_root()
+        self.root = ensure_folders(root,index=self.index)
         self.index.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.ident = ident or uuid.uuid4().hex
         if not re.fullmatch(r'[0-9a-f]{32}', self.ident):
@@ -161,6 +195,7 @@ class Operation:
         self.started = float(started if started is not None else time.time())
         self.record = self.index / (self.ident + '.json')
         self.name = stem(self.started, kind, model or 'USB', iso, self.ident)
+        require_storage(self.root,self.index,files=(self.record,))
         if self.record.exists():
             name = read_json(self.record).get('name')
             if isinstance(name, str) and name.endswith('_' + self.ident) and Path(name).name == name:
@@ -181,10 +216,21 @@ class Operation:
                             started=self.started, status='queued', message='Opération préparée.',
                             pid=os.getpid(), process_token=process_token(os.getpid()), engine=False)
 
+    def check_storage(self):
+        return require_storage(self.root,self.index,files=(self.record,self.lock,self.log,
+            self.report,self.json,self.history,self.io_log,self.verification_log,self.sync_log,
+            self.log.with_name(self.log.stem+'_service.log')))
+
     def _locked(self):
-        fd = os.open(self.lock, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        return os.fdopen(fd, 'a')
+        guard=self.check_storage()
+        fd=guard.open_file(self.lock,os.O_CREAT|os.O_RDWR)
+        try:
+            fcntl.flock(fd,fcntl.LOCK_EX)
+            # Waiting for the lock may have crossed a mount change.
+            self.check_storage()
+            return os.fdopen(fd,'a')
+        except BaseException:
+            os.close(fd); raise
 
     def _load(self):
         return read_json(self.record) if self.record.exists() else dict(self.initial)
@@ -192,7 +238,8 @@ class Operation:
     def _write(self, record, detail=None):
         # Internal record is not an authoritative privileged recovery checkpoint.
         public = {k: v for k, v in record.items() if k not in ('pid', 'process_token', 'engine', 'last_engine_key', 'source_updated')}
-        atomic_text(self.json, json.dumps(public, ensure_ascii=False, indent=2) + '\n')
+        guard=self.check_storage()
+        guard.atomic_text(self.json, json.dumps(public, ensure_ascii=False, indent=2) + '\n')
         started = dt.datetime.fromtimestamp(record['started']).astimezone().isoformat(timespec='seconds')
         lines = ['MAHAL — RAPPORT D’OPÉRATION', '', 'Type : ' + str(record['kind']),
                  'Début : ' + started, 'Dernière activité : ' + str(record['updated']),
@@ -246,9 +293,9 @@ class Operation:
                 lines += ['Graphique de session : Graphiques/'+graph['name']+' — '+('journal partiel / non confirmé' if graph['partial'] else 'relevés observés'), 'SHA-256 du journal source : '+graph['source_sha256']]
             if detail.get('graph_archive_error'):
                 lines += ['Graphique PNG non confirmé : '+str(detail['graph_archive_error'])]
-        atomic_text(self.report, '\n'.join(lines) + '\n')
+        guard.atomic_text(self.report, '\n'.join(lines) + '\n')
         if record.get('engine') and isinstance(detail, dict) and detail.get('source_journal'):
-            atomic_text(self.log.with_name(self.log.stem + '_service.log'), detail['source_journal'])
+            guard.atomic_text(self.log.with_name(self.log.stem + '_service.log'), detail['source_journal'])
         # One small, atomic history index per operation (relative document paths).
         index_entry = {k: public.get(k) for k in ('id', 'kind', 'model', 'iso', 'started', 'updated', 'status', 'message')}
         index_entry.update(report=str(self.report.relative_to(self.root)), data=str(self.json.relative_to(self.root)),
@@ -261,8 +308,8 @@ class Operation:
             index_entry['sync_journal'] = str(self.sync_log.relative_to(self.root))
         if record.get('engine') and isinstance(detail,dict) and detail.get('graph_archive'):
             index_entry['graph_archive']='Graphiques/'+detail['graph_archive']['name']
-        atomic_text(self.history, json.dumps(index_entry, ensure_ascii=False, indent=2) + '\n')
-        atomic_text(self.record, json.dumps(record, ensure_ascii=False, indent=2) + '\n')
+        guard.atomic_text(self.history, json.dumps(index_entry, ensure_ascii=False, indent=2) + '\n')
+        guard.atomic_text(self.record, json.dumps(record, ensure_ascii=False, indent=2) + '\n')
 
     def event(self, message, status='running', detail=None, *, engine=False, key=None, source_updated=None):
         if status not in ACTIVE | TERMINAL:
@@ -286,7 +333,7 @@ class Operation:
                 record['detail'] = detail
             if key is not None:
                 record['last_engine_key'] = key
-            fd = os.open(self.log, os.O_CREAT | os.O_APPEND | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+            fd = self.check_storage().open_file(self.log,os.O_CREAT|os.O_APPEND|os.O_WRONLY)
             with os.fdopen(fd, 'a', encoding='utf-8') as f:
                 f.write(f'{record["updated"]} [{status}] {message}\n')
                 f.flush()
@@ -302,6 +349,7 @@ def from_record(r, root=None, index=None):
 def reconcile_user(root=None, index=None, alive=process_token):
     index = Path(index) if index is not None else state_root()
     errors = []
+    require_storage(root,index)
     for path in index.glob('*.json'):
         try:
             r = read_json(path)
@@ -329,7 +377,7 @@ def append_io_journal(source, op, destination=None):
     """
     with op._locked(), source.open('rb') as src:
         limit = os.fstat(src.fileno()).st_size
-        fd = os.open(op.io_log if destination is None else destination, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        fd = op.check_storage().open_file(op.io_log if destination is None else destination,os.O_CREAT|os.O_RDWR)
         with os.fdopen(fd, 'r+b') as dst:
             end = dst.seek(0, os.SEEK_END)
             if end > limit:
@@ -492,7 +540,7 @@ def engine_sync(job, *, root=None, index=None, unit_state=None):
     if fat and (fat.get('status')!='running' or status in TERMINAL):
         try:
             detail['fsck_archive']=load_tool_output().export_engine_fsck(job,op,fat,status)
-        except (OSError,ValueError,TypeError) as exc:
+        except (OSError,ValueError,TypeError,RuntimeError) as exc:
             detail['fsck_archive_error']=str(exc)
     key = f'{s["updated"]}:{status}:{len(original)}:{io_updated}:{io_size}:{detail.get("io_error")}:{verification_size}:{detail.get("verification_export_error")}:{sync_size}:{detail.get("sync_export_error")}:{detail.get("sync_journal_status")}:{detail.get("fsck_archive")}:{detail.get("fsck_archive_error")}:{detail.get("graph_archive")}:{detail.get("graph_archive_error")}'
     path = op.event(message, status, detail, engine=True, key=key, source_updated=s['updated'])
@@ -538,8 +586,28 @@ def self_test():
             self.index = Path(self.temp.name) / 'state'
             p = patch.object(sys.modules[__name__], 'require_user')
             p.start(); self.addCleanup(p.stop)
+            # Filesystem classification is tested independently using simulated
+            # topology. Keep real descriptors, path and mount-ID checks here.
+            for target,name,value in ((load_storage_guard().Guard,'mount',None),
+                    (sys.modules[__name__],'internal_storage_paths',()),
+                    (sys.modules[__name__],'state_root',self.index),
+                    (sys.modules[__name__],'documents_root',self.root)):
+                p=patch.object(target,name,return_value=value);p.start();self.addCleanup(p.stop)
         def op(self, kind='diagnostic', model='Clé / test', iso=None, **kw):
             return Operation(kind, model, iso, root=self.root, index=self.index, **kw)
+        def test_storage_refusal_before_any_directory_creation(self):
+            with patch.object(sys.modules[__name__],'require_storage',side_effect=RuntimeError('USB')):
+                with self.assertRaisesRegex(RuntimeError,'USB'): self.op()
+            self.assertFalse(self.root.exists()); self.assertFalse(self.index.exists())
+        def test_storage_refusal_before_new_report_event(self):
+            op=self.op()
+            with patch.object(sys.modules[__name__],'require_storage',side_effect=RuntimeError('USB')):
+                with self.assertRaisesRegex(RuntimeError,'USB'): op.event('refus')
+            self.assertFalse(op.log.exists()); self.assertFalse(op.report.exists())
+        def test_existing_linked_log_refused(self):
+            op=self.op();other=self.root/'outside';other.write_text('keep');op.log.symlink_to(other)
+            with self.assertRaisesRegex(RuntimeError,'fichier de rapport'):op.event('refus')
+            self.assertEqual(other.read_text(),'keep');self.assertTrue(op.log.is_symlink())
         def test_automatic_all_folders(self):
             ensure_folders(self.root)
             self.assertTrue(all((self.root / name).is_dir() for name in ('Rapports','Journaux','Benchmarks','Historique')))
@@ -806,6 +874,12 @@ def self_test():
 if __name__ == '__main__':
     if sys.argv[1:] == ['--self-test']:
         sys.exit(self_test())
+    if sys.argv[1:] == ['--check-storage']:
+        try:
+            require_storage()
+        except (OSError,ValueError,RuntimeError) as exc:
+            print(str(exc),file=sys.stderr);sys.exit(1)
+        print('Stockage local des rapports confirmé.');sys.exit(0)
     if len(sys.argv) == 3 and sys.argv[1] == '--watch-job':
         sys.exit(watch_job(Path(sys.argv[2])))
     sys.exit('Arguments invalides.')

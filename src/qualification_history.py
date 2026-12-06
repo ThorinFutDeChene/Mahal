@@ -646,7 +646,7 @@ def load_cold():
     return sys.modules[name]
 
 
-def show_dialog(parent, root, legacy_benchmark=None, legacy_diagnostic=None):
+def show_dialog(parent, root, legacy_benchmark=None, legacy_diagnostic=None, *, storage_check=lambda:None):
     import threading
     from gi.repository import Gtk, GLib
     if os.geteuid()==0:
@@ -734,6 +734,9 @@ def show_dialog(parent, root, legacy_benchmark=None, legacy_diagnostic=None):
         while True:
             response=d.run()
             if response not in (1,2,3): break
+            try: storage_check()
+            except (OSError,ValueError,RuntimeError) as exc:
+                status.set_text(str(exc));continue
             if response==3:
                 model,it=tree.get_selection().get_selected()
                 if it is not None:
