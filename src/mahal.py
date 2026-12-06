@@ -146,7 +146,7 @@ def usb_volume_choices(user, mode, available=None, reserved=()):
                 continue
         except (RuntimeError, OSError, ValueError, KeyError):
             continue
-        if mode == 'raw':
+        if mode in ('raw', 'prepare'):
             try:
                 no_active_swap(disk)
                 require_unmounted_target(disk)
@@ -176,7 +176,7 @@ def resolve_usb_volume(expected, volume, user, mode):
     if len(matches) != 1:
         fail('Le volume sélectionné a changé ou a disparu. Actualisez la liste.')
     node = matches[0]
-    if mode == 'raw':
+    if mode in ('raw', 'prepare'):
         if node is not disk or not re.fullmatch(r'/dev/sd[a-z]+', disk['path']):
             fail('Le contrôle brut exige un disque USB entier compatible.')
         no_active_swap(disk)
@@ -316,7 +316,7 @@ def volume_label(src, files, iso):
     return label or fallback
 
 
-VERSION = '2.0.0-rc4-dev18'
+VERSION = '2.0.0-rc4-dev19'
 # Keep the original root-owned job store and global lock for RC1/RC2 compatibility.
 # Changing it would hide earlier checkpoints and permit concurrent legacy workers.
 BASE = Path('/var/lib/thorinux-cle-usb-v2')
@@ -5093,6 +5093,18 @@ def load_f3_cold():
     return sys.modules[name]
 
 
+def load_test_volume_prepare():
+    import importlib.util
+    name='mahal_test_volume_prepare'
+    if name not in sys.modules:
+        spec=importlib.util.spec_from_file_location(name,Path(__file__).with_name('test_volume_prepare.py'))
+        module=importlib.util.module_from_spec(spec); sys.modules[name]=module
+        try: spec.loader.exec_module(module)
+        except BaseException:
+            sys.modules.pop(name,None); raise
+    return sys.modules[name]
+
+
 def load_reconnect_check():
     import importlib.util
     name = 'mahal_reconnect_check'
@@ -5513,6 +5525,12 @@ def gui_main(abnormal, log_event):
     f3_clean_button=Gtk.Button(label='Nettoyer F3')
     recovery_box.pack_start(f3_clean_button,True,True,0)
     box.pack_start(recovery_box, False, False, 0)
+    prep_row = Gtk.Box(spacing=8)
+    prep_button = Gtk.Button(label='Préparer un volume de test (effacer)')
+    prep_button.set_tooltip_text('GPT / FAT32 ou exFAT ; efface tout le disque USB sélectionné après confirmation.')
+    prep_row.pack_start(prep_button, False, False, 0)
+    prep_row.pack_start(Gtk.Label(label='Préparation distincte avant F3 — aucun test automatique', xalign=0), True, True, 0)
+    box.pack_start(prep_row, False, False, 0)
     recover_button = Gtk.Button(label='Reprendre cette tâche')
     journal_button = Gtk.Button(label='Consulter le journal')
     recovery_box.pack_start(recover_button, True, True, 0)
@@ -5791,7 +5809,8 @@ def gui_main(abnormal, log_event):
     def choose_usb_volume(mode):
         titles = {'create': 'Choisir la clé à créer', 'resume': 'Choisir le volume à reprendre',
                   'verify': 'Choisir le volume à vérifier', 'benchmark': 'Choisir le volume à tester',
-                  'raw': 'Choisir le disque USB entier — TEST DESTRUCTIF (F3probe / intégral)'}
+                  'raw': 'Choisir le disque USB entier — TEST DESTRUCTIF (F3probe / intégral)',
+                  'prepare': 'Choisir le disque USB entier — PRÉPARATION DE TEST (EFFACER)'}
         d = Gtk.Dialog(title=titles[mode], transient_for=window, modal=True)
         d.set_default_size(850, 380)
         d.add_button('Annuler', Gtk.ResponseType.CANCEL)
@@ -5802,6 +5821,8 @@ def gui_main(abnormal, log_event):
         intro = Gtk.Label(xalign=0, wrap=True)
         if mode == 'create':
             intro.set_text('Choisissez un volume ou un disque USB non partitionné. La création effacera le DISQUE ENTIER après confirmation et contrôles.')
+        elif mode == 'prepare':
+            intro.set_text('Préparation destructive du disque entier. Démontez toutes les partitions dans Disques, sans éjecter. Sauvegardez toutes les données. Le formatage ne lance aucun test F3.')
         elif mode == 'raw':
             intro.set_text('Test destructif du disque entier. Démontez toutes les partitions dans Disques, sans éjecter la clé. Sauvegardez toutes les données. F3probe estime la capacité ; le test intégral écrit puis relit toute la capacité. Aucun formatage automatique.')
         elif mode == 'benchmark':
@@ -5867,7 +5888,7 @@ def gui_main(abnormal, log_event):
                 # replacement device occupying the same /dev path.
                 try:
                     disk, _, _ = resolve_usb_volume(row['disk'], row['volume'], user, mode)
-                    if not load_qualification_history().show_selection_warning(d, reports, support_metadata(disk), mode, user_dir(uid)):
+                    if not load_qualification_history().show_selection_warning(d, reports, support_metadata(disk), 'raw' if mode=='prepare' else mode, user_dir(uid)):
                         continue
                     resolve_usb_volume(row['disk'], row['volume'], user, mode)
                 except (RuntimeError, OSError, ValueError, KeyError) as exc:
@@ -6568,13 +6589,14 @@ def gui_main(abnormal, log_event):
             raw_button.set_sensitive(ready and not global_busy and not launching and not low_power)
             reread_button.set_sensitive(ready and not global_busy and not launching and not low_power)
             f3_clean_button.set_sensitive(ready and not global_busy and not launching and not low_power)
+            prep_button.set_sensitive(ready and not global_busy and not launching and not low_power)
             update_idle = not global_busy and not launching and not error
             channel.set_sensitive(ready and not update_flow.checking and not launching)
             check_button.set_sensitive(ready and not update_flow.checking and not launching)
             install_button.set_sensitive(ready and bool(update_candidate) and update_idle and not update_flow.checking and not low_power)
         except Exception as exc:
             update_idle = False
-            for b in (*buttons.values(), pause,cancel,clean,priority,eject_button,recover_button,install_button,benchmark_button,raw_button,ports_button,comparison_button,file_diag_button,qualification_button,reread_button,f3_clean_button):
+            for b in (*buttons.values(), pause,cancel,clean,priority,eject_button,recover_button,install_button,benchmark_button,raw_button,ports_button,comparison_button,file_diag_button,qualification_button,reread_button,f3_clean_button,prep_button):
                 b.set_sensitive(False)
             pages[None]['info'].set_text('État indisponible : '+str(exc))
         finally:
@@ -6867,6 +6889,88 @@ def gui_main(abnormal, log_event):
         if request: open_eject(preferred=request)
 
     f3_clean_button.connect('clicked',open_f3_cleanup)
+
+    def open_prepare(*_):
+        nonlocal launching
+        refresh()
+        if update_flow.blocked or not update_idle:
+            return
+        launching=True
+        refresh()
+        started=False
+        try:
+            prep=load_test_volume_prepare()
+            engine=sys.modules[__name__]
+            prep.power(engine)
+            choice=choose_usb_volume('prepare')
+            if choice is None:
+                return
+            request=prep.choose_format(window,engine,choice,user)
+            if request is None:
+                return
+            root=reports.ensure_folders()
+            reports.state_root().mkdir(mode=0o700,parents=True,exist_ok=True)
+            for path in (root,root/'Rapports',root/'Journaux',root/'Historique',reports.state_root()):
+                local_block_path(path)
+            audit=str(prep.audit_path(engine,uid,request['operation_id']))
+            op=reports.Operation('preparation-volume',request['support']['model'],ident=request['operation_id'])
+            op.event('Préparation destructive demandée ; autorisation et contrôles système requis.',
+                     detail=dict(request=request,protected_audit=audit))
+
+            def done(ok,message):
+                nonlocal launching
+                launching=False
+                refresh()
+                dialog('Volume de test préparé' if ok else 'Préparation non confirmée',message,
+                       Gtk.MessageType.INFO if ok else Gtk.MessageType.ERROR)
+                return False
+
+            def work():
+                ok=False
+                detail=dict(request=request,protected_audit=audit)
+                message='Préparation non confirmée ; ne pas supposer que le disque est intact.'
+                try:
+                    result=subprocess.run(['/usr/bin/pkexec','/usr/bin/python3','-I','-B',
+                                           str(Path(__file__).resolve()),'--prepare-test-volume',
+                                           json.dumps(request,ensure_ascii=True)],
+                                          capture_output=True,text=True,errors='replace')
+                    # No status inference from an empty stdout or a zero exit alone.
+                    try:
+                        value=json.loads(result.stdout)
+                        if not isinstance(value,dict) or value.get('protocol')!='test-volume-preparation-v1' or value.get('operation_id')!=request['operation_id'] or value.get('disk')!=request['disk']:
+                            raise ValueError('Réponse de préparation non concordante.')
+                        detail['result']=value
+                        ok=(result.returncode==0 and value.get('status')=='success' and value.get('ready') is True
+                            and all(value.get(k) is True for k in ('partition_created','format_confirmed','sync_confirmed','fsck_clean')))
+                        message=value.get('message') or message
+                    except (ValueError,TypeError) as exc:
+                        detail['response_error']=str(exc)
+                        message=(result.stderr or result.stdout or message)[-3000:]
+                    detail['returncode']=result.returncode
+                    if result.stderr: detail['stderr_tail']=result.stderr[-3000:]
+                except Exception as exc:
+                    message=str(exc) or message
+                try:
+                    op.event(message,'success' if ok else 'error',detail=detail)
+                    message += '\n\nRapport : '+str(op.report)
+                except Exception as exc:
+                    message += '\n\nExport du rapport utilisateur non confirmé : '+str(exc)
+                message += '\nJournal système protégé (si créé) : '+audit
+                if ok:
+                    message += '\n\nMonter le volume MAHALTEST dans Disques, puis lancer un nouveau test F3. Aucun résultat de capacité ni d’intégrité n’a été produit.'
+                else:
+                    message += '\n\nLe disque peut être partiellement modifié. Aucun nouvel essai automatique.'
+                GLib.idle_add(done,ok,message)
+            threading.Thread(target=work,daemon=True).start()
+            started=True
+        except Exception as exc:
+            dialog('Préparation indisponible',str(exc),Gtk.MessageType.ERROR)
+        finally:
+            if not started:
+                launching=False
+                refresh()
+
+    prep_button.connect('clicked',open_prepare)
 
     def open_eject(*_, preferred=None, task_id=None):
         nonlocal launching, manual_ejecting, manual_ejecting_for
@@ -10309,8 +10413,11 @@ if __name__ == '__main__':
             exchange_result = qualification_module.load_exchange().self_test(qualification_module)
             probe_result = load_benchmark().load_probe().self_test(qualification_module)
             cold_result = load_f3_cold().self_test(load_benchmark().load_f3(),load_benchmark(),qualification_module)
+            prepare_result = load_test_volume_prepare().self_test()
             reread_result = load_reconnect_check().self_test(qualification_module, load_raw_integrity(), load_benchmark().load_f3(), load_benchmark())
-            sys.exit(1 if engine_result or diagnostic_result or file_diagnostic_result or update_result or ports_result or benchmark_result or f3_result or raw_result or reports_result or monitor_result or progress_result or comparison_result or qualification_result or exchange_result or probe_result or reread_result or cold_result else 0)
+            sys.exit(1 if engine_result or diagnostic_result or file_diagnostic_result or update_result or ports_result or benchmark_result or f3_result or raw_result or reports_result or monitor_result or progress_result or comparison_result or qualification_result or exchange_result or probe_result or reread_result or cold_result or prepare_result else 0)
+        elif len(sys.argv) == 3 and sys.argv[1] == '--prepare-test-volume':
+            sys.exit(load_test_volume_prepare().supervise(sys.modules[__name__],sys.argv[2]))
         elif len(sys.argv) == 4 and sys.argv[1] == '--benchmark':
             sys.exit(privileged_benchmark(*sys.argv[2:]))
         elif len(sys.argv) == 5 and sys.argv[1] == '--benchmark-worker':
