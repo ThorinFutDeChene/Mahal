@@ -316,7 +316,7 @@ def volume_label(src, files, iso):
     return label or fallback
 
 
-VERSION = '2.0.0-rc4-dev27'
+VERSION = '2.0.0-rc4-dev28'
 # Keep the original root-owned job store and global lock for RC1/RC2 compatibility.
 # Changing it would hide earlier checkpoints and permit concurrent legacy workers.
 BASE = Path('/var/lib/thorinux-cle-usb-v2')
@@ -5329,6 +5329,22 @@ def load_incidents():
     return sys.modules[name]
 
 
+def load_archive_usage():
+    import importlib.util
+    import sys
+    name = 'mahal_archive_usage'
+    if name not in sys.modules:
+        spec = importlib.util.spec_from_file_location(name, Path(__file__).with_name('archive_usage.py'))
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[name] = module
+        try:
+            spec.loader.exec_module(module)
+        except BaseException:
+            sys.modules.pop(name, None)
+            raise
+    return sys.modules[name]
+
+
 def load_storage_guard():
     import importlib.util
     import sys
@@ -5900,23 +5916,33 @@ def gui_main(abnormal, log_event):
     reports_row.pack_start(qualification_button, False, False, 0)
     reports_row.pack_start(reports_info, True, True, 0)
     box.pack_start(reports_row, False, False, 0)
+    storage_info = Gtk.Label(label='Stockage Mahal : inventaire non encore mesuré.', xalign=0)
+    storage_info.set_line_wrap(True)
+    storage_info.set_selectable(True)
+    box.pack_start(storage_info, False, False, 0)
+    report_storage_next = 0.0
     report_sync_busy = False
     report_sync_initial = True
     report_recovery_notice = ''
 
     def sync_reports():
-        nonlocal report_sync_busy, report_sync_initial
+        nonlocal report_sync_busy, report_sync_initial, report_storage_next
         if report_sync_busy:
             return True
         report_sync_busy = True
         initial = report_sync_initial
         report_sync_initial = False
-        def finished_sync(root, errors, notice):
-            nonlocal report_sync_busy, report_recovery_notice
+        measure_due = time.monotonic() >= report_storage_next
+        def finished_sync(root, errors, notice, usage):
+            nonlocal report_sync_busy, report_recovery_notice, report_storage_next
             report_sync_busy = False
             if notice is not None: report_recovery_notice=notice
             text=('Rapports : ' + str(root)) if not errors else 'Rapports : export incomplet, journaux internes conservés. ' + errors[0]
             reports_info.set_text(text+('\n'+report_recovery_notice if report_recovery_notice else ''))
+            if usage is not None:
+                report_storage_next = time.monotonic()+usage[2]
+                storage_info.set_text(usage[0])
+                storage_info.set_tooltip_text(usage[1])
             return False
         def work():
             root, errors, notice = None, [], None
@@ -5935,7 +5961,17 @@ def gui_main(abnormal, log_event):
                         reports.engine_sync(job, root=root, unit_state=unit_state)
             except Exception as exc:
                 errors.append(str(exc))
-            GLib.idle_add(finished_sync, root, errors, notice)
+            # Measure independently of report writing: a full disk or a
+            # protected store that cannot be read must still be visible.
+            usage = None
+            if measure_due:
+                try:
+                    module=load_archive_usage()
+                    result=module.measure(sys.modules[__name__])
+                    usage=(module.short_text(result),module.detail_text(result),module.REFRESH_SECONDS)
+                except Exception as exc:
+                    usage=('Stockage Mahal : mesure non confirmée.',str(exc)[:1000],300)
+            GLib.idle_add(finished_sync, root, errors, notice, usage)
         threading.Thread(target=work, daemon=True).start()
         return True
 
@@ -10723,6 +10759,7 @@ if __name__ == '__main__':
             raw_result = load_raw_integrity().self_test()
             reports_result = load_reports().self_test()
             storage_result = load_storage_guard().self_test()
+            usage_result = load_archive_usage().self_test()
             monitor_result = load_io_monitor().self_test()
             progress_result = load_progress().self_test()
             comparison_result = load_comparison().self_test()
@@ -10737,7 +10774,7 @@ if __name__ == '__main__':
             prepare_result = load_test_volume_prepare().self_test()
             archive_result = load_tool_output().self_test()
             reread_result = load_reconnect_check().self_test(qualification_module, load_raw_integrity(), load_benchmark().load_f3(), load_benchmark())
-            sys.exit(1 if engine_result or diagnostic_result or file_diagnostic_result or update_result or ports_result or benchmark_result or f3_result or raw_result or reports_result or monitor_result or progress_result or comparison_result or qualification_result or exchange_result or probe_result or reread_result or cold_result or prepare_result or archive_result or qualification_exchange_result or graph_result or storage_result or incident_result else 0)
+            sys.exit(1 if engine_result or diagnostic_result or file_diagnostic_result or update_result or ports_result or benchmark_result or f3_result or raw_result or reports_result or monitor_result or progress_result or comparison_result or qualification_result or exchange_result or probe_result or reread_result or cold_result or prepare_result or archive_result or qualification_exchange_result or graph_result or storage_result or incident_result or usage_result else 0)
         elif len(sys.argv) == 3 and sys.argv[1] == '--prepare-test-volume':
             sys.exit(load_test_volume_prepare().supervise(sys.modules[__name__],sys.argv[2]))
         elif len(sys.argv) == 4 and sys.argv[1] == '--benchmark':
@@ -10812,6 +10849,14 @@ if __name__ == '__main__':
             result=load_tool_output().reconcile(sys.modules[__name__],operation=sys.argv[2] if len(sys.argv)==3 else None)
             print(json.dumps(result,ensure_ascii=False,indent=2,allow_nan=False))
             sys.exit(1 if result['partial_scan'] else 0)
+        elif sys.argv[1:] in (['--archive-usage'], ['--archive-usage-json']):
+            module=load_archive_usage()
+            result=module.measure(sys.modules[__name__])
+            if sys.argv[1]=='--archive-usage-json':
+                print(json.dumps(result,ensure_ascii=False,indent=2,allow_nan=False))
+            else:
+                print(module.detail_text(result))
+            sys.exit(1 if result['partial'] else 0)
         elif sys.argv[1:] == ['--power-status']:
             reading = power_snapshot()
             print(json.dumps(dict(reading, risks=list(battery_risks(reading)), warning=power_warning(reading)), ensure_ascii=False, indent=2))
