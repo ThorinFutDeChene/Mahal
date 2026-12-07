@@ -205,11 +205,12 @@ def row(h,r,name,uid):
                 message=r['message'],requalification_read=dict(r))
 
 
-def read_rows(h,root_fd,owner,uid,reserve,max_records):
+def read_rows(h,root_fd,owner,uid,reserve,max_records,*,folder=FOLDER,row_factory=None):
+    if row_factory is None: row_factory=row
     rows,errors,n=[],[],0
     flags=os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC
     try:
-        dfd=os.open(FOLDER,flags,dir_fd=root_fd)
+        dfd=os.open(folder,flags,dir_fd=root_fd)
     except FileNotFoundError:
         return rows,errors,n
     except OSError as exc:
@@ -232,12 +233,13 @@ def read_rows(h,root_fd,owner,uid,reserve,max_records):
                     require(stat.S_ISREG(before.st_mode) and before.st_uid==owner and not before.st_mode&0o022 and
                             before.st_nlink==1 and 0<before.st_size<=MAX_RECORD,'Lecture protégée non sûre ou trop volumineuse.')
                     reserve(before.st_size+1);data=f.read(before.st_size+1);after=os.fstat(f.fileno())
+                    current=os.stat(name,dir_fd=dfd,follow_symlinks=False)
                 def signature(s):
                     return s.st_dev,s.st_ino,s.st_uid,s.st_mode,s.st_nlink,s.st_size,s.st_mtime_ns,s.st_ctime_ns
-                require(signature(before)==signature(after) and len(data)==before.st_size,'Lecture protégée modifiée pendant la consultation.')
+                require(signature(before)==signature(after)==signature(current) and len(data)==before.st_size,'Lecture protégée modifiée pendant la consultation.')
                 def reject(_): raise ValueError('Constante JSON non autorisée.')
                 value=json.loads(data.decode('utf-8'),object_pairs_hook=h.unique_archive_fields,parse_constant=reject)
-                rows.append(row(h,value,name,uid))
+                rows.append(row_factory(h,value,name,uid))
             except h.ArchiveScanLimit:
                 errors.append('Budget des lectures protégées atteint.');break
             except (OSError,ValueError,TypeError,KeyError,AttributeError,OverflowError,RecursionError) as exc:
@@ -285,7 +287,7 @@ def assessment(h,history,identity):
     return dict(schema=1,status=status,identity=identity,protected_gate=gate,write_authorization=False,
                 severe_records=len(negatives),last_dated_negative=last_negative,read_count=len(reads),
                 recent_reads=reads[:12],comparison_ids=pair,
-                limits=['Aucune levée de blocage en DEV32, même si deux empreintes concordent.',
+                limits=['Aucune levée de blocage de déploiement, même si deux empreintes concordent.',
                         'Deux lectures intégrales concordantes ne prouvent ni le contenu attendu, ni l’intégrité après écriture, ni la capacité réelle.',
                         'Comparer sans modifier le contenu entre les lectures ; une différence ne prouve pas une corruption.',
                         'Même démarrage et machine, diskseq distincts, chemins USB distincts ; les chemins noyau ne prouvent pas deux connecteurs physiques.',
@@ -535,3 +537,13 @@ def self_test(h):
             self.assertNotEqual(token(selected),token(dict(selected,port='2-2')))
             self.assertNotEqual(token(selected),token(dict(selected,disk=dict(path='/dev/sdz',diskseq='2'))))
     return 0 if unittest.TextTestRunner(verbosity=2).run(unittest.defaultTestLoader.loadTestsFromTestCase(Tests)).wasSuccessful() else 1
+
+def load_write():
+    import importlib.util
+    name='mahal_requalification_write'
+    if name not in sys.modules:
+        spec=importlib.util.spec_from_file_location(name,Path(__file__).with_name('requalification_write.py'))
+        module=importlib.util.module_from_spec(spec);sys.modules[name]=module
+        try: spec.loader.exec_module(module)
+        except BaseException: sys.modules.pop(name,None);raise
+    return sys.modules[name]

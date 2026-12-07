@@ -154,11 +154,11 @@ def engine_observations(row, state):
     kinds = {txt(x.get('classification')) for x in alerts if x}
     if kinds & {'unstable_target','transient_match'}:
         observation(row, 'stability', 'negative', 'Alerte historique de lecture cible incohérente, non effacée.')
-    if kinds & {'usb_instance_lost','usb_instance_changed','target_tree_io_error','target_raw_read_error'}:
+    if kinds & {'usb_instance_lost','usb_instance_changed','target_tree_io_error','target_raw_read_error','target_raw_write_error'}:
         observation(row, 'stability', 'negative', 'Incident d’accès à l’instance USB ou erreur E/S cible observée ; cause non isolée, pas de réhabilitation automatique.')
     if 'unstable_source' in kinds:
         observation(row, 'stability', 'warning', 'Instabilité de la source ; cause non isolée, pas de diagnostic matériel de la clé.')
-    if kinds - {None,'unstable_target','transient_match','unstable_source','stable_mismatch','usb_instance_lost','usb_instance_changed','target_tree_io_error','target_raw_read_error'}:
+    if kinds - {None,'unstable_target','transient_match','unstable_source','stable_mismatch','usb_instance_lost','usb_instance_changed','target_tree_io_error','target_raw_read_error','target_raw_write_error'}:
         observation(row, 'stability', 'warning', 'Erreur ou confirmation non résolue : ' + ', '.join(sorted(kinds - {None,'stable_mismatch'})))
     row['alert_codes'] = sorted(k for k in kinds if k)
     row['creation_status'] = txt(state.get('creation_status'))
@@ -944,6 +944,9 @@ def protected_history(root, *, owner=0):
         rows.extend(incident_rows);errors.extend(incident_errors);n+=incident_count
         read_rows,read_errors,read_count=load_requalification().read_rows(sys.modules[__name__],root_fd,owner,uid,reserve,max(0,MAX_REPORTS-n))
         rows.extend(read_rows);errors.extend(read_errors);n+=read_count
+        rq=load_requalification()
+        write_rows,write_errors,write_count=rq.load_write().read_rows(rq,sys.modules[__name__],root_fd,owner,uid,reserve,max(0,MAX_REPORTS-n))
+        rows.extend(write_rows);errors.extend(write_errors);n+=write_count
         for name in bounded_protected_names(root_fd):
             if not re.fullmatch(r'[0-9a-f]{32}', name):
                 continue
@@ -1015,7 +1018,7 @@ def protected_launch_guard(config, support, root, *, owner=0):
         group=next(g for g in history['groups'] if g['id']==a['group'])
         for row in group['records']:
             codes=set(row.get('alert_codes') or [])
-            kind=next((k for k in ('unstable_target','transient_match','usb_instance_lost','usb_instance_changed','target_tree_io_error','target_raw_read_error') if k in codes),None)
+            kind=next((k for k in ('unstable_target','transient_match','usb_instance_lost','usb_instance_changed','target_tree_io_error','target_raw_read_error','target_raw_write_error') if k in codes),None)
             if kind is not None:
                 prior=obj(config.get('prior_read_alert'))
                 if prior.get('classification') not in ('unstable_target','transient_match'):
