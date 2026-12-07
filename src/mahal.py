@@ -3,6 +3,7 @@
 Le traitement est un service système indépendant. Pas de modification du SWAP.
 """
 import contextlib
+import errno
 import fcntl
 import hashlib
 import json
@@ -316,7 +317,7 @@ def volume_label(src, files, iso):
     return label or fallback
 
 
-VERSION = '2.0.0-rc4-dev30'
+VERSION = '2.0.0-rc4-dev31'
 # Keep the original root-owned job store and global lock for RC1/RC2 compatibility.
 # Changing it would hide earlier checkpoints and permit concurrent legacy workers.
 BASE = Path('/var/lib/thorinux-cle-usb-v2')
@@ -1508,6 +1509,9 @@ def qualification_axes(state):
     if kind in ('unstable_target', 'transient_match'):
         support = 'Support non fiable pour un déploiement — lectures incohérentes détectées'
         stability = 'instabilité ou anomalie transitoire constatée'
+    elif kind in USB_SEVERE_CODES:
+        support = 'Déploiement interdit sur ce support identifié — incident d’accès non levé, cause non isolée'
+        stability = 'perte d’instance ou erreur E/S cible observée'
     elif kind == 'unstable_source':
         support = 'non qualifié — source instable, cause du défaut non isolée'
         stability = 'source instable'
@@ -1708,6 +1712,20 @@ def task_summary(state):
         for name,row in sorted((ordering.get('by_order') or {}).items()):
             lines += [f"  {name} : {row['calls']} cycles ; durée cumulée {duration(row['seconds'])} ; fichier {duration(row['file_seconds'])}."]
         lines += ['Comparaison indicative des cycles dans une session, sans élargissement des fenêtres ni suppression des barrières fichier non vides.']
+    usb_incident = state.get('usb_incident')
+    if isinstance(usb_incident,dict):
+        identity_observation = usb_incident.get('identity_observation') or {}
+        lines += ['', 'INCIDENT D’ACCÈS USB (DEV31)',
+                  'Classification : ' + val(usb_incident.get('classification')),
+                  'Instant / phase : ' + date(usb_incident.get('timestamp')) + ' / ' + val(usb_incident.get('phase')),
+                  'Instance bloc : ' + val(identity_observation.get('state')) + ' ; ' + val(identity_observation.get('reason')),
+                  'Chemin / opération / errno : ' + val(usb_incident.get('path')) + ' / ' + val(usb_incident.get('operation')) + ' / ' + val(usb_incident.get('errno')),
+                  'Erreur initiale : ' + val(usb_incident.get('original_error')),
+                  'Conclusion : ' + val(usb_incident.get('message')),
+                  'Corrélation : ' + val(usb_incident.get('kernel_evidence_status'))]
+        for event in usb_incident.get('kernel_events') or []:
+            lines += [date(event.get('timestamp')) + ' | ' + val(event.get('association')) + ' | ' + val(event.get('message'))]
+        lines += ['Aucun verdict matériel déduit. Écriture inhibée pour cette tentative ; vérification RO ou diagnostic après reconnexion.']
     cancellation = state.get('cancellation')
     if cancellation:
         lines += ['', 'ANNULATION VOLONTAIRE',
@@ -2463,17 +2481,207 @@ def expected_tree(dirs, files):
             {p.as_posix().casefold() for p, _ in files})
 
 
+class TargetTreeAccessError(RuntimeError):
+    """An inaccessible target entry is not proof of an extra/wrong-type entry."""
+    def __init__(self, root, path, operation, error):
+        try:
+            relative = Path(path).relative_to(root).as_posix() if path is not None else '.'
+        except (ValueError, TypeError):
+            relative = '.'
+        self.relative = relative[:1024]
+        self.operation = operation
+        self.errno = error.errno
+        super().__init__('Erreur d’accès à l’arborescence USB (' + operation + ') : ' +
+                         self.relative + ' ; ' + str(error)[:1024])
+
+
+def walk_target_tree(root):
+    # Catch only enumeration errors, never exceptions from the caller/guard.
+    def onerror(exc):
+        raise TargetTreeAccessError(root, exc.filename, 'parcours', exc) from exc
+    try:
+        yield from os.walk(root, topdown=True, followlinks=False, onerror=onerror)
+    except OSError as exc:
+        onerror(exc)
+
+
+USB_SEVERE_CODES = frozenset(('usb_instance_lost', 'usb_instance_changed', 'target_tree_io_error'))
+
+
+def observe_usb_instance(expected, sys_dev=Path('/sys/dev/block')):
+    """Read sysfs only; distinguish an absent/replaced instance from uncertainty.
+
+    This is a point observation, not an assertion about physical causality.
+    Do not open a block device or use a reused /dev name as evidence.
+    """
+    def result(state, reason):
+        return dict(state=state, reason=str(reason)[:512])
+    if not isinstance(expected, dict):
+        return result('unknown', 'Identité initiale indisponible.')
+    major = expected.get('major_minor')
+    seq = expected.get('diskseq')
+    size = expected.get('size')
+    sysfs = expected.get('sysfs')
+    if (not isinstance(major, str) or not re.fullmatch(r'[0-9]+:[0-9]+', major) or
+            not isinstance(seq, (str, int)) or not re.fullmatch(r'[0-9]+', str(seq)) or
+            type(size) is not int or size <= 0 or not isinstance(sysfs, str) or
+            not Path(sysfs).is_absolute()):
+        return result('unknown', 'Identité initiale incomplète.')
+    root = Path(sys_dev)
+    link = root / major
+    block = Path(sysfs)
+    def resolve():
+        # Missing sysfs itself is not evidence that the disk disappeared.
+        if not stat.S_ISDIR(root.stat().st_mode):
+            raise ValueError('Inventaire sysfs non disponible.')
+        try:
+            return link.resolve(strict=True)
+        except FileNotFoundError:
+            # Recheck the directory to avoid confusing an inaccessible inventory
+            # with a missing block link.
+            if not stat.S_ISDIR(root.stat().st_mode):
+                raise ValueError('Inventaire sysfs non disponible.')
+            return None
+    try:
+        observed = resolve()
+        if observed is None:
+            return result('absent', 'Lien bloc de l’instance attendue absent de sysfs.')
+        if observed != block:
+            return result('changed', 'Le numéro bloc désigne une autre topologie sysfs.')
+        try:
+            dev = (block/'dev').read_text().strip()
+            diskseq = (block/'diskseq').read_text().strip()
+            sectors = int((block/'size').read_text().strip())
+            again = (block/'diskseq').read_text().strip()
+        except FileNotFoundError as exc:
+            observed = resolve()
+            if observed is None:
+                return result('absent', 'Instance disparue pendant la lecture de sysfs.')
+            if observed != block:
+                return result('changed', 'Topologie bloc changée pendant la lecture de sysfs.')
+            return result('unknown', exc)
+        observed = resolve()
+        if observed is None:
+            return result('absent', 'Instance disparue pendant la lecture de sysfs.')
+        if observed != block:
+            return result('changed', 'Topologie bloc changée pendant la lecture de sysfs.')
+        if (not re.fullmatch(r'[0-9]+:[0-9]+', dev) or not re.fullmatch(r'[0-9]+', diskseq) or
+                not re.fullmatch(r'[0-9]+', again) or sectors <= 0):
+            return result('unknown', 'Attributs sysfs non interprétables.')
+        if dev != major or diskseq != str(seq) or again != str(seq) or sectors*512 != size:
+            return result('changed', 'Identité bloc, diskseq ou géométrie modifiés.')
+        return result('same', 'Identité bloc et diskseq concordants à cet instant.')
+    except (OSError, ValueError, RuntimeError) as exc:
+        return result('unknown', exc)
+
+
+def usb_failure_incident(expected, error, phase, *, observe=observe_usb_instance, now=time.time):
+    """Classify a failed perform(), never a normal PowerOff or cancellation.
+
+    A missing/replaced instance or a target metadata EIO is a negative
+    observation of the I/O path, not a diagnosis of the flash/controller.
+    Other target metadata errors are unresolved warnings only.
+    """
+    identity = observe(expected)
+    typed = isinstance(error, TargetTreeAccessError)
+    state = identity['state']
+    if state == 'absent':
+        kind, message = 'usb_instance_lost', 'Instance USB disparue pendant la tâche ; communication perdue ou support retiré. Cause non isolée.'
+    elif state == 'changed':
+        kind, message = 'usb_instance_changed', 'Instance USB modifiée pendant la tâche ; identité d’origine non confirmée. Cause non isolée.'
+    elif typed and error.errno in (errno.EIO, errno.ENODEV, errno.ENXIO, errno.ESTALE, errno.ETIMEDOUT):
+        kind, message = 'target_tree_io_error', 'Erreur E/S de lecture de l’arborescence USB ; état des données non confirmé. Cause non isolée.'
+    elif typed:
+        kind, message = 'target_tree_unavailable', 'Entrée ou parcours USB inaccessible ; ni corruption ni entrée supplémentaire démontrées.'
+    else:
+        return None
+    return dict(schema=1, classification=kind, error_side='target', timestamp=now(),
+                phase=phase if isinstance(phase,str) else 'inconnue',
+                identity_observation=identity, path=error.relative if typed else None,
+                operation=error.operation if typed else None,
+                errno=error.errno if typed else None, original_error=str(error)[:2048],
+                message=message, kernel_events=[],
+                kernel_evidence_status='Corrélation noyau non disponible à cet instant ; couverture non garantie.')
+
+
+def attach_usb_kernel_evidence(incident, recent, started, monitor_status=None):
+    """Correlate only bounded, already associated events from this attempt.
+
+    Association by port/name is indicative; the events never authorize writes
+    and do not determine the classification. Missing events prove nothing.
+    """
+    if not isinstance(recent,list):
+        return
+    when = incident['timestamp']
+    events = []
+    for row in recent[-12:]:
+        if not isinstance(row,dict):
+            continue
+        at = row.get('timestamp')
+        association = row.get('association')
+        message = row.get('message')
+        if (type(at) not in (int,float) or not max(started,when-10) <= at <= when+2 or
+                not isinstance(message,str) or not isinstance(association,str) or
+                not association.startswith(('port USB','nom bloc','adresse SCSI')) or
+                row.get('received_phase') == 'eject'):
+            continue
+        events.append(dict(timestamp=at, association=association[:256], message=message[:1024],
+                           received_phase=str(row.get('received_phase') or '')[:64]))
+    # Merge the pre-cleanup observation with the final bounded drain. Do not
+    # erase a previously seen event if the recent ring has since rolled over.
+    combined = incident.get('kernel_events',[]) + events
+    unique = {(r['timestamp'],r['association'],r['message']):r for r in combined}
+    incident['kernel_events'] = sorted(unique.values(),key=lambda r:r['timestamp'])[-12:]
+    incident['kernel_evidence_status'] = ('Événements noyau associés dans la fenêtre -10/+2 s ; association indicative, couverture non garantie.'
+        if incident['kernel_events'] else 'Aucun événement associé reçu dans la fenêtre -10/+2 s ; couverture non garantie.')
+    if isinstance(monitor_status,str):
+        incident['kernel_monitor_status'] = monitor_status[:512]
+
+
+def collect_usb_kernel_evidence(report):
+    incident = report.state.get('usb_incident')
+    if not isinstance(incident,dict):
+        return
+    measure = getattr(getattr(report,'io_monitor',None),'measure',None)
+    started = report.state.get('started')
+    if type(started) in (float,int):
+        attach_usb_kernel_evidence(incident, getattr(measure,'recent',None), started,
+                                   getattr(measure,'kernel_state',None))
+
+
+def record_usb_failure(report, config, error):
+    incident = usb_failure_incident(config.get('disk'), error, getattr(report.metrics,'phase',None))
+    if incident is None:
+        return str(error)
+    report.state['usb_incident'] = incident
+    report.state['write_inhibited'] = True
+    collect_usb_kernel_evidence(report)
+    message = incident['message'] + ' Erreur initiale : ' + incident['original_error']
+    # Persist the negative/uncertain observation before potentially slow cleanup.
+    # The service remains busy; this is not a terminal state or safe removal.
+    try:
+        report.emit(report.state['phase'], report.state['percent'], message, force=True)
+    except Exception as exc:
+        print('Enregistrement immédiat de l’incident impossible : ' + str(exc), flush=True)
+        # Keep the in-memory incident for the normal terminal persistence path.
+    return message
+
+
 def check_tree(dst, dirs, files, require_all, guard=None, metrics=None):
     want_dirs, want_files = expected_tree(dirs, files)
     got_dirs, got_files = set(), set()
-    for parent, names, filenames in os.walk(dst, onerror=lambda e: fail(str(e))):
+    for parent, names, filenames in walk_target_tree(dst):
         for name, result, want, is_dir in [(n, got_dirs, want_dirs, True) for n in names] + [
                 (n, got_files, want_files, False) for n in filenames]:
             if guard:
                 guard.check()
             p = Path(parent) / name
             rel = p.relative_to(dst).as_posix().casefold()
-            if p.is_symlink() or not (p.is_dir() if is_dir else p.is_file()):
+            try:
+                mode = p.lstat().st_mode
+            except OSError as exc:
+                raise TargetTreeAccessError(dst, p, 'lstat', exc) from exc
+            if not (stat.S_ISDIR(mode) if is_dir else stat.S_ISREG(mode)):
                 if metrics:
                     metrics.counts['extra_entries_observed'] += 1
                 fail(f'Entrée inattendue : {p.relative_to(dst)}')
@@ -2513,7 +2721,7 @@ def read_alert_from(item):
 def unresolved_read_alert(state):
     # Preserve a linked attempt's unresolved warning. Legacy DEV4 records are
     # also recognized. Stable mismatches alone are not a hardware diagnosis.
-    candidates = [dict(state[key]) for key in ('prior_read_alert', 'read_alert', 'pending_hash_alert')
+    candidates = [dict(state[key]) for key in ('prior_read_alert', 'read_alert', 'pending_hash_alert', 'usb_incident')
                   if isinstance(state.get(key), dict) and state[key]]
     for item in reversed(state.get('hash_incidents') or []):
         if isinstance(item, dict) and item.get('classification') in (
@@ -2522,6 +2730,9 @@ def unresolved_read_alert(state):
             candidates.append(read_alert_from(item))
     for alert in candidates:
         if alert.get('classification') in ('unstable_target', 'transient_match'):
+            return alert
+    for alert in candidates:
+        if alert.get('classification') in USB_SEVERE_CODES:
             return alert
     return candidates[0] if candidates else None
 
@@ -4414,7 +4625,7 @@ def service_worker(job):
         report.state['capacity_failure'] = capacity_failure
         status, message = 'error', str(exc)
     except Exception as exc:
-        status, message = 'error', str(exc)
+        status, message = 'error', record_usb_failure(report, config, exc)
     finally:
         report.state.update(guard.power_monitor.audit())
         if report.metrics:
@@ -4510,6 +4721,7 @@ def service_worker(job):
         message += ' | ' + ('Éjection confirmée à la fin de cette tâche.' if removal['status'] == 'confirmed' else UNSAFE_REMOVE + ' ' + removal['message'])
         try:
             monitor_stopped = report.stop_monitor()
+            collect_usb_kernel_evidence(report)
             cleanup = cleanup_result(job, errors, monitor_stopped)
             report.state['resource_cleanup'] = cleanup
             message += ' | ' + cleanup['message']
@@ -8655,6 +8867,146 @@ def self_test():
             (self.dst / 'SMS/valid.dat').unlink()
             with self.assertRaisesRegex(RuntimeError, 'manquantes'):
                 self.verify()
+
+        def usb_incident_fixture(self):
+            sysdev = self.root/'sys-dev'; sysdev.mkdir()
+            block = self.root/'usb'/'2-2'/'block'/'sda'; block.mkdir(parents=True)
+            (sysdev/'8:0').symlink_to(block)
+            for k,v in (('dev','8:0'),('diskseq','102'),('size','2048')):
+                (block/k).write_text(v)
+            expected = dict(major_minor='8:0',diskseq='102',size=1048576,sysfs=str(block))
+            return expected,sysdev,block
+
+        def test_usb_incident_same_instance(self):
+            expected,sysdev,block=self.usb_incident_fixture()
+            self.assertEqual(observe_usb_instance(expected,sysdev)['state'],'same')
+
+        def test_usb_incident_missing_link(self):
+            expected,sysdev,block=self.usb_incident_fixture()
+            (sysdev/'8:0').unlink()
+            self.assertEqual(observe_usb_instance(expected,sysdev)['state'],'absent')
+
+        def test_usb_incident_reused_instance(self):
+            expected,sysdev,block=self.usb_incident_fixture()
+            (block/'diskseq').write_text('103')
+            self.assertEqual(observe_usb_instance(expected,sysdev)['state'],'changed')
+
+        def test_usb_incident_changed_topology(self):
+            expected,sysdev,block=self.usb_incident_fixture()
+            other=self.root/'different';other.mkdir();(sysdev/'8:0').unlink();(sysdev/'8:0').symlink_to(other)
+            self.assertEqual(observe_usb_instance(expected,sysdev)['state'],'changed')
+
+        def test_usb_incident_missing_attribute_not_disconnect(self):
+            expected,sysdev,block=self.usb_incident_fixture()
+            (block/'diskseq').unlink()
+            self.assertEqual(observe_usb_instance(expected,sysdev)['state'],'unknown')
+
+        def test_usb_incident_malformed_attribute_not_disconnect(self):
+            expected,sysdev,block=self.usb_incident_fixture()
+            (block/'diskseq').write_text('invalid')
+            self.assertEqual(observe_usb_instance(expected,sysdev)['state'],'unknown')
+
+        def test_usb_incident_missing_sysfs_not_disconnect(self):
+            expected,sysdev,block=self.usb_incident_fixture()
+            self.assertEqual(observe_usb_instance(expected,self.root/'absent')['state'],'unknown')
+            self.assertEqual(observe_usb_instance({'path':'/dev/test'},sysdev)['state'],'unknown')
+
+        def test_usb_incident_tree_lstat_eio_not_extra(self):
+            target=self.put(self.dst,'SMS/valid.dat',b'valid')
+            original=Path.lstat
+            def broken(p,*args,**kwargs):
+                if p==target: raise OSError(errno.EIO,'lecture',str(p))
+                return original(p,*args,**kwargs)
+            # os.walk may itself call lstat; inject only the verified entry list.
+            with patch.object(module.os,'walk',return_value=iter([(str(target.parent),[],[target.name])])),                     patch.object(Path,'lstat',broken):
+                with self.assertRaises(TargetTreeAccessError) as caught:
+                    check_tree(self.dst,self.dirs,self.files,False,metrics=self.report.metrics)
+            self.assertEqual(caught.exception.errno,errno.EIO)
+            self.assertEqual(caught.exception.relative,'SMS/valid.dat')
+            self.assertEqual(self.report.metrics.counts['extra_entries_observed'],0)
+
+        def test_usb_incident_tree_walk_error_not_extra(self):
+            with patch.object(module.os,'walk',side_effect=OSError(errno.EIO,'lecture',str(self.dst))):
+                with self.assertRaises(TargetTreeAccessError):
+                    check_tree(self.dst,self.dirs,self.files,False,metrics=self.report.metrics)
+            self.assertEqual(self.report.metrics.counts['extra_entries_observed'],0)
+
+        def test_usb_incident_tree_type_conflict_still_refused(self):
+            (self.dst/'SMS').mkdir();(self.dst/'SMS'/'valid.dat').mkdir()
+            with self.assertRaisesRegex(RuntimeError,'supplémentaire'):
+                check_tree(self.dst,self.dirs,self.files,False,metrics=self.report.metrics)
+            self.assertEqual(self.report.metrics.counts['extra_entries_observed'],1)
+
+        def test_usb_incident_guard_error_not_reclassified_as_tree_io(self):
+            self.put(self.dst,'SMS/valid.dat',b'valid')
+            guard=Mock();guard.check.side_effect=OSError(errno.EIO,'autre erreur')
+            with self.assertRaises(OSError):
+                check_tree(self.dst,self.dirs,self.files,False,guard=guard)
+
+        def test_usb_incident_classification(self):
+            e=TargetTreeAccessError(self.dst,self.dst/'SMS','lstat',OSError(errno.EIO,'lecture'))
+            for state,kind in (('absent','usb_instance_lost'),('changed','usb_instance_changed'),
+                               ('same','target_tree_io_error'),('unknown','target_tree_io_error')):
+                a=usb_failure_incident({},e,'resume_check',observe=lambda _:dict(state=state),now=lambda:100.)
+                self.assertEqual(a['classification'],kind); self.assertEqual(a['errno'],errno.EIO)
+                self.assertEqual(a['path'],'SMS');self.assertEqual(a['timestamp'],100.)
+
+        def test_usb_incident_entry_absent_or_denied_not_hardware_proof(self):
+            for code in (errno.ENOENT,errno.EACCES):
+                e=TargetTreeAccessError(self.dst,self.dst/'SMS','lstat',OSError(code,'lecture'))
+                a=usb_failure_incident({},e,'resume_check',observe=lambda _:dict(state='same'))
+                self.assertEqual(a['classification'],'target_tree_unavailable')
+                self.assertNotIn(a['classification'],USB_SEVERE_CODES)
+            self.assertIsNone(usb_failure_incident({},OSError(errno.EIO,'source'),'iso_hash',observe=lambda _:dict(state='same')))
+
+        def test_usb_incident_generic_error_with_missing_instance(self):
+            a=usb_failure_incident({},RuntimeError('contrôle interrompu'),'copy',observe=lambda _:dict(state='absent'))
+            self.assertEqual(a['classification'],'usb_instance_lost')
+            self.assertIsNone(a['errno']);self.assertIn('contrôle interrompu',a['original_error'])
+
+        def test_usb_incident_kernel_window_not_authority(self):
+            a=dict(timestamp=100.,classification='target_tree_unavailable',kernel_events=[])
+            def event(at,association='port USB (association indicative)',phase='resume_check'):
+                return dict(timestamp=at,association=association,message='event '+str(at),received_phase=phase)
+            attach_usb_kernel_evidence(a,[event(89),event(90),event(100),event(101,'contrôleur xHCI partagé'),
+                                         event(101,'nom bloc','eject'),event(102),event(103)],95.,'partiel')
+            self.assertEqual([x['timestamp'] for x in a['kernel_events']],[100,102])
+            attach_usb_kernel_evidence(a,[event(100),event(101)],95.)
+            self.assertEqual([x['timestamp'] for x in a['kernel_events']],[100,101,102])
+            self.assertEqual(a['classification'],'target_tree_unavailable')
+
+        def test_usb_incident_worker_no_poweroff(self):
+            job=self.root/'incident-job';job.mkdir()
+            (job/'recovery.json').write_text('checkpoint preserved')
+            expected,sysdev,block=self.usb_incident_fixture();(sysdev/'8:0').unlink()
+            cfg=dict(disk=expected,uid=1000,mode='resume')
+            fake=Mock();fake.state=dict(phase=2,percent=0,started=time.time()-1)
+            fake.metrics.phase='resume_check';fake.stop_monitor.return_value=True
+            fake.io_monitor.measure.recent=[]
+            e=TargetTreeAccessError(self.dst,self.dst/'SMS','lstat',OSError(errno.EIO,'lecture'))
+            classify=usb_failure_incident
+            def classify_fixture(expected,error,phase):
+                return classify(expected,error,phase,observe=lambda x:observe_usb_instance(x,sysdev))
+            def unmount(*args):
+                self.assertEqual(fake.state['usb_incident']['classification'],'usb_instance_lost')
+                self.assertTrue(fake.state['write_inhibited']);fake.emit.assert_called_once()
+                return []
+            with patch.object(module,'read_json',return_value=cfg),                     patch.object(os,'geteuid',return_value=0),patch.object(signal,'signal'),                     patch.object(module,'stop_requested',False),patch.object(module,'Reporter',return_value=fake),                     patch.object(module,'report_watcher'),patch.object(module,'finish_report_watcher'),                     patch.object(module,'perform',side_effect=e),patch.object(module,'usb_failure_incident',side_effect=classify_fixture),                     patch.object(module,'unmount_owned',side_effect=unmount),                     patch.object(module,'cleanup_result',return_value={'message':'Nettoyage terminé.'}),                     patch.object(module,'eject_disk') as eject:
+                self.assertEqual(service_worker(job),1)
+            eject.assert_not_called();self.assertEqual(fake.finish.call_args.args[0],'error')
+            self.assertEqual(fake.state['removal']['status'],'not_confirmed')
+            self.assertEqual((job/'recovery.json').read_text(),'checkpoint preserved')
+
+        def test_usb_incident_record_inhibits_linked_write_and_preserves_alert(self):
+            r=self.report;r.state.update(phase=2,percent=0,read_alert={'classification':'unstable_source'})
+            a=dict(classification='usb_instance_lost',message='instance disparue',original_error='EIO',timestamp=100.)
+            with patch.object(module,'usb_failure_incident',return_value=a):
+                message=record_usb_failure(r,dict(disk={}),RuntimeError('EIO'))
+            self.assertTrue(r.state['write_inhibited']);self.assertEqual(r.state['usb_incident'],a)
+            self.assertEqual(r.state['read_alert']['classification'],'unstable_source')
+            self.assertIn('instance disparue',message)
+            self.assertEqual(unresolved_read_alert(r.state)['classification'],'usb_instance_lost')
+            self.assertEqual(safe_recovery_mode('resume',r.state),'verify')
 
         def test_extra_preserve_et_reprise_refusee(self):
             extra = self.put(self.dst, 'autre.txt', b'ne pas effacer')

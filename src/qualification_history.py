@@ -147,16 +147,18 @@ def engine_observations(row, state):
             observation(row, 'content', 'positive', 'Contrôle courant conforme, alerte antérieure non levée.')
         elif row['status'] in ('error','interrupted','cancelled'):
             observation(row, 'content', 'warning', 'Intégrité globale non démontrée.')
-    alerts = [obj(state.get(k)) for k in ('prior_read_alert','read_alert','pending_hash_alert')]
+    alerts = [obj(state.get(k)) for k in ('prior_read_alert','read_alert','pending_hash_alert','usb_incident')]
     hi = state.get('hash_incidents')
     if isinstance(hi,list):
         alerts += [obj(x) for x in hi[:64]]
     kinds = {txt(x.get('classification')) for x in alerts if x}
     if kinds & {'unstable_target','transient_match'}:
         observation(row, 'stability', 'negative', 'Alerte historique de lecture cible incohérente, non effacée.')
+    if kinds & {'usb_instance_lost','usb_instance_changed','target_tree_io_error'}:
+        observation(row, 'stability', 'negative', 'Incident d’accès à l’instance USB ou erreur E/S cible observée ; cause non isolée, pas de réhabilitation automatique.')
     if 'unstable_source' in kinds:
         observation(row, 'stability', 'warning', 'Instabilité de la source ; cause non isolée, pas de diagnostic matériel de la clé.')
-    if kinds - {None,'unstable_target','transient_match','unstable_source','stable_mismatch'}:
+    if kinds - {None,'unstable_target','transient_match','unstable_source','stable_mismatch','usb_instance_lost','usb_instance_changed','target_tree_io_error'}:
         observation(row, 'stability', 'warning', 'Erreur ou confirmation non résolue : ' + ', '.join(sorted(kinds - {None,'stable_mismatch'})))
     row['alert_codes'] = sorted(k for k in kinds if k)
     row['creation_status'] = txt(state.get('creation_status'))
@@ -999,7 +1001,7 @@ def protected_launch_guard(config, support, root, *, owner=0):
         group=next(g for g in history['groups'] if g['id']==a['group'])
         for row in group['records']:
             codes=set(row.get('alert_codes') or [])
-            kind=next((k for k in ('unstable_target','transient_match') if k in codes),None)
+            kind=next((k for k in ('unstable_target','transient_match','usb_instance_lost','usb_instance_changed','target_tree_io_error') if k in codes),None)
             if kind is not None:
                 prior=obj(config.get('prior_read_alert'))
                 if prior.get('classification') not in ('unstable_target','transient_match'):
@@ -1317,6 +1319,32 @@ def self_test():
             s=self.engine(status='error',integrity='échec',**state)['detail']['state']
             (job/'state.json').write_text(json.dumps(s)); (job/'state.json').chmod(0o600)
             return root, job
+        def test_usb_incident_protected_gate_and_ro_alert(self):
+            for kind in ('usb_instance_lost','usb_instance_changed','target_tree_io_error'):
+                with self.subTest(kind=kind):
+                    root,_=self.protected_fixture(usb_incident=dict(schema=1,classification=kind,error_side='target'))
+                    for cfg in (dict(mode='create'),dict(mode='resume'),dict(mode='resume',repair_plan={})):
+                        with self.assertRaisesRegex(RuntimeError,'Déploiement refusé'):
+                            protected_launch_guard(cfg,self.support,root,owner=os.getuid())
+                    cfg=dict(mode='verify');a=protected_launch_guard(cfg,self.support,root,owner=os.getuid())
+                    self.assertFalse(a['blocked']);self.assertEqual(cfg['prior_read_alert']['classification'],kind)
+                    self.assertEqual(a['counts']['stability']['negative'],1)
+                    other=dict(self.support,serial='SERIAL-B',usb_serial='USB-B')
+                    self.assertFalse(protected_launch_guard(dict(mode='resume'),other,root,owner=os.getuid())['blocked'])
+
+        def test_usb_incident_warning_not_false_content_conflict(self):
+            r=normalize(self.engine(status='error',integrity='non contrôlée',
+                usb_incident=dict(schema=1,classification='target_tree_unavailable')),'x')
+            self.assertIn('target_tree_unavailable',r['alert_codes'])
+            self.assertFalse(any(o['outcome']=='negative' for o in r['observations']))
+
+        def test_usb_incident_negative_retained_after_success(self):
+            self.save(self.engine(status='error',integrity='non contrôlée',
+                usb_incident=dict(schema=1,classification='usb_instance_lost')),'bad')
+            self.save(self.engine('b'*32,date=300),'later')
+            a=selection_assessment(self.load(),self.support,'resume')
+            self.assertTrue(a['blocked']);self.assertEqual(a['counts']['stability']['negative'],1)
+
         def test_protected_target_instability_refuses_deployment(self):
             root,_=self.protected_fixture(read_alert={'classification':'unstable_target'})
             for mode in ('create','resume'):
