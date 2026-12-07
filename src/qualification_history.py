@@ -154,11 +154,11 @@ def engine_observations(row, state):
     kinds = {txt(x.get('classification')) for x in alerts if x}
     if kinds & {'unstable_target','transient_match'}:
         observation(row, 'stability', 'negative', 'Alerte historique de lecture cible incohérente, non effacée.')
-    if kinds & {'usb_instance_lost','usb_instance_changed','target_tree_io_error'}:
+    if kinds & {'usb_instance_lost','usb_instance_changed','target_tree_io_error','target_raw_read_error'}:
         observation(row, 'stability', 'negative', 'Incident d’accès à l’instance USB ou erreur E/S cible observée ; cause non isolée, pas de réhabilitation automatique.')
     if 'unstable_source' in kinds:
         observation(row, 'stability', 'warning', 'Instabilité de la source ; cause non isolée, pas de diagnostic matériel de la clé.')
-    if kinds - {None,'unstable_target','transient_match','unstable_source','stable_mismatch','usb_instance_lost','usb_instance_changed','target_tree_io_error'}:
+    if kinds - {None,'unstable_target','transient_match','unstable_source','stable_mismatch','usb_instance_lost','usb_instance_changed','target_tree_io_error','target_raw_read_error'}:
         observation(row, 'stability', 'warning', 'Erreur ou confirmation non résolue : ' + ', '.join(sorted(kinds - {None,'stable_mismatch'})))
     row['alert_codes'] = sorted(k for k in kinds if k)
     row['creation_status'] = txt(state.get('creation_status'))
@@ -854,6 +854,18 @@ def selection_text(a):
     return '\n'.join(lines)
 
 
+def load_requalification():
+    import importlib.util
+    import sys
+    name='mahal_requalification'
+    if name not in sys.modules:
+        spec=importlib.util.spec_from_file_location(name,Path(__file__).with_name('requalification.py'))
+        module=importlib.util.module_from_spec(spec);sys.modules[name]=module
+        try: spec.loader.exec_module(module)
+        except BaseException: sys.modules.pop(name,None);raise
+    return sys.modules[name]
+
+
 def load_incidents():
     import importlib.util
     import sys
@@ -930,6 +942,8 @@ def protected_history(root, *, owner=0):
         uid=int(Path(root).name) if Path(root).name.isdigit() else None
         incident_rows,incident_errors,incident_count=load_incidents().read_rows(sys.modules[__name__],root_fd,owner,uid,reserve,MAX_REPORTS)
         rows.extend(incident_rows);errors.extend(incident_errors);n+=incident_count
+        read_rows,read_errors,read_count=load_requalification().read_rows(sys.modules[__name__],root_fd,owner,uid,reserve,max(0,MAX_REPORTS-n))
+        rows.extend(read_rows);errors.extend(read_errors);n+=read_count
         for name in bounded_protected_names(root_fd):
             if not re.fullmatch(r'[0-9a-f]{32}', name):
                 continue
@@ -1001,7 +1015,7 @@ def protected_launch_guard(config, support, root, *, owner=0):
         group=next(g for g in history['groups'] if g['id']==a['group'])
         for row in group['records']:
             codes=set(row.get('alert_codes') or [])
-            kind=next((k for k in ('unstable_target','transient_match','usb_instance_lost','usb_instance_changed','target_tree_io_error') if k in codes),None)
+            kind=next((k for k in ('unstable_target','transient_match','usb_instance_lost','usb_instance_changed','target_tree_io_error','target_raw_read_error') if k in codes),None)
             if kind is not None:
                 prior=obj(config.get('prior_read_alert'))
                 if prior.get('classification') not in ('unstable_target','transient_match'):
@@ -1319,6 +1333,36 @@ def self_test():
             s=self.engine(status='error',integrity='échec',**state)['detail']['state']
             (job/'state.json').write_text(json.dumps(s)); (job/'state.json').chmod(0o600)
             return root, job
+        def test_requalification_protected_reads_no_lift_and_ro_inheritance(self):
+            rq=load_requalification()
+            root=self.root/'1000';root.mkdir(mode=0o700)
+            folder=root/rq.FOLDER;folder.mkdir(mode=0o700)
+            i=identity_fields(self.support)
+            a=dict(schema=1,type=rq.TYPE,id='a'*32,uid=1000,identity=i,machine='b'*64,
+                   boot_id='12345678-1234-1234-1234-123456789abc',port='2-1',diskseq='7',kernel='test',version='test',
+                   capacity_bytes=i['capacity_bytes'],sector_bytes=512,started=10.,finished=11.,status='error',
+                   read_bytes=0,sha256=None,code='read_io',message='test')
+            rows=[a,dict(a,id='b'*32,started=20.,finished=21.,status='complete',code=None,
+                         read_bytes=i['capacity_bytes'],sha256='c'*64,diskseq='8'),
+                  dict(a,id='c'*32,started=30.,finished=31.,status='complete',code=None,
+                       read_bytes=i['capacity_bytes'],sha256='c'*64,diskseq='9',port='2-2')]
+            for record in rows:
+                p=folder/(record['id']+'.json');p.write_bytes(rq.canonical(record));p.chmod(0o600)
+            h=protected_history(root,owner=os.getuid())
+            self.assertFalse(h['protected_partial']);self.assertEqual(h['archive_count'],3)
+            result=rq.assessment(__import__('sys').modules[__name__],h,i)
+            self.assertEqual(result['status'],'matching_two_reads');self.assertFalse(result['write_authorization'])
+            for cfg in (dict(mode='create'),dict(mode='resume'),dict(mode='resume',repair_plan={})):
+                with self.assertRaisesRegex(RuntimeError,'Déploiement refusé'):
+                    protected_launch_guard(cfg,self.support,root,owner=os.getuid())
+            cfg=dict(mode='verify');self.assertFalse(protected_launch_guard(cfg,self.support,root,owner=os.getuid())['blocked'])
+            self.assertEqual(cfg['prior_read_alert']['classification'],'target_raw_read_error')
+            self.assertFalse(protected_launch_guard(dict(mode='resume'),dict(self.support,serial='SERIAL-B',usb_serial='USB-B'),root,owner=os.getuid())['blocked'])
+            p=folder/('c'*32+'.json');before=p.read_bytes();p.chmod(0o666)
+            h=protected_history(root,owner=os.getuid())
+            self.assertTrue(h['protected_partial']);self.assertEqual(p.read_bytes(),before)
+            self.assertEqual(rq.assessment(__import__('sys').modules[__name__],h,i)['status'],'history_partial')
+
         def test_usb_incident_protected_gate_and_ro_alert(self):
             for kind in ('usb_instance_lost','usb_instance_changed','target_tree_io_error'):
                 with self.subTest(kind=kind):
