@@ -557,3 +557,13 @@ def load_persistence():
         try: spec.loader.exec_module(module)
         except BaseException: sys.modules.pop(name,None);raise
     return sys.modules[name]
+
+def load_decision():
+    import importlib.util
+    name='mahal_requalification_decision'
+    if name not in sys.modules:
+        spec=importlib.util.spec_from_file_location(name,Path(__file__).with_name('requalification_decision.py'))
+        module=importlib.util.module_from_spec(spec);sys.modules[name]=module
+        try: spec.loader.exec_module(module)
+        except BaseException: sys.modules.pop(name,None);raise
+    return sys.modules[name]
