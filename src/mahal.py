@@ -316,7 +316,7 @@ def volume_label(src, files, iso):
     return label or fallback
 
 
-VERSION = '2.0.0-rc4-dev29'
+VERSION = '2.0.0-rc4-dev30'
 # Keep the original root-owned job store and global lock for RC1/RC2 compatibility.
 # Changing it would hide earlier checkpoints and permit concurrent legacy workers.
 BASE = Path('/var/lib/thorinux-cle-usb-v2')
@@ -1699,6 +1699,15 @@ def task_summary(state):
                   'Évaluations par profil (ni appels ni durées) : ' + val(adaptive.get('profile_checks')),
                   'Les fenêtres sont des seuils coopératifs par bloc de copie ; elles ne bornent pas un appel noyau bloqué.',
                   'Profil expérimental : aucune garantie de gain, de persistance physique ou de démarrage.']
+    ordering = (m.get('metadata') or {}).get('sync_order')
+    if isinstance(ordering,dict):
+        lines += ['', 'ORDRE DES SYNCHRONISATIONS (DEV30)',
+                  'Essais volume puis fichier : ' + str(ordering.get('trials',0)),
+                  'Retour définitif à l’ordre historique après absence de gain : ' + ('Oui' if ordering.get('trial_disabled') else 'Non'),
+                  'Appels de fin de fichier sans nouvelles données évités : ' + str(ordering.get('skipped_empty_file_end',0))]
+        for name,row in sorted((ordering.get('by_order') or {}).items()):
+            lines += [f"  {name} : {row['calls']} cycles ; durée cumulée {duration(row['seconds'])} ; fichier {duration(row['file_seconds'])}."]
+        lines += ['Comparaison indicative des cycles dans une session, sans élargissement des fenêtres ni suppression des barrières fichier non vides.']
     cancellation = state.get('cancellation')
     if cancellation:
         lines += ['', 'ANNULATION VOLONTAIRE',
@@ -2190,6 +2199,78 @@ class AdaptiveSyncPolicy:
                     consecutive_fast_batches=self.fast_batches)
 
 
+class SyncOrder:
+    """Measured ordering experiment, not a change to the persistence policy.
+
+    FAT fdatasync includes a device cache flush. Keep that barrier. On fresh
+    confirmed AC, try flushing the volume first if slow file barriers would
+    ordinarily cause an immediately following volume flush. Never extend the
+    byte windows, remove a nonempty file barrier, or retry a failed write.
+    """
+    SLOW_SECONDS = 10.0
+    MIN_GAIN = 0.10
+    REVIEW_AFTER = 8
+
+    def __init__(self):
+        self.baseline = []
+        self.trials = 0
+        self.since_review = 0
+        self.worse = 0
+        self.disabled = False
+        self.skipped_empty_end = 0
+        self.last = None
+        self.totals = {}
+
+    @staticmethod
+    def eligible(windows, file_bytes):
+        # These historical reasons require fresh confirmed AC, known memory
+        # metrics, normal policy and no protected-mode condition in choose().
+        return (windows.get('profile') == 'historical' and
+                windows.get('reason') in ('reserve-or-pressure', 'healthy-observation-period') and
+                file_bytes == windows.get('file_bytes'))
+
+    def plan(self, windows, file_bytes, due, age):
+        if not self.eligible(windows, file_bytes):
+            self.baseline.clear()
+            self.since_review = self.worse = 0
+            return 'legacy'
+        if self.disabled or len(self.baseline) < 2 or self.since_review >= self.REVIEW_AFTER:
+            return 'measure'
+        slow = min(x[0] for x in self.baseline)
+        if slow >= self.SLOW_SECONDS and (due or age + slow >= windows['volume_seconds']):
+            return 'volume-first'
+        return 'measure'
+
+    def observe(self, mode, file_seconds, cycle_seconds):
+        # All timings are measured, and only successful complete cycles arrive
+        # here. Comparison is a session-local heuristic, not a benchmark.
+        row = self.totals.setdefault(mode, dict(calls=0, seconds=0.0, file_seconds=0.0))
+        row['calls'] += 1
+        row['seconds'] += cycle_seconds
+        row['file_seconds'] += file_seconds
+        reference = sum(x[1] for x in self.baseline)/len(self.baseline) if self.baseline else None
+        if mode == 'measure':
+            self.baseline = (self.baseline + [(file_seconds, cycle_seconds)])[-2:]
+            self.since_review = 0
+        elif mode == 'volume-first':
+            self.trials += 1
+            self.since_review += 1
+            if reference is not None and cycle_seconds < reference * (1-self.MIN_GAIN):
+                self.worse = 0
+            else:
+                self.worse += 1
+                if self.worse >= 2:
+                    self.disabled = True
+        self.last = dict(order=mode, file_seconds=file_seconds, cycle_seconds=cycle_seconds,
+                         reference_seconds=reference)
+
+    def snapshot(self):
+        return dict(schema=1, trial_disabled=self.disabled, trials=self.trials,
+                    consecutive_no_gain=self.worse, skipped_empty_file_end=self.skipped_empty_end,
+                    baseline_samples=len(self.baseline), last=self.last,
+                    by_order={k:dict(v) for k,v in self.totals.items()})
+
+
 class FlushBatch:
     def __init__(self, dst, check_mount=None, metrics=None, *, adaptive_guard=None):
         self.dst = dst
@@ -2200,6 +2281,7 @@ class FlushBatch:
         self.last = time.monotonic()
         self.adaptive_guard = adaptive_guard
         self.policy = AdaptiveSyncPolicy() if adaptive_guard is not None and metrics is not None else None
+        self.sync_order = SyncOrder() if self.policy is not None else None
 
     def windows(self):
         if self.policy is None:
@@ -2219,29 +2301,71 @@ class FlushBatch:
                 self.policy.observe(method, reason, last.get('seconds'), accepted)
                 self.metrics.metadata['adaptive_sync'] = self.policy.snapshot()
 
-    def flush(self, reason='explicit', *, windows=None):
+    def flush(self, reason='explicit', *, windows=None, file_window_order=None):
         windows = self.windows() if windows is None else windows
         if self.metrics is None:
             self.check_mount()
         with self.metrics.sync('syncfs', reason, validate=self.check_mount, batch_bytes=self.bytes,
                 batch_pending=self.pending, batch_age_seconds=max(0.0,time.monotonic()-self.last),
                 window_bytes=windows['volume_bytes'], window_seconds=windows['volume_seconds'],
-                sync_policy=windows) if self.metrics else contextlib.nullcontext():
+                sync_policy=windows, file_window_order=file_window_order) if self.metrics else contextlib.nullcontext():
             cmd('sync', '-f', self.dst)
         self.observe_sync('syncfs', reason, self.bytes)
         self.bytes = 0
         self.pending = False
         self.last = time.monotonic()
 
-    def add(self, n):
+    def stage(self, n):
         self.pending = True
         self.bytes += n
-        windows = self.windows()
+
+    def due_reason(self, windows):
+        if not self.pending:
+            return None
         by_volume = self.bytes >= windows['volume_bytes']
         by_time = time.monotonic() - self.last >= windows['volume_seconds']
-        if by_volume or by_time:
-            self.flush('batch_bytes_and_time' if by_volume and by_time else 'batch_bytes' if by_volume else 'batch_time',
-                       windows=windows)
+        return ('batch_bytes_and_time' if by_volume and by_time else 'batch_bytes' if by_volume else
+                'batch_time' if by_time else None)
+
+    def flush_due(self):
+        windows = self.windows()
+        reason = self.due_reason(windows)
+        if reason is not None:
+            self.flush(reason, windows=windows)
+
+    def add(self, n):
+        self.stage(n)
+        self.flush_due()
+
+    def record_sync_order(self):
+        if self.sync_order is not None:
+            self.metrics.metadata['sync_order'] = self.sync_order.snapshot()
+
+    def file_window(self, windows, file_bytes, sync_file):
+        """No writes between the two barriers; errors always propagate.
+
+        Volume-first is a measured, conservative ordering trial, not a
+        substitute for fdatasync. Battery/unknown/repair use the old order.
+        """
+        policy = self.sync_order
+        due = self.due_reason(windows)
+        mode = policy.plan(windows, file_bytes, due, max(0.0,time.monotonic()-self.last))
+        start = time.monotonic()
+        if mode == 'volume-first':
+            self.flush(due or 'file_window_preflush', windows=windows, file_window_order=mode)
+        file_start = time.monotonic()
+        sync_file(mode)
+        file_seconds = max(0.0,time.monotonic()-file_start)
+        if mode == 'volume-first':
+            # The batch was already drained, with no user writes since. The
+            # file barrier has now also completed. Start the new batch clock
+            # at the combined boundary, not during the preceding blocked call.
+            self.last = time.monotonic()
+        else:
+            # Preserve the old timing rule: re-evaluate after fdatasync.
+            self.flush_due()
+        policy.observe(mode,file_seconds,max(0.0,time.monotonic()-start))
+        self.record_sync_order()
 
 class DigestLengthError(RuntimeError):
     pass
@@ -2272,6 +2396,7 @@ def digest_file(path, size, guard, tick=None, read_count=None):
 def copy_file(source, target, size, guard, batch, tick, *, exclusive=False):
     done = flushed = 0
     metrics = getattr(batch, 'metrics', None)
+    adaptive_order = isinstance(batch, FlushBatch) and batch.sync_order is not None
     # Replace only a missing or previously demonstrated incorrect file.
     # Interrupted files may remain partial; resume always verifies their full hash.
     with source.open('rb', buffering=0) as rf, target.open('xb' if exclusive else 'wb', buffering=0) as wf:
@@ -2280,14 +2405,14 @@ def copy_file(source, target, size, guard, batch, tick, *, exclusive=False):
         def current_windows():
             return batch.windows() if isinstance(batch, FlushBatch) else AdaptiveSyncPolicy.fixed()
 
-        def flush_current(reason, windows=None):
+        def flush_current(reason, windows=None, file_window_order=None):
             nonlocal flushed
             windows = current_windows() if windows is None else windows
             if metrics is None:
                 batch.check_mount()
             with metrics.sync('fdatasync', reason, validate=batch.check_mount, file_offset_bytes=done,
                     file_bytes_since_fdatasync=done-flushed, file_size_bytes=size,
-                    window_bytes=windows['file_bytes'], sync_policy=windows) if metrics else contextlib.nullcontext():
+                    window_bytes=windows['file_bytes'], sync_policy=windows, file_window_order=file_window_order) if metrics else contextlib.nullcontext():
                 os.fdatasync(wf.fileno())
             if isinstance(batch, FlushBatch):
                 batch.observe_sync('fdatasync', reason, done-flushed)
@@ -2307,15 +2432,26 @@ def copy_file(source, target, size, guard, batch, tick, *, exclusive=False):
                     metrics.counts['written_bytes'] += n
             done += len(data)
             windows = current_windows()
-            if done - flushed >= windows['file_bytes']:
-                flush_current('file_cache_window', windows)
-            batch.add(len(data))
+            if done - flushed >= windows['file_bytes'] and adaptive_order:
+                batch.stage(len(data))
+                batch.file_window(windows, done-flushed,
+                    lambda order: flush_current('file_cache_window', windows, order))
+            else:
+                if done - flushed >= windows['file_bytes']:
+                    flush_current('file_cache_window', windows)
+                batch.add(len(data))
             guard.check(lambda: (flush_current('pause_file'), batch.flush('pause_volume')))
             tick(len(data))
-        # Keep the DEV17 mandatory end-of-file sync even in expanded mode.
-        # Also finish a smaller file that had a protected-mode periodic sync.
+        # A successful fdatasync on this still-open handle covers exactly the
+        # bytes accepted up to that point. Avoid an empty duplicate at EOF;
+        # any residual data still requires the mandatory end-of-file barrier.
+        # Fixed-order repair retains its existing call sequence verbatim.
         if done >= CACHE_WINDOW or flushed:
-            flush_current('file_end')
+            if adaptive_order and done == flushed:
+                batch.sync_order.skipped_empty_end += 1
+                batch.record_sync_order()
+            else:
+                flush_current('file_end')
         advise(rf)
     batch.add(0)
     if done != size:
@@ -8228,6 +8364,164 @@ def self_test():
             self.assertEqual(b.bytes,128*2**20)
             self.assertEqual(m.sync_failures,1)
             self.assertEqual(m.sync_audit.last_fs_accepted,0)
+
+        def sync_order_windows(self, **kw):
+            w=dict(profile='historical',reason='reserve-or-pressure',file_bytes=4,
+                   volume_bytes=16,volume_seconds=10)
+            w.update(kw);return w
+
+        def sync_order_seed(self, policy):
+            for _ in range(2): policy.observe('measure',20.0,22.0)
+
+        def test_order_requires_slow_comparable_measurements(self):
+            w=self.sync_order_windows();p=SyncOrder()
+            self.assertEqual(p.plan(w,4,None,0),'measure')
+            p.observe('measure',20,22);self.assertEqual(p.plan(w,4,None,0),'measure')
+            p.observe('measure',21,24);self.assertEqual(p.plan(w,4,None,0),'volume-first')
+            self.assertEqual(p.plan(w,8,'batch_time',11),'legacy')
+            self.assertFalse(p.baseline)
+
+        def test_order_never_trials_on_battery_unknown_or_expanded(self):
+            for changes in (dict(profile='protected',reason='battery'),
+                            dict(reason='insufficient-observations'),
+                            dict(profile='expanded',reason='healthy-and-measured'),
+                            dict(profile='protected',reason='ac-contradictory')):
+                p=SyncOrder();self.sync_order_seed(p)
+                self.assertEqual(p.plan(self.sync_order_windows(**changes),4,'batch_time',30),'legacy')
+                self.assertFalse(p.baseline)
+
+        def test_order_no_trial_for_fast_sync_or_not_due(self):
+            w=self.sync_order_windows();p=SyncOrder()
+            p.observe('measure',1,2);p.observe('measure',20,22)
+            self.assertEqual(p.plan(w,4,'batch_time',20),'measure')
+            p=SyncOrder();self.sync_order_seed(p)
+            w['volume_seconds']=30
+            self.assertEqual(p.plan(w,4,None,0),'measure')
+            self.assertEqual(p.plan(w,4,None,10),'volume-first')
+
+        def test_order_regression_falls_back_and_review(self):
+            w=self.sync_order_windows();p=SyncOrder();self.sync_order_seed(p)
+            p.observe('volume-first',2,23);p.observe('volume-first',2,21)
+            self.assertTrue(p.disabled)
+            self.assertEqual(p.plan(w,4,'batch_time',20),'measure')
+            p=SyncOrder();self.sync_order_seed(p)
+            for _ in range(p.REVIEW_AFTER): p.observe('volume-first',2,5)
+            self.assertEqual(p.plan(w,4,'batch_time',20),'measure')
+            p.observe('measure',20,22)
+            self.assertEqual(p.plan(w,4,'batch_time',20),'volume-first')
+
+        def sync_order_batch(self, **kw):
+            m=self.sync_trace_metrics();g=Mock();b=FlushBatch(self.dst,metrics=m,adaptive_guard=g)
+            w=self.sync_order_windows(**kw); b.windows=Mock(return_value=w)
+            return b,m,w
+
+        def test_order_volume_before_file_and_no_duplicate_batch(self):
+            b,m,w=self.sync_order_batch();self.sync_order_seed(b.sync_order)
+            actions=[];b.stage(4)
+            with patch.object(module,'cmd',side_effect=lambda *a:actions.append('volume')):
+                b.file_window(w,4,lambda mode:actions.append(mode))
+            self.assertEqual(actions,['volume','volume-first'])
+            self.assertEqual(b.bytes,0);self.assertFalse(b.pending)
+            self.assertEqual(m.metadata['sync_order']['trials'],1)
+            self.assertEqual(self.sync_trace_rows(m)[-1]['details']['file_window_order'],'volume-first')
+
+        def test_order_volume_due_covers_existing_batch(self):
+            b,m,w=self.sync_order_batch();self.sync_order_seed(b.sync_order)
+            b.stage(16)
+            with patch.object(module,'cmd') as command:
+                b.file_window(w,4,lambda mode:None)
+            command.assert_called_once_with('sync','-f',self.dst)
+            rows=self.sync_trace_rows(m);self.assertEqual(rows[-1]['reason'],'batch_bytes')
+            self.assertEqual(rows[-1]['details']['batch_bytes'],16)
+
+        def test_order_original_path_rechecks_time_after_file(self):
+            b,m,w=self.sync_order_batch();b.stage(4);b.last=0;clock=[0.0];events=[]
+            def file_sync(mode):
+                events.append(mode);clock[0]=20
+            with patch.object(module.time,'monotonic',side_effect=lambda:clock[0]),patch.object(module,'cmd',side_effect=lambda *a:events.append('volume')):
+                b.file_window(w,4,file_sync)
+            self.assertEqual(events,['measure','volume']);self.assertFalse(b.pending)
+            self.assertEqual(b.sync_order.baseline,[(20.0,20.0)])
+
+        def test_order_preflush_failure_does_not_call_file_or_clear_pending(self):
+            b,m,w=self.sync_order_batch();self.sync_order_seed(b.sync_order);b.stage(4)
+            file_sync=Mock()
+            with patch.object(module,'cmd',side_effect=OSError('USB EIO')):
+                with self.assertRaisesRegex(OSError,'USB EIO'): b.file_window(w,4,file_sync)
+            file_sync.assert_not_called();self.assertEqual(b.bytes,4);self.assertTrue(b.pending)
+            self.assertEqual(b.sync_order.trials,0)
+
+        def test_order_file_failure_after_volume_propagates(self):
+            b,m,w=self.sync_order_batch();self.sync_order_seed(b.sync_order);b.stage(4)
+            with patch.object(module,'cmd') as command:
+                with self.assertRaisesRegex(OSError,'file EIO'):
+                    b.file_window(w,4,Mock(side_effect=OSError('file EIO')))
+            command.assert_called_once();self.assertEqual(b.sync_order.trials,0)
+
+        def test_order_mount_refusal_stops_before_barriers(self):
+            b,m,w=self.sync_order_batch();self.sync_order_seed(b.sync_order);b.stage(4)
+            b.check_mount=Mock(side_effect=RuntimeError('mount changed'));file_sync=Mock()
+            with patch.object(module,'cmd') as command:
+                with self.assertRaisesRegex(RuntimeError,'mount changed'):b.file_window(w,4,file_sync)
+            command.assert_not_called();file_sync.assert_not_called();self.assertTrue(b.pending)
+
+        def order_copy_fixture(self,n,adaptive=True):
+            source=self.src/'order.bin';source.write_bytes(b'X'*n);target=self.dst/'order.bin'
+            if adaptive:b,m,w=self.sync_order_batch(volume_seconds=1000)
+            else:m=self.sync_trace_metrics();b=FlushBatch(self.dst,metrics=m)
+            with patch.object(module,'CHUNK',4),patch.object(module,'CACHE_WINDOW',4), \
+                    patch.object(module,'SYNC_WINDOW',1024),patch.object(module,'SYNC_SECONDS',1000), \
+                    patch.object(module,'cmd'),patch.object(module.os,'fdatasync') as file_sync:
+                copy_file(source,target,n,Mock(),b,lambda n:None)
+            self.assertEqual(target.read_bytes(),b'X'*n)
+            return b,m,file_sync.call_count
+
+        def test_order_exact_end_skips_only_empty_duplicate(self):
+            b,m,calls=self.order_copy_fixture(8)
+            self.assertEqual(calls,2);self.assertEqual(b.sync_order.skipped_empty_end,1)
+            self.assertEqual([r['reason'] for r in self.sync_trace_rows(m) if r['event']=='end' and r['method']=='fdatasync'],['file_cache_window']*2)
+
+        def test_order_nonempty_tail_keeps_end_barrier(self):
+            b,m,calls=self.order_copy_fixture(9)
+            self.assertEqual(calls,3);self.assertEqual(b.sync_order.skipped_empty_end,0)
+            self.assertEqual(self.sync_trace_rows(m)[-1]['reason'],'file_end')
+
+        def test_order_copy_trials_keep_real_file_and_final_volume_barriers(self):
+            b,m,w=self.sync_order_batch();self.sync_order_seed(b.sync_order)
+            source=self.src/'trial.bin';source.write_bytes(b'X'*9);target=self.dst/'trial.bin'
+            actions=[]
+            with patch.object(module,'CHUNK',4),patch.object(module,'CACHE_WINDOW',4), \
+                    patch.object(module,'cmd',side_effect=lambda *a:actions.append('volume')), \
+                    patch.object(module.os,'fdatasync',side_effect=lambda *a:actions.append('file')):
+                copy_file(source,target,9,Mock(),b,lambda n:None)
+                b.flush('copy_final')
+            self.assertEqual(actions,['volume','file','volume','file','file','volume'])
+            self.assertEqual(target.read_bytes(),b'X'*9)
+            rows=[r for r in self.sync_trace_rows(m) if r['event']=='end']
+            self.assertEqual(rows[1]['details']['file_window_order'],'volume-first')
+            self.assertEqual(rows[-2]['reason'],'file_end');self.assertEqual(rows[-1]['reason'],'copy_final')
+
+        def test_order_cancel_stops_before_next_write(self):
+            b,m,w=self.sync_order_batch();self.sync_order_seed(b.sync_order)
+            source=self.src/'cancel.bin';source.write_bytes(b'X'*12);target=self.dst/'cancel.bin'
+            guard=Mock();guard.check.side_effect=Cancelled('annule');tick=Mock()
+            with patch.object(module,'CHUNK',4),patch.object(module,'CACHE_WINDOW',4), \
+                    patch.object(module,'cmd') as command,patch.object(module.os,'fdatasync') as file_sync:
+                with self.assertRaises(Cancelled):copy_file(source,target,12,guard,b,tick)
+            command.assert_called_once();file_sync.assert_called_once();tick.assert_not_called()
+            self.assertEqual(target.read_bytes(),b'X'*4);self.assertEqual(m.counts['written_bytes'],4)
+
+        def test_order_battery_keeps_file_first(self):
+            b,m,w=self.sync_order_batch(profile='protected',reason='battery');self.sync_order_seed(b.sync_order)
+            b.stage(16);actions=[]
+            with patch.object(module,'cmd',side_effect=lambda *a:actions.append('volume')):
+                b.file_window(w,4,lambda mode:actions.append(mode))
+            self.assertEqual(actions,['legacy','volume']);self.assertEqual(b.sync_order.trials,0)
+
+        def test_order_fixed_repair_unchanged(self):
+            b,m,calls=self.order_copy_fixture(8,adaptive=False)
+            self.assertEqual(calls,3);self.assertIsNone(b.sync_order)
+            self.assertNotIn('sync_order',m.metadata)
 
         def test_sync_trace_batch_volume_trigger(self):
             m=self.sync_trace_metrics();b=FlushBatch(self.dst,metrics=m)
