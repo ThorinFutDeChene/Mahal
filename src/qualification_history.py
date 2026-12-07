@@ -808,7 +808,8 @@ def selection_assessment(history, support, action):
                         evidence.append(dict(axis=o['axis'],outcome=o['outcome'],text=o['text'],
                                              date=row.get('date'),record_id=row['id'],kind=row['kind']))
     ambiguous = bool(exact and (exact.get('ambiguous_identity') or exact.get('archive_conflict')))
-    partial = bool(history.get('partial') or history.get('errors'))
+    protected_partial = bool(history.get('protected_partial') or history.get('incident_partial'))
+    partial = bool(history.get('partial') or history.get('errors') or protected_partial)
     anomaly = any(v['negative'] for v in counts.values())
     level = ('severe' if severe else 'anomaly' if anomaly else 'caution' if
              warning_records or partial or ambiguous or related or key is None else 'none')
@@ -816,8 +817,8 @@ def selection_assessment(history, support, action):
                 records=len(exact.get('records',[])) if exact else 0,
                 related_unassigned=related, ambiguous=ambiguous, partial=partial,
                 counts=counts, warning_records=warning_records, level=level,
-                incident_partial=bool(history.get('incident_partial')),
-                blocked=bool((exact and severe or history.get('incident_partial')) and action in WRITE_DEPLOYMENT),
+                incident_partial=bool(history.get('incident_partial')), protected_partial=protected_partial,
+                blocked=bool((exact and severe or protected_partial) and action in WRITE_DEPLOYMENT),
                 evidence=evidence, errors_count=len(history.get('errors') or []), action=action)
 
 
@@ -843,6 +844,8 @@ def selection_text(a):
         lines += ['Support suspect : ne pas utiliser pour un déploiement. Remplacement ou diagnostic croisé conseillé.']
     if a.get('incident_partial'):
         lines += ['Registre système des incidents partiel : aucun déploiement en écriture autorisé avant rétablissement de sa lecture.']
+    elif a.get('protected_partial'):
+        lines += ['Historique des tâches système partiel : aucun déploiement en écriture autorisé avant rétablissement de sa lecture.']
     elif a['blocked']:
         lines += ['Création, reprise et réparation de déploiement refusées pour ce support déclaré. Vérification RO et qualification séparée possibles.']
     lines += ['Un résultat ultérieur conforme ne supprime pas les anomalies historiques. Aucun historique ne certifie la fiabilité future.']
@@ -859,6 +862,50 @@ def load_incidents():
         try: spec.loader.exec_module(module)
         except BaseException: sys.modules.pop(name,None);raise
     return sys.modules[name]
+
+
+MAX_PROTECTED_ENTRIES = 50000
+PROTECTED_READ_ATTEMPTS = 3
+
+
+def bounded_protected_names(dfd):
+    """Bound the directory enumeration, including entries not recognized as jobs."""
+    names = []
+    with os.scandir(dfd) as entries:
+        for entry in entries:
+            if len(names) >= MAX_PROTECTED_ENTRIES:
+                raise ArchiveScanLimit('Limite d’énumération du registre système atteinte.')
+            names.append(entry.name)
+    return sorted(names)
+
+
+def read_protected_state(job_fd, owner, reserve):
+    """Retry only unstable snapshots; count every read against the shared budget."""
+    def signature(st):
+        return (st.st_dev, st.st_ino, st.st_uid, st.st_mode, st.st_nlink,
+                st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+    for _ in range(PROTECTED_READ_ATTEMPTS):
+        fd = os.open('state.json', os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=job_fd)
+        with os.fdopen(fd, 'rb') as f:
+            st = os.fstat(f.fileno())
+            if (not stat.S_ISREG(st.st_mode) or st.st_uid != owner or st.st_mode & 0o022 or
+                    st.st_nlink not in (0, 1) or st.st_size > MAX_REPORT):
+                raise ValueError('État de tâche non protégé ou trop volumineux.')
+            if st.st_nlink == 0:
+                continue  # atomic replacement unlinked the opened inode
+            reserve(st.st_size+1)
+            raw = f.read(st.st_size+1)
+            after = os.fstat(f.fileno())
+            current = os.stat('state.json', dir_fd=job_fd, follow_symlinks=False)
+        if len(raw) != st.st_size or signature(st) != signature(after) or signature(after) != signature(current):
+            continue
+        def invalid_constant(value):
+            raise ValueError('Constante JSON non finie : '+value)
+        state = json.loads(raw, parse_constant=invalid_constant, object_pairs_hook=unique_archive_fields)
+        if not isinstance(state,dict):
+            raise ValueError('État de tâche invalide.')
+        return state
+    raise ValueError('État de tâche modifié pendant les lectures ; aucune version stable confirmée.')
 
 
 def protected_history(root, *, owner=0):
@@ -881,7 +928,7 @@ def protected_history(root, *, owner=0):
         uid=int(Path(root).name) if Path(root).name.isdigit() else None
         incident_rows,incident_errors,incident_count=load_incidents().read_rows(sys.modules[__name__],root_fd,owner,uid,reserve,MAX_REPORTS)
         rows.extend(incident_rows);errors.extend(incident_errors);n+=incident_count
-        for name in sorted(os.listdir(root_fd)):
+        for name in bounded_protected_names(root_fd):
             if not re.fullmatch(r'[0-9a-f]{32}', name):
                 continue
             n += 1
@@ -893,32 +940,20 @@ def protected_history(root, *, owner=0):
                 st = os.fstat(job_fd)
                 if st.st_uid != owner or st.st_mode & 0o022:
                     raise ValueError('Dossier de tâche non protégé.')
-                fd = os.open('state.json', os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=job_fd)
-                with os.fdopen(fd, 'rb') as f:
-                    st = os.fstat(f.fileno())
-                    if (not stat.S_ISREG(st.st_mode) or st.st_uid != owner or st.st_mode & 0o022 or
-                            st.st_nlink != 1 or st.st_size > MAX_REPORT):
-                        raise ValueError('État de tâche non protégé ou trop volumineux.')
-                    reserve(st.st_size+1)
-                    raw = f.read(st.st_size+1)
-                    after = os.fstat(f.fileno())
-                if len(raw)!=st.st_size or (after.st_size,after.st_mtime_ns,after.st_ctime_ns)!=(st.st_size,st.st_mtime_ns,st.st_ctime_ns):
-                    raise ValueError('État de tâche modifié pendant la lecture.')
-                state = json.loads(raw, parse_constant=lambda v: None, object_pairs_hook=unique_archive_fields)
-                if not isinstance(state,dict):
-                    raise ValueError('État de tâche invalide.')
+                state = read_protected_state(job_fd, owner, reserve)
                 mode = state.get('mode')
                 kind = {'create':'creation','resume':'reprise','verify':'verification',
                         'file-diagnostic':'file-diagnostic'}.get(mode)
                 if not kind:
-                    continue
+                    raise ValueError('Mode de tâche protégée inconnu ; historique non confirmé.')
                 if state.get('file_diagnostic'):
                     kind='file-diagnostic'
                 record=dict(id=name,kind=kind,status=state.get('status'),started=state.get('started'),
                             updated=state.get('updated'),detail=dict(state=state))
                 row=normalize(record, 'tâche protégée '+name)
-                if row:
-                    row['provenance']='journal système protégé'; rows.append(row)
+                if not row:
+                    raise ValueError('État de tâche protégée non interprétable.')
+                row['provenance']='journal système protégé'; rows.append(row)
             except ArchiveScanLimit:
                 errors.append('Limite de lecture des tâches protégées atteinte ; historique partiel.'); break
             except (OSError,ValueError,TypeError,KeyError,AttributeError,OverflowError,RecursionError) as exc:
@@ -926,10 +961,11 @@ def protected_history(root, *, owner=0):
             finally:
                 if job_fd is not None:
                     os.close(job_fd)
-    except FileNotFoundError:
-        # A first installation may not yet have any job directory.
-        pass
-    except (OSError,ValueError) as exc:
+    except FileNotFoundError as exc:
+        # Only absence of the root at open time is normal on first use.
+        if root_fd is not None:
+            errors.append(str(exc))
+    except (OSError,ValueError,ArchiveScanLimit) as exc:
         errors.append(str(exc))
     finally:
         if root_fd is not None:
@@ -937,7 +973,7 @@ def protected_history(root, *, owner=0):
     rows.sort(key=lambda r:(r['date'] is not None,r['date'] or 0,r['id']),reverse=True)
     groups, unassigned=group_rows(rows)
     return dict(schema=1, groups=groups, unassigned=unassigned, partial=bool(errors), errors=errors, archive_count=n,
-                incident_partial=bool(incident_errors))
+                incident_partial=bool(incident_errors), protected_partial=bool(errors))
 
 
 def protected_launch_guard(config, support, root, *, owner=0):
@@ -952,6 +988,8 @@ def protected_launch_guard(config, support, root, *, owner=0):
     if a['blocked']:
         if a.get('incident_partial'):
             raise RuntimeError('Déploiement refusé : registre système des incidents partiel ou illisible. Vérification RO possible. Aucun formatage.')
+        if a.get('protected_partial'):
+            raise RuntimeError('Déploiement refusé : historique des tâches système partiel ou illisible. Consulter mahal --qualification-system-history-json. Aucun formatage.')
         raise RuntimeError('Déploiement refusé : anomalie grave dans l’historique système du support. Utilise Vérifier ou un diagnostic RO. Aucun formatage.')
     # Save only a bounded summary to the immutable task configuration, never
     # feed user-editable archives to this function.
@@ -996,7 +1034,8 @@ def show_selection_warning(parent, reports, support, action, jobs_root):
                 h=loader()
                 a=selection_assessment(h,support,action)
             except Exception as exc:
-                a=selection_assessment(dict(partial=True,errors=[str(exc)]),support,action)
+                a=selection_assessment(dict(partial=True,errors=[str(exc)],
+                    protected_partial=name=='Historique système protégé'),support,action)
             answers.append((name,a))
         GLib.idle_add(done,answers)
     d.show_all(); spinner.start()
@@ -1314,6 +1353,117 @@ def self_test():
             root,_=self.protected_fixture(read_alert={'classification':'unstable_target'})
             with self.assertRaisesRegex(RuntimeError,'Déploiement refusé'):
                 protected_launch_guard(dict(mode='resume',repair_plan={}),self.support,root,owner=os.getuid())
+        def test_system_partial_blocks_all_deployment_modes(self):
+            root,job=self.protected_fixture()
+            (job/'state.json').write_text('{')
+            h=protected_history(root,owner=os.getuid())
+            self.assertTrue(h['protected_partial']);self.assertFalse(h['incident_partial'])
+            for config in (dict(mode='create'),dict(mode='resume'),dict(mode='resume',repair_plan={})):
+                with self.assertRaisesRegex(RuntimeError,'tâches système'):
+                    protected_launch_guard(config,self.support,root,owner=os.getuid())
+            for action in ('verify','file-diagnostic','diagnostic','benchmark','raw'):
+                a=selection_assessment(h,self.support,action)
+                self.assertFalse(a['blocked']);self.assertTrue(a['protected_partial'])
+            cfg=dict(mode='verify');protected_launch_guard(cfg,self.support,root,owner=os.getuid())
+            self.assertTrue(cfg['historical_assessment']['protected_partial'])
+
+        def test_system_root_invalid_is_not_first_use(self):
+            root=self.root/'jobs';root.mkdir();root.chmod(0o777)
+            h=protected_history(root,owner=os.getuid());self.assertTrue(h['protected_partial'])
+            self.assertTrue(selection_assessment(h,self.support,'create')['blocked'])
+            root.chmod(0o700)
+            self.assertFalse(protected_history(root,owner=os.getuid())['protected_partial'])
+
+        def test_system_root_access_error_blocks(self):
+            root=self.root/'jobs';root.mkdir()
+            with patch.object(os,'open',side_effect=PermissionError('denied')):
+                h=protected_history(root,owner=os.getuid())
+            self.assertTrue(h['protected_partial'])
+            self.assertTrue(selection_assessment(h,self.support,'create')['blocked'])
+
+        def test_system_missing_job_state_not_first_use(self):
+            root,job=self.protected_fixture();(job/'state.json').unlink()
+            h=protected_history(root,owner=os.getuid());self.assertTrue(h['protected_partial'])
+            self.assertTrue(selection_assessment(h,self.support,'resume')['blocked'])
+
+        def test_system_unknown_mode_not_silently_discarded(self):
+            for mode in (None,'unknown'):
+                root,_=self.protected_fixture(mode=mode)
+                h=protected_history(root,owner=os.getuid());self.assertTrue(h['protected_partial'])
+                self.assertTrue(selection_assessment(h,self.support,'create')['blocked'])
+
+        def test_system_budget_blocks_write(self):
+            root,_=self.protected_fixture()
+            with patch.dict(globals(),MAX_TOTAL_BYTES=1):
+                h=protected_history(root,owner=os.getuid())
+            self.assertTrue(h['protected_partial']);self.assertTrue(selection_assessment(h,self.support,'create')['blocked'])
+            self.assertFalse(selection_assessment(h,self.support,'verify')['blocked'])
+
+        def test_system_entry_limit_counts_non_job_names(self):
+            root,_=self.protected_fixture()
+            for i in range(3): (root/('ignore'+str(i))).touch()
+            with patch.dict(globals(),MAX_PROTECTED_ENTRIES=2):
+                h=protected_history(root,owner=os.getuid())
+            self.assertTrue(h['protected_partial']);self.assertTrue(selection_assessment(h,self.support,'create')['blocked'])
+
+        def test_system_incident_entry_limit_counts_non_receipts(self):
+            root,_=self.protected_fixture();folder=root/'qualification-incidents';folder.mkdir(mode=0o700)
+            for i in range(3): (folder/('ignore'+str(i))).touch()
+            with patch.dict(globals(),MAX_PROTECTED_ENTRIES=2):
+                h=protected_history(root,owner=os.getuid())
+            self.assertTrue(h['incident_partial']);self.assertTrue(h['protected_partial'])
+            self.assertTrue(selection_assessment(h,self.support,'create')['blocked'])
+
+        def test_system_stable_state_retry_after_atomic_replace(self):
+            root,job=self.protected_fixture();p=job/'state.json';original=p.read_bytes();calls=[]
+            replacement=dict(json.loads(original),read_alert={'classification':'unstable_target'})
+            def reserve(size):
+                calls.append(size)
+                if len(calls)==1:
+                    temp=job/'next';temp.write_text(json.dumps(replacement));temp.chmod(0o600);os.replace(temp,p)
+            fd=os.open(job,os.O_RDONLY|os.O_DIRECTORY)
+            try: state=read_protected_state(fd,os.getuid(),reserve)
+            finally: os.close(fd)
+            self.assertEqual(state,replacement);self.assertEqual(len(calls),2)
+            self.assertEqual(calls[0],len(original)+1);self.assertEqual(calls[1],p.stat().st_size+1)
+
+        def test_system_continuous_replacement_is_bounded(self):
+            root,job=self.protected_fixture();p=job/'state.json';calls=[]
+            def reserve(size):
+                calls.append(size);temp=job/'next';temp.write_bytes(p.read_bytes());temp.chmod(0o600);os.replace(temp,p)
+            fd=os.open(job,os.O_RDONLY|os.O_DIRECTORY)
+            try:
+                with self.assertRaisesRegex(ValueError,'aucune version stable'): read_protected_state(fd,os.getuid(),reserve)
+            finally: os.close(fd)
+            self.assertEqual(len(calls),PROTECTED_READ_ATTEMPTS)
+
+        def test_system_retry_consumes_shared_budget(self):
+            root,job=self.protected_fixture();p=job/'state.json';budget=reserve_reader(p.stat().st_size+1)
+            def reserve(size):
+                budget(size);temp=job/'next';temp.write_bytes(p.read_bytes());temp.chmod(0o600);os.replace(temp,p)
+            fd=os.open(job,os.O_RDONLY|os.O_DIRECTORY)
+            try:
+                with self.assertRaises(ArchiveScanLimit): read_protected_state(fd,os.getuid(),reserve)
+            finally: os.close(fd)
+
+        def test_system_nonfinite_not_silently_normalized(self):
+            root,job=self.protected_fixture();(job/'state.json').write_text('{"mode":"verify","status":"success","value":NaN}')
+            h=protected_history(root,owner=os.getuid());self.assertTrue(h['protected_partial'])
+            self.assertTrue(selection_assessment(h,self.support,'create')['blocked'])
+
+        def test_system_partial_keeps_known_negative_and_does_not_change_archive(self):
+            root,job=self.protected_fixture(read_alert={'classification':'unstable_target'})
+            (root/('b'*32)).mkdir();p=job/'state.json';before=p.read_bytes(),p.stat().st_mtime_ns
+            h=protected_history(root,owner=os.getuid());a=selection_assessment(h,self.support,'verify')
+            self.assertEqual(a['level'],'severe');self.assertTrue(a['protected_partial']);self.assertFalse(a['blocked'])
+            self.assertEqual((p.read_bytes(),p.stat().st_mtime_ns),before)
+
+        def test_system_partial_policy_does_not_block_local_partial(self):
+            a=selection_assessment(dict(partial=True,errors=['bad user archive']),self.support,'create')
+            self.assertEqual(a['level'],'caution');self.assertFalse(a['blocked']);self.assertFalse(a['protected_partial'])
+            b=selection_assessment(dict(partial=True,protected_partial=True,errors=['bad system archive']),self.support,'create')
+            self.assertTrue(b['blocked']);self.assertIn('Historique des tâches système',selection_text(b))
+
         def test_protected_missing_history_is_normal_first_use(self):
             a=protected_launch_guard(dict(mode='create'),self.support,self.root/'absent',owner=os.getuid())
             self.assertEqual(a['level'],'none'); self.assertFalse(a['partial'])

@@ -283,7 +283,7 @@ def read_rows(h,root_fd,owner,uid,reserve,max_records):
     except OSError as exc: return rows,[str(exc)],n
     try:
         s=os.fstat(dfd);require(s.st_uid==owner and not s.st_mode&0o022,'Dossier de reçus non protégé.')
-        for name in sorted(os.listdir(dfd)):
+        for name in h.bounded_protected_names(dfd):
             if not name.endswith('.json') or not ID.fullmatch(name[:-5]): continue
             n+=1
             if n>max_records: errors.append('Limite des reçus de qualification atteinte.');break
@@ -297,7 +297,7 @@ def read_rows(h,root_fd,owner,uid,reserve,max_records):
                 if r: rows.append(r)
             except h.ArchiveScanLimit: errors.append('Budget des reçus de qualification atteint.');break
             except (OSError,ValueError,TypeError,KeyError,AttributeError,OverflowError,RecursionError) as exc: errors.append(name+': '+str(exc)[:300])
-    except (OSError,ValueError) as exc: errors.append(str(exc))
+    except (OSError,ValueError,h.ArchiveScanLimit) as exc: errors.append(str(exc))
     finally: os.close(dfd)
     return rows,errors,n
 
