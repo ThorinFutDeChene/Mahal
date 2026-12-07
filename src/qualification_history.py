@@ -947,6 +947,8 @@ def protected_history(root, *, owner=0):
         rq=load_requalification()
         write_rows,write_errors,write_count=rq.load_write().read_rows(rq,sys.modules[__name__],root_fd,owner,uid,reserve,max(0,MAX_REPORTS-n))
         rows.extend(write_rows);errors.extend(write_errors);n+=write_count
+        retention_rows,retention_errors,retention_count=rq.load_persistence().read_rows(rq,sys.modules[__name__],root_fd,owner,uid,reserve,max(0,MAX_REPORTS-n),write_rows)
+        rows.extend(retention_rows);errors.extend(retention_errors);n+=retention_count
         for name in bounded_protected_names(root_fd):
             if not re.fullmatch(r'[0-9a-f]{32}', name):
                 continue

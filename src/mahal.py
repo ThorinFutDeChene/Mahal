@@ -317,7 +317,7 @@ def volume_label(src, files, iso):
     return label or fallback
 
 
-VERSION = '2.0.0-rc4-dev33'
+VERSION = '2.0.0-rc4-dev34'
 # Keep the original root-owned job store and global lock for RC1/RC2 compatibility.
 # Changing it would hide earlier checkpoints and permit concurrent legacy workers.
 BASE = Path('/var/lib/thorinux-cle-usb-v2')
@@ -11415,6 +11415,7 @@ if __name__ == '__main__':
             requalification_result = qualification_module.load_requalification().self_test(qualification_module)
             rq = qualification_module.load_requalification()
             requalification_write_result = rq.load_write().self_test(rq,qualification_module,load_raw_integrity())
+            requalification_persistence_result = rq.load_persistence().self_test(rq,qualification_module,load_raw_integrity())
             incident_result = load_incidents().self_test(qualification_module)
             exchange_result = qualification_module.load_exchange().self_test(qualification_module)
             qualification_exchange_result = qualification_module.load_exchange().load_qualification_exchange().self_test(qualification_module,qualification_module.load_exchange())
@@ -11423,7 +11424,7 @@ if __name__ == '__main__':
             prepare_result = load_test_volume_prepare().self_test()
             archive_result = load_tool_output().self_test()
             reread_result = load_reconnect_check().self_test(qualification_module, load_raw_integrity(), load_benchmark().load_f3(), load_benchmark())
-            sys.exit(1 if engine_result or diagnostic_result or file_diagnostic_result or update_result or ports_result or benchmark_result or f3_result or raw_result or reports_result or monitor_result or progress_result or comparison_result or qualification_result or exchange_result or probe_result or reread_result or cold_result or prepare_result or archive_result or qualification_exchange_result or graph_result or storage_result or incident_result or usage_result or requalification_result or requalification_write_result else 0)
+            sys.exit(1 if engine_result or diagnostic_result or file_diagnostic_result or update_result or ports_result or benchmark_result or f3_result or raw_result or reports_result or monitor_result or progress_result or comparison_result or qualification_result or exchange_result or probe_result or reread_result or cold_result or prepare_result or archive_result or qualification_exchange_result or graph_result or storage_result or incident_result or usage_result or requalification_result or requalification_write_result or requalification_persistence_result else 0)
         elif len(sys.argv) == 3 and sys.argv[1] == '--prepare-test-volume':
             sys.exit(load_test_volume_prepare().supervise(sys.modules[__name__],sys.argv[2]))
         elif len(sys.argv) == 4 and sys.argv[1] == '--benchmark':
@@ -11492,6 +11493,12 @@ if __name__ == '__main__':
         elif len(sys.argv)==5 and sys.argv[1]=='--requalification-write':
             rq=load_qualification_history().load_requalification()
             sys.exit(rq.load_write().supervise(sys.modules[__name__],rq,*sys.argv[2:]))
+        elif len(sys.argv)==3 and sys.argv[1]=='--requalification-persistence-plan-json':
+            rq=load_qualification_history().load_requalification()
+            print(json.dumps(rq.load_persistence().plan(sys.modules[__name__],rq,sys.argv[2]),ensure_ascii=False,indent=2,allow_nan=False))
+        elif len(sys.argv)==4 and sys.argv[1]=='--requalification-persistence-read':
+            rq=load_qualification_history().load_requalification()
+            sys.exit(rq.load_persistence().supervise(sys.modules[__name__],rq,*sys.argv[2:]))
         elif sys.argv[1:] == ['--qualification-system-history-json']:
             load_reports().require_user()
             print(json.dumps(load_qualification_history().protected_history(user_dir(os.getuid())),ensure_ascii=False,indent=2,allow_nan=False))
