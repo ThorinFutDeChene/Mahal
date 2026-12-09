@@ -1,3 +1,10 @@
+## 2.0.0-rc4-dev38
+
+- P0 : correction de la non-reconnaissance Windows des clés de finalisation et de déploiement. Profil de référence observé sur une clé fonctionnelle : MBR, partition primaire unique FAT32 LBA 0x0C, début 4 Mio, sans ESP. Ce profil devient le seul profil de création du moteur spécialisé ; refus avant partitionnement si capacité hors limite prudente 2 Tio. La visibilité Windows et l'amorçage réel restent à qualifier.
+- Reprise/vérification : MBR 0x0C et PARTUUID MBR identifiables, maintien des anciennes clés GPT/ESP et de leurs checkpoints sans conversion ni formatage automatique. Contrôles d'identité matérielle, SHA-256, FAT32, stockage, batterie, SWAP, montages et historique conservés. Le diagnostic exportable accepte les deux formats de PARTUUID. Le formatage indépendant des volumes de test MAHALTEST reste GPT/Basic Data.
+- Aucun ajout GRUB ou BIOS Legacy, aucun changement des critères d'admission des ISO ou de l'autorisation de déploiement DEV37. Aucun changement de partition sur les supports existants. Rapports : table et type observés ; ne pas assimiler conformité SHA-256 à compatibilité Windows.
+- Recette bloquante : tests automatiques et construction Debian, création sur une clé sacrifiable, contrôle MBR/FAT32/LBA, reconnaissance et exécution sous Windows de la finalisation, démarrage UEFI et déploiement SCCM complet avec redémarrages, reprise après interruption sur MBR et maintien de la reprise GPT/ESP. Les recettes physiques précédentes restent ouvertes. Ne pas promouvoir STABLE avant qualification réelle.
+
 ## 2.0.0-rc4-dev37
 
 - DEV37 (A23-16) : cycle de vie d'un recu administratif de simulation, emis une seule fois par examen DEV35 admissible selon DEV36. Aucun jeton utilisable par le deploiement, aucune ouverture de support bloc, aucune modification de `protected_launch_guard`. `write_authorization=false` dans tous les cas. La consommation simulee ne cree pas de vraie tache ni de source ISO ; l'identifiant de tache est uniquement une trace d'essai. L'integration au lancement reel et la liaison a la source ISO restent a developper apres recette physique.

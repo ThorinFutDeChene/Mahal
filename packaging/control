@@ -1,5 +1,5 @@
 Package: mahal
-Version: 2.0.0~rc4~dev37
+Version: 2.0.0~rc4~dev38
 Section: utils
 Priority: optional
 Architecture: all
@@ -8,7 +8,7 @@ Depends: python3 (>= 3.8), python3-gi, python3-gi-cairo, python3-cairo, gir1.2-g
 Recommends: mate-polkit | policykit-1-gnome, gcc, libc6-dev, exfatprogs
 Homepage: https://github.com/ThorinFutDeChene/Mahal
 Description: Windows and SCCM USB creator with read-only USB diagnostics
- Mahal creates GPT/FAT32 UEFI bootable Windows and SCCM USB media,
+ Mahal creates MBR/FAT32 LBA Windows and SCCM USB media for UEFI,
  resumes interrupted operations without formatting, and verifies files
  using SHA-256. A separate systemd worker handles privileged operations.
  .

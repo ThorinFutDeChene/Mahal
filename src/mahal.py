@@ -126,7 +126,7 @@ def volume_for_mode(disk, node, user, mode):
     if mode in ('resume', 'verify'):
         p = partition(disk, node['path'])
         if p.get('fstype') != 'vfat' or not p.get('uuid') or not p.get('partuuid'):
-            fail('Reprise / vérification : partition EFI FAT32 identifiable requise.')
+            fail('Reprise / vérification : partition FAT32 MBR/LBA ou GPT/EFI historique identifiable requise.')
     if mode == 'benchmark':
         if not node.get('fstype'):
             fail('Aucun système de fichiers détecté.')
@@ -317,11 +317,14 @@ def volume_label(src, files, iso):
     return label or fallback
 
 
-VERSION = '2.0.0-rc4-dev37'
+VERSION = '2.0.0-rc4-dev38'
 # Keep the original root-owned job store and global lock for RC1/RC2 compatibility.
 # Changing it would hide earlier checkpoints and permit concurrent legacy workers.
 BASE = Path('/var/lib/thorinux-cle-usb-v2')
 ESP = 'c12a7328-f81f-11d2-ba4b-00a0c93ec93b'
+MBR_FAT32_LBA = {'0xc', '0x0c'}
+MBR_PARTUUID = r'(?!00000000-)[0-9a-f]{8}-01'
+MBR_MAX_BYTES = 2**32 * 512  # conservative limit, including on 4Kn devices
 CACHE_WINDOW = 64 * 2**20
 SYNC_WINDOW = 256 * 2**20
 SYNC_SECONDS = 10
@@ -1295,7 +1298,7 @@ class SessionMetrics:
     """
     PHASES = {'preparation': 'Précontrôles', 'iso_hash': 'Empreinte ISO',
               'inventory': 'Montage / inventaire ISO', 'winpe': 'Contrôle WinPE',
-              'unmount_initial': 'Démontage initial', 'partition': 'Partitionnement GPT',
+              'unmount_initial': 'Démontage initial', 'partition': 'Partitionnement MBR',
               'format': 'Formatage FAT32', 'mount': 'Contrôles / montage FAT32',
               'fat_check': 'Contrôle structurel FAT32 sans écriture',
               'resume_check': 'Contrôle de reprise', 'copy_prepare': 'Plan de copie',
@@ -1596,6 +1599,9 @@ def task_summary(state):
              'Nettoyage des montages du service : ' + ('Aucune erreur signalée' if state.get('cleanup_unmount_ok') is True else 'Erreur' if state.get('cleanup_unmount_ok') is False else 'Non confirmé'),
              'Éjection : ' + val((state.get('removal') or {}).get('status')),
              'Méthode : ' + val(state.get('verification_method')), 'Démarrage UEFI / Secure Boot : à tester sur la cible.',
+              'Table de partitions : ' + val(meta.get('partition_table')),
+              'Type de partition : ' + val(meta.get('partition_type')),
+              'Reconnaissance Windows : ' + val(meta.get('windows_visibility')),
              'Dernier état : ' + val(state.get('message'))]
     axes = qualification_axes(state)
     lines += ['', 'STATUTS INDÉPENDANTS', 'Création / copie : ' + axes['creation'],
@@ -3643,15 +3649,30 @@ def stage_repair(src, dst, dirs, files, guard, report, batch, authorization, *, 
         raise
 
 
-def partition(disk, expected_path=None):
-    if disk.get('pttype') != 'gpt':
-        fail('La clé doit avoir une table GPT.')
-    parts = [n for n in disk.get('children', []) if n['type'] == 'part']
-    if len(parts) != 1:
-        fail('La V2 exige une seule partition EFI sur la clé.')
+def creation_partition_args(disk):
+    """Fixed Windows-readable removable-media profile; no implicit GPT fallback."""
+    size = disk.get('size')
+    if type(size) is not int or not 4 * 2**20 < size <= MBR_MAX_BYTES:
+        fail('Capacité hors profil MBR/FAT32 (limite prudente 2 Tio). Aucun partitionnement.')
+    return ('parted', '--script', '--align', 'optimal', disk['path'], 'mklabel', 'msdos',
+            'mkpart', 'primary', 'fat32', '4MiB', '100%', 'set', '1', 'lba', 'on')
+
+
+def partition(disk, expected_path=None, *, require_mbr=False):
+    """Accept historical ESPs for recovery, never for a newly created USB."""
+    table = disk.get('pttype')
+    if table not in ('dos', 'gpt') or (require_mbr and table != 'dos'):
+        fail('Table MBR requise pour la création ; GPT/EFI historique admis en reprise.')
+    parts = disk.get('children') or []
+    if len(parts) != 1 or parts[0].get('type') != 'part' or parts[0].get('children'):
+        fail('Une seule partition USB simple est requise.')
     p = parts[0]
-    if (p.get('parttype') or '').lower() != ESP:
-        fail('La partition sélectionnée ne possède pas le type GPT EFI.')
+    kind = (p.get('parttype') or '').lower()
+    if table == 'dos':
+        if kind not in MBR_FAT32_LBA or not re.fullmatch(MBR_PARTUUID, (p.get('partuuid') or '').lower()):
+            fail('Partition MBR FAT32 LBA 0x0C ou PARTUUID MBR invalide.')
+    elif kind != ESP:
+        fail('La partition GPT historique ne possède pas le type GPT EFI.')
     if expected_path and p['path'] != expected_path:
         fail('La partition USB a changé.')
     return p
@@ -4024,6 +4045,8 @@ def perform(job, config, report, guard):
         fail('Configuration de réparation non autorisée.')
     metrics = report.metrics
     disk, selected, user = ensure_selected(config)
+    if mode == 'create':
+        creation_partition_args(disk)  # capacity limit before any USB mutation
     metrics.metadata['support'] = support_metadata(disk)
     speed = metrics.metadata['support'].get('negotiated_mbps')
     if speed is None:
@@ -4104,33 +4127,32 @@ def perform(job, config, report, guard):
     guard.cancel()
     if mode == 'create':
         metrics.switch('partition')
-        report.emit(1, 50, 'Création GPT / EFI (effacement confirmé).', force=True)
+        report.emit(1, 50, 'Création MBR / FAT32 LBA (effacement confirmé).', force=True)
         source_not_on_target(iso, disk)
         require_job_storage(config,job)
-        guard.cancel(force_power=True)  # last safe battery stop before the GPT/FAT32 transaction
+        guard.cancel(force_power=True)  # last safe battery stop before the MBR/FAT32 transaction
         disk = destructive_boundary(expected, user, selected_before_unmount)
-        cmd('parted', '--script', '--align', 'optimal', dev, 'mklabel', 'gpt',
-            'mkpart', 'ESP', 'fat32', '1MiB', '100%', 'set', '1', 'esp', 'on')
+        cmd(*creation_partition_args(disk))
         current_disk(expected, user)
         cmd('partprobe', dev)
         cmd('udevadm', 'settle')
         for _ in range(40):
             disk = current_disk(expected, user)
             try:
-                p = partition(disk)
+                p = partition(disk, require_mbr=True)
                 if Path(p['path']).exists():
                     break
             except RuntimeError:
                 pass
             time.sleep(.25)
         else:
-            fail('Nouvelle partition EFI non détectée.')
+            fail('Nouvelle partition MBR FAT32 LBA non détectée ; aucun formatage.')
         no_active_swap(disk)
-        prepared_partition = volume_identity(partition(disk))
+        prepared_partition = volume_identity(partition(disk, require_mbr=True))
         unmount_user_volumes(disk)
         disk = destructive_boundary(expected, user, prepared_partition)
-        part = partition(disk)['path']
-        # Battery stop is deferred until the minimal GPT/FAT32 preparation and
+        part = partition(disk, require_mbr=True)['path']
+        # Battery stop is deferred until the minimal MBR/FAT32 preparation and
         # checkpoint are complete. Manual cancellation and SIGTERM still apply.
         guard.cancel(check_power=False)
         metrics.switch('format')
@@ -4138,15 +4160,15 @@ def perform(job, config, report, guard):
         require_job_storage(config,job)
         guard.cancel(check_power=False)
         disk = destructive_boundary(expected, user, prepared_partition)
-        partition(disk, part)
+        partition(disk, part, require_mbr=True)
         cmd('mkfs.fat', '-F', '32', '-n', label, part)
         cmd('udevadm', 'settle')
         disk = current_disk(expected, user)
         no_active_swap(disk)
-        formatted_partition = volume_identity(partition(disk, part))
+        formatted_partition = volume_identity(partition(disk, part, require_mbr=True))
         unmount_user_volumes(disk)
         disk = destructive_boundary(expected, user, formatted_partition)
-        p = partition(disk, part)
+        p = partition(disk, part, require_mbr=True)
     else:
         p = partition(disk, selected['path'])
         part = p['path']
@@ -4166,13 +4188,17 @@ def perform(job, config, report, guard):
             if not seq.exists() or seq.read_text().strip() != expected['diskseq']:
                 fail('La clé USB a changé ou a été déconnectée.')
     if not part_uuid or not p.get('partuuid'):
-        fail('UUID FAT ou PARTUUID GPT introuvable.')
+        fail('UUID FAT ou PARTUUID introuvable.')
     if (p.get('label') or '').upper() != label.upper():
         fail('Étiquette inattendue après préparation de la clé.')
     metrics.metadata['filesystem'] = 'FAT32'
+    metrics.metadata['partition_table'] = disk['pttype']
+    metrics.metadata['partition_type'] = p['parttype']
+    metrics.metadata['windows_visibility'] = ('à qualifier sous Windows' if disk['pttype'] == 'dos'
+                                               else 'GPT/EFI historique : peut être masquée sous Windows')
     def preparation_flush_check():
         fresh = current_disk(expected, user)
-        fresh_part = partition(fresh, part)
+        fresh_part = partition(fresh, part, require_mbr=True)
         if (fresh_part.get('uuid') != part_uuid or fresh_part.get('partuuid') != p.get('partuuid') or
                 any(mounts(n) for n in walk(fresh)) or os.stat(part).st_rdev != part_device):
             fail('Partition modifiée ou remontée avant synchronisation de la préparation.')
@@ -4180,14 +4206,14 @@ def perform(job, config, report, guard):
         # Complete minimal preparation durably before accepting a deferred
         # battery stop. Never flush a device identified only by its path.
         fresh_disk = current_disk(expected, user)
-        fresh_part = partition(fresh_disk, part)
+        fresh_part = partition(fresh_disk, part, require_mbr=True)
         if fresh_part.get('uuid') != part_uuid or fresh_part.get('partuuid') != p.get('partuuid') or any(mounts(n) for n in walk(fresh_disk)):
             fail('Partition modifiée ou remontée avant synchronisation de la préparation.')
         with metrics.sync('block_flush', 'preparation_partition', validate=preparation_flush_check):
             cmd('blockdev', '--flushbufs', part)
         fresh_disk = current_disk(expected, user)
-        if any(mounts(n) for n in walk(fresh_disk)) or partition(fresh_disk, part).get('partuuid') != p.get('partuuid'):
-            fail('Partition modifiée ou remontée avant synchronisation GPT.')
+        if any(mounts(n) for n in walk(fresh_disk)) or partition(fresh_disk, part, require_mbr=True).get('partuuid') != p.get('partuuid'):
+            fail('Partition modifiée ou remontée avant synchronisation de la table MBR.')
         with metrics.sync('block_flush', 'preparation_disk', validate=preparation_flush_check):
             cmd('blockdev', '--flushbufs', fresh_disk['path'])
         device_check()
@@ -4274,7 +4300,8 @@ def perform(job, config, report, guard):
         if free < total:
             raise CapacityInsufficient('Capacité FAT32 insuffisante après formatage.',
                                        'after_format', free, total)
-    report.emit(1, 100, f'Partition GPT / FAT32 prête ({label}).', force=True)
+    layout = 'MBR / FAT32 LBA' if disk['pttype'] == 'dos' else 'GPT / EFI FAT32 historique'
+    report.emit(1, 100, f'Partition {layout} prête ({label}).', force=True)
     if mode != 'verify':
         if repair_plan is not None:
             stage_repair(src, dst, dirs, files, guard, report, FlushBatch(dst, mount_check, metrics),
@@ -5406,7 +5433,7 @@ def recover_latest(ident, *, repair=False):
             if any(states.get(k, {}).get('repair_attempted') for k in related):
                 fail('Une réparation dédiée a déjà été tentée dans cette chaîne ; vérification seule.')
             authorization = repair_authorization(job, state)
-            mode = 'resume'  # same validated selection, RO preflight, no GPT/mkfs
+            mode = 'resume'  # same validated selection, RO preflight, no partitioning/mkfs
         else:
             gate_state = dict(state, write_inhibited=True, prior_read_alert=diagnostic_alert) if diagnostic_alert else state
             mode = safe_recovery_mode(mode, gate_state)
@@ -6058,7 +6085,7 @@ def gui_main(abnormal, log_event):
     window.set_border_width(18)
     box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
     window.add(box)
-    heading = Gtk.Label(label='Mahal — Clé Windows / SCCM — GPT / FAT32 / UEFI', xalign=0)
+    heading = Gtk.Label(label='Mahal — Clé Windows / SCCM — MBR / FAT32 LBA / UEFI', xalign=0)
     heading.get_style_context().add_class('title')
     box.pack_start(heading, False, False, 0)
     mem = Gtk.Label(xalign=0)
@@ -6416,7 +6443,7 @@ def gui_main(abnormal, log_event):
         elif mode == 'benchmark':
             intro.set_text('Volumes USB montés en écriture et vérifiables uniquement. Si nécessaire, montez le volume dans Disques puis cliquez sur Actualiser.')
         else:
-            intro.set_text('Choisissez une partition EFI FAT32 existante, montée ou non. Aucun formatage.')
+            intro.set_text('Choisissez une partition FAT32 MBR/LBA ou GPT/EFI historique, montée ou non. Aucun formatage.')
         area.pack_start(intro, False, False, 8)
         model = Gtk.ListStore(str, str, str, str, str, str)
         tree = Gtk.TreeView(model=model)
@@ -9235,11 +9262,51 @@ def self_test():
                 with self.assertRaisesRegex(RuntimeError,'SWAP'):
                     ensure_selected(config)
 
-        def test_gpt_efi_requis(self):
-            with self.assertRaisesRegex(RuntimeError, 'GPT'):
-                partition({'pttype': 'dos'})
+        def test_partition_profiles(self):
+            disk, part, expected = self.volume_fixture()
+            self.assertIs(partition(disk), part)
+            with self.assertRaisesRegex(RuntimeError, 'MBR'):
+                partition(disk, require_mbr=True)
             with self.assertRaisesRegex(RuntimeError, 'type GPT EFI'):
-                partition({'pttype': 'gpt', 'children': [{'type': 'part', 'parttype': 'wrong'}]})
+                partition(dict(disk, children=[dict(part, parttype='wrong')]))
+            mbr = dict(part, parttype='0xc', partuuid='1234abcd-01')
+            dos = dict(disk, pttype='dos', children=[mbr])
+            self.assertIs(partition(dos, mbr['path'], require_mbr=True), mbr)
+            with patch.object(module, 'identity', return_value=expected):
+                for mode in ('resume', 'verify'):
+                    self.assertEqual(len(usb_volume_choices('test', mode, [dos])), 1)
+            for bad in (dict(mbr, parttype='0xef'), dict(mbr, parttype='0x1c'),
+                        dict(mbr, parttype='0xb'), dict(mbr, partuuid='00000000-01'),
+                        dict(mbr, partuuid='1234abcd-02'), dict(mbr, partuuid=None)):
+                with self.assertRaises(RuntimeError):
+                    partition(dict(dos, children=[bad]))
+            for children in ([], [mbr, mbr], [dict(mbr, children=[{'type':'crypt'}])]):
+                with self.assertRaises(RuntimeError):
+                    partition(dict(dos, children=children))
+            with self.assertRaises(RuntimeError):
+                partition(dos, '/dev/other1')
+
+        def test_new_windows_layout_command_and_capacity(self):
+            disk, _, _ = self.volume_fixture()
+            self.assertEqual(creation_partition_args(disk),
+                             ('parted', '--script', '--align', 'optimal', disk['path'],
+                              'mklabel', 'msdos', 'mkpart', 'primary', 'fat32',
+                              '4MiB', '100%', 'set', '1', 'lba', 'on'))
+            for size in (None, 4*2**20, MBR_MAX_BYTES+1):
+                with self.assertRaisesRegex(RuntimeError, 'Capacité hors profil MBR'):
+                    creation_partition_args(dict(disk, size=size))
+
+        def test_recovery_mbr_after_reboot(self):
+            cp, disk, part, new = self.recovery_fixture()
+            disk['pttype'] = 'dos'
+            part.update(parttype='0xc', partuuid='1234abcd-01')
+            cp['target']['partuuid'] = part['partuuid']
+            with patch.object(module, 'boot_id', return_value='boot-new'), \
+                    patch.object(module, 'identity', return_value=new):
+                self.assertEqual(locate_recovery_disk(cp, [disk]), (disk, part))
+                part['partuuid'] = 'abcd1234-01'
+                with self.assertRaisesRegex(RuntimeError, 'identification ambiguë'):
+                    locate_recovery_disk(cp, [disk])
 
 
         def recovery_fixture(self, serial='USB-SERIAL'):
@@ -10745,8 +10812,8 @@ def self_test():
             iso = self.root/'audit.iso'; iso.write_bytes(b'ISO')
             job = self.root/'audit-job'; job.mkdir()
             new_path = self.root/'prepared-partition'; new_path.touch()
-            fresh = dict(part, path=str(new_path), partuuid='new-uuid', uuid=None, fstype=None)
-            prepared = dict(disk, children=[fresh])
+            fresh = dict(part, path=str(new_path), partuuid='1234abcd-01', parttype='0xc', uuid=None, fstype=None)
+            prepared = dict(disk, pttype='dos', children=[fresh])
             current = [disk]
             commands, boundaries = [], []
             storage_calls=[]
@@ -10757,6 +10824,7 @@ def self_test():
             def command(*args):
                 commands.append(args[0])
                 if args[0] == 'parted':
+                    self.assertEqual(args, creation_partition_args(disk))
                     current[0] = prepared
                 return ''
             def unmounted(target):
@@ -10764,7 +10832,7 @@ def self_test():
                 if refusal == 'partition' and len(boundaries) == 2:
                     fail('Montage bloc résiduel avant partitionnement.')
                 if refusal == 'format' and len(boundaries) == 4:
-                    # Snapshot captured immediately after creation of the GPT.
+                    # Snapshot captured immediately after creation of the MBR.
                     fresh['partuuid'] = 'unexpected-uuid'
             config=dict(mode='create',disk=expected,iso=str(iso),iso_identity=source_identity(iso),gid=os.getgid())
             with patch.object(module,'ensure_selected',return_value=(disk,part,'test')), \

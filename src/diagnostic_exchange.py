@@ -113,8 +113,10 @@ def validate_ref(ref):
     if hardware(ref['support'])!=ref['support']:
         raise ValueError('Identité matérielle non normalisée.')
     v=fields(ref['volume'],'uuid partuuid')
-    if not re.fullmatch(r'[0-9A-F]{4}-[0-9A-F]{4}',text(v['uuid'],9)) or not re.fullmatch(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}',text(v['partuuid'],36)):
-        raise ValueError('UUID FAT32 ou PARTUUID GPT invalide.')
+    if not re.fullmatch(r'[0-9A-F]{4}-[0-9A-F]{4}',text(v['uuid'],9)) or not re.fullmatch(
+            r'(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|(?!00000000-)[0-9a-f]{8}-01)',
+            text(v['partuuid'],36)):
+        raise ValueError('UUID FAT32 ou PARTUUID MBR/GPT invalide.')
     return ref
 
 
@@ -350,7 +352,7 @@ Copiez le dossier sur le disque INTERNE du second ordinateur, jamais sur la clé
 La référence contient le chemin, les empreintes, les identifiants USB et le numéro de tâche.
 Ne partagez ces données qu’avec les personnes autorisées.
 
-1. Identifiez physiquement la clé avec lsblk (modèle, série, capacité, VID/PID, UUID FAT et PARTUUID GPT). Fermez les applications. Ne réutilisez jamais un ancien nom /dev/sdX.
+1. Identifiez physiquement la clé avec lsblk (modèle, série, capacité, VID/PID, UUID FAT et PARTUUID MBR ou GPT). Fermez les applications. Ne réutilisez jamais un ancien nom /dev/sdX.
 2. Démontez normalement tous ses volumes ; vérifiez l’absence de SWAP et de montage. Sur la partition démontée et réidentifiée, faites effectuer par un administrateur un fsck.fat -n -v (sans réparation). Arrêtez si une anomalie est signalée ou si le contrôle est non concluant. Purgez uniquement les buffers de cette partition (blockdev --flushbufs), puis montez-la en ro,nosuid,nodev,noexec. Aucune commande automatique de montage ou d’écriture n’est exécutée par l’utilitaire.
 3. Depuis ce dossier local, lancez sans sudo (remplacez /chemin/du/montage par le point de montage exact ; le résultat est enregistré sur le disque interne) :
    python3 -I -B diagnostic_exchange.py sample reference.json /chemin/du/montage lecture1.json --prepared-ro
@@ -429,6 +431,14 @@ def usb_details(disk):
     raise ValueError('Identité USB physique non vérifiable.')
 
 
+def compatible_partition(disk,p):
+    table=disk.get('pttype')
+    kind=str(p.get('parttype') or '').lower()
+    if table=='dos':
+        return kind in ('0xc','0x0c') and bool(re.fullmatch(r'(?!00000000-)[0-9a-f]{8}-01',str(p.get('partuuid') or '').lower()))
+    return table=='gpt' and kind=='c12a7328-f81f-11d2-ba4b-00a0c93ec93b'
+
+
 def inspect_mount(root,ref):
     root=Path(root)
     if not root.is_absolute() or root.resolve(strict=True)!=root or not root.is_dir() or root==Path('/'):
@@ -441,9 +451,9 @@ def inspect_mount(root,ref):
             if p.get('maj:min')==number_id: matches.append((d,p))
     if len(matches)!=1: raise ValueError('Partition bloc non identifiée de manière unique.')
     disk,p=matches[0]; nodes=list(walk(disk))
-    if (disk.get('type')!='disk' or disk.get('tran')!='usb' or disk.get('pttype')!='gpt' or len(nodes)!=2 or p.get('type')!='part' or p.get('fstype')!='vfat' or
-        str(p.get('parttype') or '').lower()!='c12a7328-f81f-11d2-ba4b-00a0c93ec93b' or str(p.get('uuid') or '').upper()!=ref['volume']['uuid'] or str(p.get('partuuid') or '').lower()!=ref['volume']['partuuid']):
-        raise ValueError('La partition GPT/EFI FAT32 d’origine ne correspond pas.')
+    if (disk.get('type')!='disk' or disk.get('tran')!='usb' or len(nodes)!=2 or p.get('type')!='part' or p.get('fstype')!='vfat' or
+        not compatible_partition(disk,p) or str(p.get('uuid') or '').upper()!=ref['volume']['uuid'] or str(p.get('partuuid') or '').lower()!=ref['volume']['partuuid']):
+        raise ValueError('La partition FAT32 MBR/LBA ou GPT/EFI historique d’origine ne correspond pas.')
     for node in nodes:
         holders=Path('/sys/class/block')/node['kname']/'holders'
         if not holders.is_dir() or any(holders.iterdir()): raise ValueError('Utilisation bloc complexe ou non vérifiable.')
@@ -646,6 +656,17 @@ def self_test(history=None):
         def test_identity_insufficient_rejected(self):
             for change in (dict(vid=None),dict(serial=None,usb_serial='0000000000'),dict(capacity_bytes=True),dict(model='')):
                 with self.assertRaises(ValueError): make_reference(dict(self.ref,support=dict(self.support,**change)))
+        def test_mbr_reference_and_layout(self):
+            v=dict(uuid='ABCD-1234',partuuid='1234abcd-01')
+            validate_ref(dict(self.ref,volume=v))
+            p=dict(parttype='0xc',partuuid=v['partuuid'])
+            self.assertTrue(compatible_partition(dict(pttype='dos'),p))
+            self.assertFalse(compatible_partition(dict(pttype='gpt'),p))
+            self.assertFalse(compatible_partition(dict(pttype='dos'),dict(p,parttype='0xef')))
+            for bad in ('00000000-01','1234abcd-02','invalid'):
+                with self.assertRaises(ValueError):
+                    validate_ref(dict(self.ref,volume=dict(v,partuuid=bad)))
+
         def test_bad_uuid_rejected(self):
             with self.assertRaises(ValueError): make_reference(dict(self.ref,volume=dict(uuid='bad',partuuid='bad')))
         def test_transport_tamper(self):
