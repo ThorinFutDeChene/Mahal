@@ -11,6 +11,9 @@ import time
 FOLDER = 'requalification-recipes'
 TYPE = 'mahal-recipe-create-v1'
 PHRASE = 'CREER-RECETTE-EFFACER-TOUT'
+URGENT_FOLDER = 'urgent-recipes'
+URGENT_TYPE = 'mahal-recipe-urgent-v1'
+URGENT_PHRASE = 'CREER-URGENCE-EFFACER-TOUT-RISQUE-ACCEPTE'
 MAX_AGE = 1800
 READ_CODES = {'unstable_target', 'transient_match', 'usb_instance_lost',
               'usb_instance_changed', 'target_tree_io_error', 'target_raw_read_error'}
@@ -85,14 +88,52 @@ def policy(rq, h, history, selected, uid, now):
     return p
 
 
-def receipt_path(root, decision):
+def urgent_policy(rq,h,history,selected,uid,now):
+    """One explicitly accepted risk, without a prior full-device measurement."""
+    gate=h.selection_assessment(history,selected['identity'],'create')
+    p=dict(schema=1,status='not_evaluated',candidate=False,selection=selected,
+           protected_gate=gate,confirmation_token=None,confirmation_phrase=URGENT_PHRASE,
+           deployment_authorization=False,recipe_only=True,prior_qualification=False,
+           warning='Support suspect non requalifié. Risque de corruption ou de perte. '
+                   'Effacement intégral ; aucune réhabilitation. Vérifier les fichiers et tester hors production.')
+    if gate['partial'] or gate['protected_partial']:
+        p['status']='history_partial';return p
+    if gate['ambiguous'] or gate['related_unassigned'] or not gate['group']:
+        p['status']='identity_ambiguous';return p
+    if not gate['blocked']:
+        p['status']='no_restriction_to_review';return p
+    if not rq.timestamp(now):
+        p['status']='clock_unconfirmed';return p
+    try:
+        rows=rq.load_derogation().exact_records(h,history,selected['identity'])
+        status,covered=scope(rows)
+        if status!='reviewable_recipe_history':
+            p['status']=status;return p
+        dec=rq.load_decision()
+        # One urgent receipt per protected negative incident set and identity,
+        # independent of replugging, renaming the device or selecting another ISO.
+        key=dec.hash_value(rq,dict(purpose=URGENT_TYPE,uid=uid,identity=selected['identity'],incidents=covered))[:32]
+        p.update(candidate=True,status='urgent_risk_eligible',authorization_id=key,
+                 history_sha256=dec.evidence_digest(rq,rows),covered_incident_ids=covered,
+                 decision_id=None,decision_sha256=None,chain_ids=[],
+                 expires_at=(int(now)//MAX_AGE+1)*MAX_AGE)
+    except (ValueError,KeyError,TypeError,AttributeError,OverflowError,RuntimeError) as exc:
+        p.update(status='evidence_invalid',reason=str(exc)[:300])
+    return p
+
+
+def receipt_key(plan):
+    return plan['authorization_id'] if plan.get('prior_qualification') is False else plan['decision_id']
+
+
+def receipt_path(root, decision, *, urgent=False):
     require(isinstance(decision,str) and len(decision)==32 and all(c in '0123456789abcdef' for c in decision),
             'Identifiant d examen invalide.')
-    return root/FOLDER/(decision+'.json')
+    return root/(URGENT_FOLDER if urgent else FOLDER)/(decision+'.json')
 
 
-def already_used(root, decision):
-    path=receipt_path(root,decision)
+def already_used(root, decision, *, urgent=False):
+    path=receipt_path(root,decision,urgent=urgent)
     # Missing receipt is the only unused state. Any existing entry is consumed.
     for folder in (root,path.parent):
         try:
@@ -149,19 +190,23 @@ def source(engine,disk,iso_name,expected_hash=None):
 
 
 def confirmation(rq,uid,p,src):
-    binding={k:p[k] for k in ('selection','decision_id','decision_sha256','chain_ids',
-                               'covered_incident_ids','expires_at')}
-    return hashlib.sha256(rq.canonical(dict(purpose=TYPE,uid=uid,binding=binding,source=src))).hexdigest()
+    urgent=p.get('prior_qualification') is False
+    keys=('selection','decision_id','decision_sha256','chain_ids','covered_incident_ids','expires_at')
+    if urgent:
+        keys+=('authorization_id','history_sha256','prior_qualification')
+    binding={k:p[k] for k in keys}
+    return hashlib.sha256(rq.canonical(dict(purpose=URGENT_TYPE if urgent else TYPE,uid=uid,binding=binding,source=src))).hexdigest()
 
 
-def snapshot(engine,rq,device,uid,iso_name=None,expected_hash=None):
+def snapshot(engine,rq,device,uid,iso_name=None,expected_hash=None,*,urgent=False):
     h=engine.load_qualification_history(); user=engine.pwd.getpwuid(uid).pw_name
     selected=rq.selection(engine,h,device,user); root=engine.user_dir(uid)
-    p=policy(rq,h,h.protected_history(root),selected,uid,time.time())
+    evaluate=urgent_policy if urgent else policy
+    p=evaluate(rq,h,h.protected_history(root),selected,uid,time.time())
     if not p['candidate']:
         return p
     try:
-        if already_used(root,p['decision_id']):
+        if already_used(root,receipt_key(p),urgent=urgent):
             p.update(status='review_already_used',candidate=False); return p
         boundary(engine,rq,h,selected,user,uid)
         disk=engine.current_disk(selected['disk'],user)
@@ -170,10 +215,12 @@ def snapshot(engine,rq,device,uid,iso_name=None,expected_hash=None):
             p['status']='ready_for_iso';return p
         src=source(engine,disk,iso_name,expected_hash)
         require(rq.selection(engine,h,device,user)==selected,'Sélection modifiée.')
-        fresh=policy(rq,h,h.protected_history(root),selected,uid,time.time())
-        require(fresh['candidate'] and fresh['decision_id']==p['decision_id'] and
+        fresh=evaluate(rq,h,h.protected_history(root),selected,uid,time.time())
+        require(fresh['candidate'] and receipt_key(fresh)==receipt_key(p) and
                 fresh['decision_sha256']==p['decision_sha256'] and
-                not already_used(root,fresh['decision_id']),'Examen obsolète ou déjà consommé.')
+                fresh.get('history_sha256')==p.get('history_sha256') and
+                fresh['expires_at']==p['expires_at'] and
+                not already_used(root,receipt_key(fresh),urgent=urgent),'Examen ou historique modifié, expiré ou déjà consommé.')
         boundary(engine,rq,h,selected,user,uid)
         fresh.update(status='recipe_ready',source=src,
                      confirmation_token=confirmation(rq,uid,fresh,src))
@@ -183,9 +230,9 @@ def snapshot(engine,rq,device,uid,iso_name=None,expected_hash=None):
         return p
 
 
-def plan(engine,rq,device,iso=None):
+def plan(engine,rq,device,iso=None,*,urgent=False):
     require(os.getuid()!=0 and os.geteuid()!=0,'Consulter sans sudo.')
-    return snapshot(engine,rq,device,os.getuid(),iso)
+    return snapshot(engine,rq,device,os.getuid(),iso,urgent=urgent)
 
 
 def authorize(engine,rq,config,disk,task,request):
@@ -193,31 +240,34 @@ def authorize(engine,rq,config,disk,task,request):
     uid=config['uid'];root=engine.user_dir(uid);h=engine.load_qualification_history()
     require(config['mode']=='create' and config.get('recipe_authorization') is None,
             'Création neuve de recette uniquement.')
-    p=snapshot(engine,rq,request['device'],uid,config['iso'],request['sha256'])
+    urgent=request.get('urgent') is True
+    p=snapshot(engine,rq,request['device'],uid,config['iso'],request['sha256'],urgent=urgent)
     require(p['status']=='recipe_ready' and p['confirmation_token']==request['token'],
             'Recette refusée : '+p['status']+' ; recalculer le plan.')
     sel=p['selection'];src=p['source']
     require(sel['disk']==config['disk']==engine.identity(disk) and
             src['iso']==config['iso'] and src['iso_identity']==config['iso_identity'] and
             src['iso_sha256']==config['expected_sha256'],'Source ou cible modifiée.')
-    folder=root/FOLDER;path=receipt_path(root,p['decision_id'])
+    path=receipt_path(root,receipt_key(p),urgent=urgent);folder=path.parent
     engine.require_system_storage(uid)
     engine.load_storage_guard().Guard().directory(folder)
     engine.protected_dir(folder,0o750,config['gid']);engine.fsync_dir(root)
-    require(not already_used(root,p['decision_id']),'Examen déjà consommé.')
+    require(not already_used(root,receipt_key(p),urgent=urgent),'Autorisation déjà consommée.')
     user=engine.pwd.getpwuid(uid).pw_name
     boundary(engine,rq,h,sel,user,uid)
-    p2=snapshot(engine,rq,request['device'],uid,config['iso'],request['sha256'])
+    p2=snapshot(engine,rq,request['device'],uid,config['iso'],request['sha256'],urgent=urgent)
     require(p2['status']=='recipe_ready' and p2['confirmation_token']==request['token'] and
-            not already_used(root,p['decision_id']),'Examen modifié ou consommé.')
+            not already_used(root,receipt_key(p),urgent=urgent),'Autorisation modifiée ou consommée.')
     now=time.time();ns=time.clock_gettime_ns(time.CLOCK_BOOTTIME);expiry=p['expires_at']
     require(rq.timestamp(now) and now<expiry and expiry-now<=MAX_AGE and ns>=0,'Échéance invalide.')
-    receipt=dict(schema=1,type=TYPE,task_id=task,uid=uid,disk=sel['disk'],identity=sel['identity'],
+    receipt=dict(schema=1,type=URGENT_TYPE if urgent else TYPE,task_id=task,uid=uid,disk=sel['disk'],identity=sel['identity'],
                  machine=sel['machine'],boot_id=sel['boot_id'],port=sel['port'],
                  decision_id=p['decision_id'],decision_sha256=p['decision_sha256'],
                  chain_ids=p['chain_ids'],covered_incident_ids=p['covered_incident_ids'],
                  issued_at=now,expires_at=expiry,issued_boot_ns=ns,
                  expires_boot_ns=ns+int((expiry-now)*10**9),**src)
+    if urgent:
+        receipt.update(authorization_id=p['authorization_id'],history_sha256=p['history_sha256'],prior_qualification=False)
     require(len(rq.canonical(receipt))<=32768,'Reçu trop volumineux.')
     # A launch failure consumes the one-shot receipt conservatively.
     engine.atomic_json(path,receipt,0o640,config['gid'])
@@ -225,10 +275,10 @@ def authorize(engine,rq,config,disk,task,request):
     config['historical_assessment']=p['protected_gate']
 
 
-def supervise(engine,rq,device,iso_name,sha256,token,phrase):
+def supervise(engine,rq,device,iso_name,sha256,token,phrase,*,urgent=False):
     uid=engine.auth_uid()
     require(engine.installed_location() and os.geteuid()==0,'Superviseur installé et pkexec requis.')
-    require(phrase==PHRASE and rq.valid(rq.DISK,device) and rq.valid(rq.HEX,sha256) and rq.valid(rq.HEX,token),
+    require(phrase==(URGENT_PHRASE if urgent else PHRASE) and rq.valid(rq.DISK,device) and rq.valid(rq.HEX,sha256) and rq.valid(rq.HEX,token),
             'Disque entier, SHA-256, jeton et confirmation destructive explicite requis.')
     gid=engine.prepare_launch(uid);h=engine.load_qualification_history()
     user=engine.pwd.getpwuid(uid).pw_name
@@ -252,7 +302,7 @@ def supervise(engine,rq,device,iso_name,sha256,token,phrase):
                     iso=src['iso'],iso_identity=src['iso_identity'],expected_sha256=sha256,
                     selected_major=node['maj:min'],selected_uuid=node.get('uuid') or '',
                     selected_volume=engine.volume_identity(node),allow_unmounted=True)
-        engine.launch_locked(config,recipe_request=dict(device=device,sha256=sha256,token=token))
+        engine.launch_locked(config,recipe_request=dict(device=device,sha256=sha256,token=token,urgent=urgent))
         return 0
     finally:
         os.close(fd)
@@ -347,6 +397,43 @@ def self_test(rq,h,engine):
                 engine.consume_recipe_marker(Path(d))
                 with self.assertRaises(FileExistsError):engine.consume_recipe_marker(Path(d))
             self.assertEqual(engine.safe_recovery_mode('resume',dict(recipe_only=True)),'verify')
+        def test_urgent_without_measurements_or_review(self):
+            rows=[self.rows()[2]]
+            history=self.hist(rows)
+            p=urgent_policy(rq,h,history,self.selected,self.uid,100.)
+            self.assertTrue(p['candidate'])
+            self.assertTrue(p['protected_gate']['blocked'])
+            self.assertFalse(p['prior_qualification'])
+            self.assertFalse(p['deployment_authorization'])
+            self.assertEqual(p['chain_ids'],[])
+            self.assertIsNone(p['decision_id'])
+            self.assertEqual(receipt_key(p),p['authorization_id'])
+            self.assertEqual(policy(rq,h,history,self.selected,self.uid,100.)['status'],'current_review_required')
+        def test_urgent_refuses_excluded_and_partial(self):
+            for axes,codes in [(['capacity','stability'],['unstable_target']),
+                               (['qualification','stability'],['unstable_target']),
+                               (['stability'],['target_raw_write_error']),
+                               (['stability'],[])]:
+                self.assertFalse(urgent_policy(rq,h,self.hist(self.rows(codes,axes)),self.selected,self.uid,100.)['candidate'])
+            self.assertEqual(urgent_policy(rq,h,self.hist(self.rows(),partial=True),self.selected,self.uid,100.)['status'],'history_partial')
+        def test_urgent_token_bound_to_history_iso_and_instance(self):
+            rows=self.rows();p=urgent_policy(rq,h,self.hist(rows),self.selected,self.uid,100.)
+            src=dict(iso='/tmp/a.iso',iso_identity=[1,2,3,4],iso_sha256='a'*64)
+            a=confirmation(rq,self.uid,p,src)
+            changed=dict(self.selected,disk=dict(self.selected['disk'],diskseq='10'))
+            q=urgent_policy(rq,h,self.hist(rows),changed,self.uid,100.)
+            self.assertEqual(receipt_key(p),receipt_key(q))
+            self.assertNotEqual(a,confirmation(rq,self.uid,q,src))
+            self.assertNotEqual(a,confirmation(rq,self.uid,p,dict(src,iso_sha256='b'*64)))
+            q=urgent_policy(rq,h,self.hist(rows+[dict(rows[2],id='e'*32,date=80.,updated=81.)]),self.selected,self.uid,100.)
+            self.assertNotEqual(a,confirmation(rq,self.uid,q,src))
+            q=urgent_policy(rq,h,self.hist(rows),self.selected,self.uid,1800.)
+            self.assertNotEqual(a,confirmation(rq,self.uid,q,src))
+        def test_urgent_receipt_namespace(self):
+            with tempfile.TemporaryDirectory() as d:
+                root=Path(d);key='a'*32
+                self.assertNotEqual(receipt_path(root,key),receipt_path(root,key,urgent=True))
+                self.assertEqual(receipt_path(root,key,urgent=True).parent.name,URGENT_FOLDER)
         def test_source_hash_regular_file(self):
             with tempfile.TemporaryDirectory() as d:
                 path=Path(d)/'test.iso';path.write_bytes(b'ISO')

@@ -317,7 +317,7 @@ def volume_label(src, files, iso):
     return label or fallback
 
 
-VERSION = '2.0.0-rc4-dev39'
+VERSION = '2.0.0-rc4-dev40'
 # Keep the original root-owned job store and global lock for RC1/RC2 compatibility.
 # Changing it would hide earlier checkpoints and permit concurrent legacy workers.
 BASE = Path('/var/lib/thorinux-cle-usb-v2')
@@ -1531,6 +1531,8 @@ def qualification_axes(state):
         support = 'non qualifié — anomalies de contenu ; cause non isolée'
     if state.get('recipe_only'):
         support += ' ; RECETTE UNIQUEMENT — aucune réhabilitation pour le déploiement'
+        if state.get('recipe_without_requalification'):
+            support += ' ; support suspect, risque accepté sans qualification préalable'
     fat = (state.get('fat_check') or {}).get('status')
     return dict(creation=state.get('creation_status') or 'non renseignée (ancienne tâche)',
                 integrity='conforme' if state.get('integrity') == 'verified' else state.get('integrity') or 'non contrôlée',
@@ -1649,7 +1651,8 @@ def task_summary(state):
         lines += ['', load_file_diagnostic().summary(state['file_diagnostic'])]
     if state.get('recipe_only'):
         lines += ['', 'RECETTE UNIQUEMENT — PAS DE DÉPLOIEMENT CLIENT',
-                  'Examen : ' + val((state.get('recipe_reference') or {}).get('decision_id')),
+                  'Référence : ' + val((state.get('recipe_reference') or {}).get('decision_id') or (state.get('recipe_reference') or {}).get('authorization_id')),
+                  'Requalification préalable : ' + ('NON — risque explicitement accepté' if state.get('recipe_without_requalification') else 'examen protégé'),
                   'Autorisation unique consommée ; historique intégralement conservé. Une réussite ne réhabilite pas ce support.']
     historical = state.get('historical_assessment')
     if historical:
@@ -1850,7 +1853,10 @@ class Reporter:
             self.state['historical_assessment'] = dict(config['historical_assessment'])
         if config.get('recipe_authorization'):
             self.state['recipe_only'] = True
-            self.state['recipe_reference'] = {k:config['recipe_authorization'][k] for k in ('decision_id','task_id','covered_incident_ids')}
+            receipt = config['recipe_authorization']
+            self.state['recipe_reference'] = {k:receipt.get(k) for k in ('decision_id','task_id','covered_incident_ids','authorization_id','type')}
+            if receipt.get('type') == 'mahal-recipe-urgent-v1':
+                self.state['recipe_without_requalification'] = True
         if config.get('initial_support'):
             self.state['initial_support'] = dict(config['initial_support'])
         if config.get('initial_environment'):
@@ -4046,7 +4052,9 @@ def fat_preflight(job, expected, user, selected, report, guard, gid):
 
 def validate_recipe_context(receipt, config, job_id, disk_identity, port, machine, boot, fingerprint, wall, monotonic_ns):
     """Pure final binding check, also used by the immutable worker snapshot."""
-    if (receipt.get('type') != 'mahal-recipe-create-v1' or receipt.get('schema') != 1 or
+    if (receipt.get('type') not in ('mahal-recipe-create-v1','mahal-recipe-urgent-v1') or receipt.get('schema') != 1 or
+            (receipt.get('type') == 'mahal-recipe-urgent-v1' and
+             (receipt.get('prior_qualification') is not False or receipt.get('decision_id') is not None or receipt.get('chain_ids') != [])) or
             receipt.get('task_id') != job_id or receipt.get('uid') != config['uid'] or
             config.get('mode') != 'create' or config.get('previous_job') or
             config.get('repair_plan') is not None or config.get('file_diagnostic') or
@@ -4074,17 +4082,21 @@ def recipe_write_boundary(job, config, disk, fingerprint):
     receipt = config.get('recipe_authorization')
     if receipt is None:
         return
-    if not isinstance(receipt, dict) or not re.fullmatch(r'[0-9a-f]{32}', receipt.get('decision_id') or ''):
+    if not isinstance(receipt, dict):
         fail('Autorisation de recette invalide.')
+    urgent = receipt.get('type') == 'mahal-recipe-urgent-v1'
+    key = receipt.get('authorization_id') if urgent else receipt.get('decision_id')
+    if not isinstance(key,str) or not re.fullmatch(r'[0-9a-f]{32}',key):
+        fail('Identifiant de recette invalide.')
     root = user_dir(config['uid'])
-    folder = root / 'requalification-recipes'
+    folder = root / ('urgent-recipes' if urgent else 'requalification-recipes')
     if job != root / job.name or not re.fullmatch(r'[0-9a-f]{32}', job.name):
         fail('Dossier de recette non conforme.')
     for directory in (root, folder, job):
         st = directory.lstat()
         if not stat.S_ISDIR(st.st_mode) or st.st_uid != 0 or st.st_mode & 0o022:
             fail('Dossier de recette non protégé.')
-    path = folder / (receipt['decision_id'] + '.json')
+    path = folder / (key + '.json')
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
     with os.fdopen(fd, 'rb') as f:
         st = os.fstat(f.fileno())
@@ -11691,9 +11703,14 @@ if __name__ == '__main__':
             iso=sys.argv[3] if len(sys.argv)==4 else None
             value=load_requalification_recipe().plan(sys.modules[__name__],rq,sys.argv[2],iso)
             print(json.dumps(value,ensure_ascii=False,indent=2,allow_nan=False))
-        elif len(sys.argv)==7 and sys.argv[1]=='--recipe-create':
+        elif len(sys.argv) in (3,4) and sys.argv[1]=='--urgent-recipe-plan-json':
             rq=load_qualification_history().load_requalification()
-            sys.exit(load_requalification_recipe().supervise(sys.modules[__name__],rq,*sys.argv[2:]))
+            iso=sys.argv[3] if len(sys.argv)==4 else None
+            value=load_requalification_recipe().plan(sys.modules[__name__],rq,sys.argv[2],iso,urgent=True)
+            print(json.dumps(value,ensure_ascii=False,indent=2,allow_nan=False))
+        elif len(sys.argv)==7 and sys.argv[1] in ('--recipe-create','--urgent-recipe-create'):
+            rq=load_qualification_history().load_requalification()
+            sys.exit(load_requalification_recipe().supervise(sys.modules[__name__],rq,*sys.argv[2:],urgent=sys.argv[1]=='--urgent-recipe-create'))
         elif len(sys.argv)==3 and sys.argv[1]=='--requalification-grant-plan-json':
             rq=load_qualification_history().load_requalification()
             print(json.dumps(rq.load_grant().plan(sys.modules[__name__],rq,sys.argv[2]),ensure_ascii=False,indent=2,allow_nan=False))
