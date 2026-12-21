@@ -317,7 +317,7 @@ def volume_label(src, files, iso):
     return label or fallback
 
 
-VERSION = '2.0.0-rc4-dev40'
+VERSION = '2.0.0-rc4-dev41'
 # Keep the original root-owned job store and global lock for RC1/RC2 compatibility.
 # Changing it would hide earlier checkpoints and permit concurrent legacy workers.
 BASE = Path('/var/lib/thorinux-cle-usb-v2')
@@ -5124,6 +5124,62 @@ def tab_visible(busy, status, *, initial, hidden, attention):
     return not initial or attention
 
 
+def tab_archive_blocker(state, unit, residual):
+    """UI archive only; never authorizes disk access, cleanup or recovery."""
+    if unit not in INACTIVE_UNITS:
+        return 'Service actif ou ind\u00e9termin\u00e9 : fermeture refus\u00e9e.'
+    if recovery_status(state, unit) not in TERMINAL:
+        return 'T\u00e2che non terminale.'
+    if residual or state.get('cleanup_unmount_ok') is False:
+        return 'Montage r\u00e9siduel ou nettoyage non termin\u00e9.'
+    cleanup = state.get('resource_cleanup')
+    if not isinstance(cleanup, dict):
+        return 'Nettoyage des ressources non document\u00e9.'
+    if cleanup.get('status') == 'confirmed':
+        return None
+    # Some preflight/legacy attempts never established a loop. The UI can
+    # archive these only after clean mount/temporary/monitor observations.
+    # This is not a declaration of full cleanup or safe USB removal.
+    loop = cleanup.get('loop') or {}
+    temporary = cleanup.get('temporary') or {}
+    if (state.get('cleanup_unmount_ok') is True and
+            cleanup.get('mount_errors') == [] and
+            cleanup.get('monitor_stopped') is True and
+            temporary.get('errors') == [] and
+            loop.get('status') in ('not_tracked', 'not_observed')):
+        return None
+    return 'Nettoyage des ressources non confirm\u00e9 ; consulter le bilan.'
+
+
+def closed_tab_ids(value):
+    if (not isinstance(value, dict) or type(value.get('schema')) is not int or
+            value['schema'] != 1 or not isinstance(value.get('ids'), list)):
+        fail('Archives des onglets : format invalide.')
+    ids = value['ids']
+    if any(not isinstance(i, str) or not re.fullmatch(r'[0-9a-f]{32}', i) for i in ids):
+        fail('Archives des onglets : identifiant invalide.')
+    if len(set(ids)) != len(ids):
+        fail('Archives des onglets : doublon.')
+    return set(ids)
+
+
+def read_closed_tabs(path, *, guard=None):
+    guard = load_storage_guard().Guard() if guard is None else guard
+    try:
+        fd = guard.open_file(path, os.O_RDONLY)
+    except FileNotFoundError:
+        return set()
+    with os.fdopen(fd, 'r', encoding='utf-8') as stream:
+        return closed_tab_ids(json.load(stream))
+
+
+def write_closed_tabs(path, ids, *, guard=None):
+    guard = load_storage_guard().Guard() if guard is None else guard
+    value = {'schema': 1, 'ids': sorted(ids)}
+    closed_tab_ids(value)
+    guard.atomic_text(path, json.dumps(value, ensure_ascii=False) + '\n')
+
+
 def tab_disk_present(expected, available):
     """Tri-state observation for UI only. Never authorizes an ejection.
 
@@ -6246,6 +6302,16 @@ def gui_main(abnormal, log_event):
     pages = {}
     hidden_tabs = set()
     closed_notices = {}
+    archive_path = Path(os.environ.get('XDG_STATE_HOME') or (Path.home() / '.local/state')) / 'mahal' / 'closed-tabs.json'
+    archive_error = None
+    try:
+        manually_closed = read_closed_tabs(archive_path)
+    except Exception as exc:
+        manually_closed = set()
+        archive_error = str(exc)
+        with contextlib.suppress(Exception):
+            log_event('Archives des onglets indisponibles : ' + archive_error)
+    pending_archive = set()
     progress_view = load_progress()
     def add_page(ident, label):
         page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=7)
@@ -6296,7 +6362,24 @@ def gui_main(abnormal, log_event):
         removal.set_line_wrap(True)
         removal.set_selectable(True)
         page.pack_start(removal, False, False, 0)
-        notebook.append_page(page, tab)
+        tab_widget = tab
+        if ident is not None:
+            # Resolve the current ID at click time: a recovery can rebind a page.
+            from gi.repository import Gdk
+            tab_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+            tab_box.pack_start(tab, True, True, 0)
+            cross = Gtk.Button.new_from_icon_name('window-close-symbolic', Gtk.IconSize.MENU)
+            cross.set_relief(Gtk.ReliefStyle.NONE)
+            cross.set_focus_on_click(False)
+            cross.set_tooltip_text('Fermer / abandonner cette t\u00e2che')
+            cross.connect('clicked', lambda *_: archive_one(page_task_id(pages, page)))
+            tab_box.pack_start(cross, False, False, 0)
+            tab_widget = Gtk.EventBox()
+            tab_widget.add(tab_box)
+            tab_widget.add_events(Gdk.EventMask.BUTTON_PRESS_MASK)
+            tab_widget.connect('button-press-event', lambda _w, event: tab_menu(page_task_id(pages, page), event))
+        notebook.append_page(page, tab_widget)
+        tab_widget.show_all()
         pages[ident] = dict(page=page, tab=tab, bars=bars, info=info, removal=removal, capacity_label=capacity_label, estimator=progress_view.Estimate(), absence_since=None, restored=False)
         page.show_all()
         return pages[ident]
@@ -6310,28 +6393,32 @@ def gui_main(abnormal, log_event):
     def bold(text, color):
         return '<span foreground="'+color+'" weight="bold">'+GLib.markup_escape_text(text)+'</span>'
 
-    def close_task_tab(ident, state, status, removal):
+    def close_task_tab(ident, state, status, removal, *, manual=False):
         data = pages.pop(ident)
         hidden_tabs.add(ident)
         if data.get('graph_window') is not None:
             data['graph_window'].destroy()
         notebook.remove_page(notebook.page_num(data['page']))
-        closed_notices[ident] = (state, status, removal)
+        closed_notices[ident] = (state, status, removal, manual)
         # Bound only the banner; all reports and logs remain archived.
         while len(closed_notices) > 2:
             closed_notices.pop(next(iter(closed_notices)))
 
     def refresh_notices():
         lines = []
-        for state, status, removal in closed_notices.values():
+        for state, status, removal, manual in closed_notices.values():
             target = str(state.get('model') or 'USB') + ' — ' + str(state.get('disk') or '')
             warning = capacity_problem_text(state)
             title = target + ' : ' + {'success':'tâche terminée','error':'échec','interrupted':'interruption','cancelled':'annulation'}.get(status,status)
+            if manual:
+                title += ' - onglet archiv\u00e9'
             lines.append(GLib.markup_escape_text(title) + (('\n' + bold(warning, '#b00020')) if warning else ''))
             if (removal or {}).get('status') == 'confirmed':
                 rtext = removal_label({'removal':removal}, status, False)
+            elif manual:
+                rtext = 'Onglet archiv\u00e9 ; retrait s\u00e9curis\u00e9 non confirm\u00e9. Utilisez le bouton d\'\u00e9jection si la cl\u00e9 est connect\u00e9e.'
             else:
-                rtext = 'Support non détecté ; retrait sécurisé non confirmé. Consultez le rapport archivé.'
+                rtext = 'Support non d\u00e9tect\u00e9 ; retrait s\u00e9curis\u00e9 non confirm\u00e9. Consultez le rapport archiv\u00e9.'
             lines.append(bold(rtext, '#18783a' if rtext.startswith(SAFE_REMOVE) else '#a14b00'))
         notice.set_markup('\n'.join(lines))
         notice.set_visible(bool(lines))
@@ -6406,6 +6493,9 @@ def gui_main(abnormal, log_event):
     qualification_button = Gtk.Button(label='Historique USB')
     qualification_button.set_tooltip_text('Historique de qualification et incidents par support USB')
     reports_row.pack_start(qualification_button, False, False, 0)
+    archived_tabs_button = Gtk.Button(label='T\u00e2ches archiv\u00e9es')
+    archived_tabs_button.set_tooltip_text('Consulter les journaux des onglets ferm\u00e9s volontairement')
+    reports_row.pack_start(archived_tabs_button, False, False, 0)
     reports_row.pack_start(reports_info, True, True, 0)
     box.pack_start(reports_row, False, False, 0)
     storage_info = Gtk.Label(label='Stockage Mahal : inventaire non encore mesuré.', xalign=0)
@@ -6631,7 +6721,7 @@ def gui_main(abnormal, log_event):
         finally:
             d.destroy()
 
-    def finished(error, new_id=None):
+    def finished(error, new_id=None, on_success=None):
         nonlocal launching
         launching = False
         if error:
@@ -6640,9 +6730,12 @@ def gui_main(abnormal, log_event):
         if new_id:
             select_id(new_id)
             refresh()
+        if not error and on_success is not None:
+            on_success()
+            refresh()
         return False
 
-    def invoke(args):
+    def invoke(args, on_success=None):
         nonlocal launching
         if launching:
             return
@@ -6692,8 +6785,180 @@ def gui_main(abnormal, log_event):
                         op.event(error, 'error')
                 except Exception as exc:
                     error += '\nRapport non enregistré : ' + str(exc)
-            GLib.idle_add(finished, error, new_id)
+            GLib.idle_add(finished, error, new_id, on_success)
         threading.Thread(target=thread, daemon=True).start()
+
+    def fresh_archive_row(ident):
+        job = job_by_id(uid, ident)
+        state = read_json(job / 'state.json')
+        if state.get('unit') != UNIT_PREFIX + ident + '.service':
+            fail('Identit\u00e9 du service non confirm\u00e9e.')
+        unit = unit_state(state['unit'])
+        status = recovery_status(state, unit)
+        residual = any(mount_entries(job/name) for name in ('iso', 'usb'))
+        return job, state, unit, status, residual
+
+    def archive_commit(entries):
+        # The GUI lock serializes writers. Persist before removing widgets;
+        # never modify privileged job records or qualification history.
+        if archive_error:
+            fail('Archives des onglets indisponibles : ' + archive_error)
+        ids = manually_closed | {ident for ident, _, _, _ in entries}
+        write_closed_tabs(archive_path, ids)
+        manually_closed.update(ids)
+        for ident, state, status, removal in entries:
+            if ident in pages:
+                close_task_tab(ident, state, status, removal, manual=True)
+        refresh_notices()
+
+    def archive_one(ident, *, confirm=True, allow_cleanup=True):
+        if not ident or launching or update_flow.blocked:
+            return
+        try:
+            if archive_error:
+                fail(archive_error)
+            job, state, unit, status, residual = fresh_archive_row(ident)
+            if manual_ejecting and manual_ejecting_for == ident:
+                fail('Retrait s\u00e9curis\u00e9 en cours ; fermeture refus\u00e9e.')
+            if unit not in INACTIVE_UNITS:
+                if (unit in ('active', 'activating', 'reloading') and
+                        state.get('status') not in TERMINAL and
+                        (state.get('removal') or {}).get('status') not in ('running', 'confirmed')):
+                    if confirm and dialog('Annuler proprement avant de fermer ?',
+                            'T\u00e2che ' + ident[:8] + ' : cette confirmation demande une annulation coop\u00e9rative. '
+                            'Les \u00e9critures seront synchronis\u00e9es et Mahal tentera le retrait s\u00e9curis\u00e9 selon la proc\u00e9dure existante. '
+                            'L\'onglet ne sera archiv\u00e9 qu\'apr\u00e8s arr\u00eat et nettoyage contr\u00f4l\u00e9s. Les autres t\u00e2ches continuent.',
+                            Gtk.MessageType.WARNING, True):
+                        invoke(['--cancel', ident], on_success=lambda: pending_archive.add(ident))
+                    return
+                fail('Service encore actif, en finalisation ou ind\u00e9termin\u00e9 ; onglet conserv\u00e9.')
+            reason = tab_archive_blocker(state, unit, residual)
+            if reason:
+                if allow_cleanup and dialog('Nettoyer avant de fermer ?', reason + '\n\n'
+                        'Seules les ressources internes de cette t\u00e2che seront nettoy\u00e9es via la proc\u00e9dure existante. '
+                        'Aucun formatage, aucune \u00e9jection, aucun effacement des journaux.', Gtk.MessageType.WARNING, True):
+                    invoke(['--cleanup', ident], on_success=lambda: archive_one(ident, confirm=confirm, allow_cleanup=False))
+                    return
+                if not allow_cleanup:
+                    fail(reason)
+                return
+            if confirm and status in ('error', 'interrupted'):
+                if not dialog('Abandonner cette t\u00e2che ?',
+                        'T\u00e2che ' + ident[:8] + ' : l\'onglet sera ferm\u00e9 et ne sera pas restaur\u00e9 au prochain lancement. '
+                        'L\'\u00e9chec, les journaux, les rapports et les points de reprise restent conserv\u00e9s. '
+                        'La cl\u00e9 n\'est ni modifi\u00e9e, ni requalifi\u00e9e, ni \u00e9ject\u00e9e.', Gtk.MessageType.WARNING, True):
+                    return
+            # Gtk.Dialog.run executes a nested event loop: revalidate after it.
+            job, state, unit, status, residual = fresh_archive_row(ident)
+            reason = tab_archive_blocker(state, unit, residual)
+            if reason or launching or update_flow.blocked or (manual_ejecting and manual_ejecting_for == ident):
+                fail(reason or 'Action en cours ; onglet conserv\u00e9.')
+            archive_commit([(ident, state, status, manual_results.get(ident) or state.get('removal') or {})])
+            refresh()
+        except Exception as exc:
+            dialog('Fermeture de l\'onglet refus\u00e9e', str(exc), Gtk.MessageType.WARNING)
+
+    def archive_batch(mode, current=None):
+        if launching or update_flow.blocked:
+            return
+        if archive_error:
+            dialog('Archives indisponibles', archive_error, Gtk.MessageType.WARNING)
+            return
+        ids = tuple(i for i in pages if i is not None and (mode != 'others' or i != current))
+        accepted = {'success', 'cancelled'} if mode == 'done' else {'error', 'interrupted'} if mode == 'failed' else TERMINAL
+        def eligible():
+            entries, skipped = [], 0
+            for ident in ids:
+                try:
+                    _, state, unit, status, residual = fresh_archive_row(ident)
+                    if status not in accepted:
+                        continue
+                    if (tab_archive_blocker(state, unit, residual) or
+                            (manual_ejecting and manual_ejecting_for == ident)):
+                        skipped += 1
+                        continue
+                    entries.append((ident, state, status, manual_results.get(ident) or state.get('removal') or {}))
+                except Exception:
+                    skipped += 1
+            return entries, skipped
+        entries, skipped = eligible()
+        if not entries:
+            dialog('Aucun onglet fermable', 'Les t\u00e2ches actives ou non nettoy\u00e9es restent visibles.', Gtk.MessageType.INFO)
+            return
+        if not dialog('Archiver les onglets s\u00e9lectionn\u00e9s ?',
+                f'{len(entries)} onglet(s) actuellement fermable(s). Aucun arr\u00eat de service, effacement ou retrait USB. '
+                'Les rapports restent accessibles. Les autres onglets sont conserv\u00e9s.', Gtk.MessageType.WARNING, True):
+            return
+        try:
+            if launching or update_flow.blocked:
+                fail('Action en cours.')
+            confirmed = {item[0] for item in entries}
+            entries, skipped = eligible()
+            entries = [item for item in entries if item[0] in confirmed]
+            if entries:
+                archive_commit(entries)
+            refresh()
+            if skipped or len(entries) != len(confirmed):
+                dialog('Archivage partiel', f'{len(entries)} onglet(s) archiv\u00e9(s) ; les t\u00e2ches non fermables restent visibles.', Gtk.MessageType.WARNING)
+        except Exception as exc:
+            dialog('Archivage refus\u00e9', str(exc), Gtk.MessageType.WARNING)
+
+    def tab_menu(ident, event):
+        if getattr(event, 'button', None) != 3 or not ident:
+            return False
+        menu = Gtk.Menu()
+        for title, action in (
+                ('Fermer / abandonner cet onglet', lambda: archive_one(ident)),
+                ('Fermer les autres onglets termin\u00e9s', lambda: archive_batch('others', ident)),
+                ('Fermer toutes les t\u00e2ches termin\u00e9es / annul\u00e9es', lambda: archive_batch('done')),
+                ('Abandonner toutes les t\u00e2ches en \u00e9chec / interrompues', lambda: archive_batch('failed')),
+                ('Consulter le journal', lambda: show_journal(job_by_id(uid, ident))),
+                ('Ouvrir le dossier Mahal', lambda: open_reports_folder()),
+                ('T\u00e2ches archiv\u00e9es', lambda: show_archived_tabs())):
+            item = Gtk.MenuItem(label=title)
+            item.connect('activate', lambda _item, action=action: action())
+            menu.append(item)
+        menu.connect('selection-done', lambda *_: menu.destroy())
+        menu.show_all()
+        menu.popup_at_pointer(event)
+        return True
+
+    def show_archived_tabs(*_):
+        if archive_error:
+            dialog('Archives indisponibles', archive_error, Gtk.MessageType.WARNING)
+            return
+        entries = []
+        for ident in manually_closed:
+            try:
+                job = job_by_id(uid, ident)
+                state = read_json(job/'state.json')
+                if state.get('unit') != UNIT_PREFIX + ident + '.service':
+                    continue
+                entries.append((float(state.get('updated', 0)), ident, job, state))
+            except (OSError, RuntimeError, ValueError, TypeError, KeyError):
+                continue
+        if not entries:
+            dialog('Aucun onglet archiv\u00e9 accessible', 'Les rapports restent dans le dossier Mahal.')
+            return
+        d = Gtk.Dialog(title='T\u00e2ches archiv\u00e9es', transient_for=window, modal=True)
+        d.set_default_size(850, 150)
+        d.add_buttons('Fermer', Gtk.ResponseType.CLOSE, 'Consulter le journal', 1)
+        d.set_default_response(Gtk.ResponseType.CLOSE)
+        combo = Gtk.ComboBoxText()
+        jobs = {}
+        for updated, ident, job, state in sorted(entries, reverse=True):
+            jobs[ident] = job
+            combo.append(ident, f'{time.strftime("%d/%m/%Y %H:%M", time.localtime(updated))} | {state.get("model") or "USB"} | {state.get("status")} | {ident[:8]}')
+        combo.set_active(0)
+        d.get_content_area().pack_start(combo, False, False, 12)
+        d.show_all()
+        try:
+            while d.run() == 1:
+                job = jobs.get(combo.get_active_id())
+                if job:
+                    show_journal(job)
+        finally:
+            d.destroy()
 
     def start(mode):
         nonlocal launching
@@ -7137,7 +7402,8 @@ def gui_main(abnormal, log_event):
                 s = read_json(job / 'state.json')
                 u = states_by_unit.get(s['unit'])
                 if u is None:
-                    u = unit_state(s['unit']) if s['status'] not in TERMINAL or job == latest or job.name in successors else 'inactive'
+                    u = unit_state(s['unit']) if (s['status'] not in TERMINAL or job == latest or job.name in successors or
+                                                   job.name in manually_closed or job.name in pending_archive) else 'inactive'
                 busy = u not in INACTIVE_UNITS
                 if busy and s['unit'] not in states_by_unit:
                     # A legacy worker cannot be admitted alongside a DEV11 task.
@@ -7150,15 +7416,37 @@ def gui_main(abnormal, log_event):
                 if not busy:
                     residual = any(mount_entries(job/name, mount_table) for name in ('iso','usb'))
                     attention = tab_needs_attention(s, status, cp, residual)
+                if job.name in manually_closed and tab_archive_blocker(s, u, residual):
+                    # Safety dominates UI preferences even after restart.
+                    hidden_tabs.discard(job.name)
+                    attention = True
                 rows[job.name] = (job,s,u,status,busy,cp,residual,attention)
+            # Only a successfully requested cooperative cancellation can reach
+            # this path; errors or unknown cleanup remain visible.
+            for ident in tuple(pending_archive):
+                row = rows.get(ident)
+                if row is None or row[4]:
+                    continue
+                job, state, unit, status, busy, cp, residual, attention = row
+                pending_archive.discard(ident)
+                if status != 'cancelled' or tab_archive_blocker(state, unit, residual):
+                    continue
+                try:
+                    archive_commit([(ident, state, status, manual_results.get(ident) or state.get('removal') or {})])
+                except Exception as exc:
+                    with contextlib.suppress(Exception):
+                        log_event('Archivage apr\u00e8s annulation refus\u00e9 : ' + str(exc))
             replacements = replacement_tabs(successors, rows)
+            replacements = {old: new for old, new in replacements.items()
+                            if old not in manually_closed or not tab_archive_blocker(rows[old][1], rows[old][2], rows[old][6])}
             for old, new in replacements.items():
                 if manual_ejecting and manual_ejecting_for == old:
                     continue
                 hidden_tabs.add(old)
                 target = rows[new]
-                show_new = tab_visible(target[4], target[3], initial=not initialized_tabs,
-                                       hidden=new in hidden_tabs, attention=target[7])
+                explicitly_hidden = new in manually_closed and not tab_archive_blocker(target[1], target[2], target[6])
+                show_new = not explicitly_hidden and tab_visible(target[4], target[3], initial=not initialized_tabs,
+                                        hidden=new in hidden_tabs, attention=target[7])
                 rebind_task_page(pages, old, new, show_new=show_new,
                                  remove_page=lambda page: notebook.remove_page(notebook.page_num(page)),
                                  new_estimator=progress_view.Estimate)
@@ -7167,7 +7455,11 @@ def gui_main(abnormal, log_event):
             for job,s,u,status,busy,cp,residual,attention in rows.values():
                 if job.name in replacements and not (manual_ejecting and manual_ejecting_for == job.name):
                     continue
-                if busy or residual or s.get('cleanup_unmount_ok') is False:
+                if job.name in manually_closed and not tab_archive_blocker(s, u, residual):
+                    if job.name in pages:
+                        close_task_tab(job.name, s, status, manual_results.get(job.name) or s.get('removal') or {}, manual=True)
+                    continue
+                if busy or residual or s.get('cleanup_unmount_ok') is False or job.name in manually_closed:
                     hidden_tabs.discard(job.name)
                 if not tab_visible(busy, status, initial=not initialized_tabs, hidden=job.name in hidden_tabs, attention=attention):
                     hidden_tabs.add(job.name)
@@ -7192,6 +7484,7 @@ def gui_main(abnormal, log_event):
                     # connected remains available. A mount needing cleanup
                     # must not disappear, even if the device has gone away.
                     protected = (residual or s.get('cleanup_unmount_ok') is False or
+                                 (job.name in manually_closed and bool(tab_archive_blocker(s, u, residual))) or
                                  (data['restored'] and attention) or
                                  (status in ('interrupted','error') and bool(s.get('battery_stop')) and job.name not in successors))
                     data['absence_since'], due = tab_close_after_absence(busy, status, present, data['absence_since'], time.monotonic(), protected=protected)
@@ -7819,6 +8112,7 @@ def gui_main(abnormal, log_event):
     recover_button.connect('clicked', lambda *_: offer_recovery())
     file_diag_button.connect('clicked', offer_file_diagnostic)
     journal_button.connect('clicked', lambda *_: show_journal(selected_job()) if selected_job() else None)
+    archived_tabs_button.connect('clicked', show_archived_tabs)
     summary_button.connect('clicked', show_summary)
     notebook.connect('switch-page', lambda *_: GLib.idle_add(refresh_once))
     def refresh_once():
@@ -10106,6 +10400,69 @@ def self_test():
             self.assertNotIn('invoke',calls)
             self.assertIn('refresh',calls)
             self.assertIn('check_updates',calls)
+
+        def test_dev41_archive_all_terminal_clean(self):
+            for status in TERMINAL:
+                state={'status':status,'cleanup_unmount_ok':True,'resource_cleanup':{'status':'confirmed'}}
+                for unit in INACTIVE_UNITS:
+                    self.assertIsNone(tab_archive_blocker(state,unit,False))
+
+        def test_dev41_archive_refuses_busy_unknown_residual(self):
+            state={'status':'error','cleanup_unmount_ok':True,'resource_cleanup':{'status':'confirmed'}}
+            for unit in ('active','activating','deactivating','unknown','reloading'):
+                self.assertIsNotNone(tab_archive_blocker(state,unit,False))
+            self.assertIsNotNone(tab_archive_blocker(state,'inactive',True))
+            self.assertIsNotNone(tab_archive_blocker(dict(state,cleanup_unmount_ok=False),'inactive',False))
+            self.assertIsNotNone(tab_archive_blocker({'status':'error'},'inactive',False))
+
+        def test_dev41_archive_preflight_without_loop_is_not_false_cleanup(self):
+            state={'status':'error','cleanup_unmount_ok':True,'resource_cleanup':{
+                'status':'not_confirmed','mount_errors':[],'monitor_stopped':True,
+                'temporary':{'errors':[]},'loop':{'status':'not_tracked'}}}
+            self.assertIsNone(tab_archive_blocker(state,'failed',False))
+            for loop in ('remaining','unknown'):
+                state['resource_cleanup']['loop']['status']=loop
+                self.assertIsNotNone(tab_archive_blocker(state,'failed',False))
+            state['resource_cleanup']['loop']['status']='not_tracked'
+            state['resource_cleanup']['temporary']['errors']=['temp']
+            self.assertIsNotNone(tab_archive_blocker(state,'failed',False))
+            self.assertEqual(state['resource_cleanup']['status'],'not_confirmed')
+
+        def test_dev41_closed_ids_are_exact_and_validated(self):
+            one,two='a'*32,'b'*32
+            self.assertEqual(closed_tab_ids({'schema':1,'ids':[one,two]}),{one,two})
+            for malformed in ({}, {'schema':True,'ids':[]}, {'schema':1,'ids':[one,one]},
+                    {'schema':1,'ids':['../x']}, {'schema':1,'ids':[None]}):
+                with self.assertRaises(RuntimeError):
+                    closed_tab_ids(malformed)
+
+        def test_dev41_archive_store_roundtrip_and_corruption(self):
+            class TestGuard:
+                def open_file(self, path, flags):
+                    return os.open(path,flags)
+                def atomic_text(self,path,value):
+                    atomic_json(path,json.loads(value))
+            path=self.root/'closed-tabs.json'
+            guard=TestGuard()
+            self.assertEqual(read_closed_tabs(path,guard=guard),set())
+            one,two='a'*32,'b'*32
+            write_closed_tabs(path,{one,two},guard=guard)
+            self.assertEqual(read_closed_tabs(path,guard=guard),{one,two})
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode),0o600)
+            path.write_text('broken')
+            with self.assertRaises(ValueError):
+                read_closed_tabs(path,guard=guard)
+            self.assertEqual(path.read_text(),'broken')
+
+        def test_dev41_archive_store_failed_write_preserves_index(self):
+            class RefusingGuard:
+                def atomic_text(self,path,value):
+                    raise OSError('disk full')
+            path=self.root/'closed-tabs.json'
+            path.write_text('original')
+            with self.assertRaises(OSError):
+                write_closed_tabs(path,{'a'*32},guard=RefusingGuard())
+            self.assertEqual(path.read_text(),'original')
 
         def test_tab_completed_hidden_on_startup_but_active_and_recovery_visible(self):
             for status in ('success','error','cancelled','interrupted'):

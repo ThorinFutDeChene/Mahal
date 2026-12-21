@@ -1,6 +1,9 @@
-# Mahal 2.0.0-rc4-dev40 — Création d'urgence sans requalification préalable
+# Mahal 2.0.0-rc4-dev41 - Fermeture et archivage des tâches
 
-- DEV40 : parcours exceptionnel d'urgence sans les quatre mesures intégrales préalables de la DEV39, explicitement limité à une création de recette sur support suspect avec incidents de contenu ou de stabilité de lecture classifiés. Aucun résultat de qualification inventé. Refus maintenu pour historique partiel, identité ambiguë, perte de capacité, qualification négative, erreur d'écriture ou instabilité non classifiée.
-- Autorisation protégée et distincte de DEV39, liée à l'ensemble des incidents négatifs, l'identité, l'UID, l'instance USB, l'ISO et son SHA-256. Une seule consommation par ensemble d'incidents et identité ; nouveau port, nouvelle ISO ou reconnexion ne réinitialisent pas ce compteur. Expiration par tranche de 30 minutes et garde monotone après émission. Historique intégral conservé ; résultat marqué NON REQUALIFIÉ, risque accepté, RECETTE UNIQUEMENT. Aucune reprise en écriture ni réparation.
-- Commandes : `mahal --urgent-recipe-plan-json /dev/sdX ISO` (sans sudo, disque démonté) puis `pkexec /usr/bin/python3 -I -B /opt/mahal/mahal.py --urgent-recipe-create /dev/sdX ISO SHA256 JETON CREER-URGENCE-EFFACER-TOUT-RISQUE-ACCEPTE`. Confirmation explicite d'effacement total. Les contrôles de source, de cible, de capacité, de secteur, de synchronisation et de vérification finale SHA-256 ne sont pas supprimés. Le parcours ordinaire et la requalification DEV39 restent disponibles.
-- Recette physique obligatoire avant toute validation : tests automatisés, création sur support sacrifiable, vérification après copie et reconnexion, essai Windows hors production. Aucune garantie de fiabilité du support ni de compatibilité physique déduite des tests automatisés.
+- Croix individuelle sur chaque onglet de tâche, hors Nouvelle tâche.
+- Fermeture persistante par identifiant de tentative dans l'état utilisateur Mahal ; journaux, rapports, checkpoints et verdicts préservés.
+- Abandon confirmé des échecs et interruptions ; vérification fraîche de systemd et des montages. Un service actif ou inconnu, ou un nettoyage non confirmé, reste visible, sauf absence documentée de loop pour une tentative qui ne l'a pas atteint.
+- Nettoyage ciblé existant si nécessaire. Une annulation active n'est demandée qu'après confirmation distincte mentionnant le retrait sécurisé existant ; archivage uniquement après annulation propre et contrôles.
+- Menu contextuel : fermeture individuelle ou groupée, consultation des journaux, archives. Aucune annulation de groupe ni action destructive sur USB.
+- Les archives sont une préférence d'affichage, jamais une autorisation de reprise, d'écriture ou de requalification. Les alertes USB de DEV40 restent intactes.
+- Six tests unitaires ajoutés ; recette GTK sur Ubuntu et validation physique restent obligatoires.
