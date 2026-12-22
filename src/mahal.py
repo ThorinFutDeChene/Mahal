@@ -4120,6 +4120,25 @@ def recipe_write_boundary(job, config, disk, fingerprint):
     check()
 
 
+def probe_creation_image(job, config):
+    """Read-only probe using the immutable module shipped with this job."""
+    import importlib.util
+    module_path = job / 'hybrid_iso.py' if config.get('coordinated') else Path(__file__).with_name('hybrid_iso.py')
+    spec = importlib.util.spec_from_file_location('mahal_hybrid_iso', module_path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    fd = os.open(config['iso'], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    with os.fdopen(fd, 'rb') as stream:
+        st = os.fstat(stream.fileno())
+        if not stat.S_ISREG(st.st_mode) or [st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns] != config['iso_identity']:
+            fail('Source ISO modifiée avant détection.')
+        result = module.probe(stream)
+        after = os.fstat(stream.fileno())
+        if (after.st_size, after.st_mtime_ns, after.st_ctime_ns) != (st.st_size, st.st_mtime_ns, st.st_ctime_ns):
+            fail('Source ISO modifiée pendant détection.')
+        return result
+
+
 def perform(job, config, report, guard):
     require_job_storage(config,job)
     if config.get('file_diagnostic'):
@@ -4167,6 +4186,11 @@ def perform(job, config, report, guard):
     cp['iso_sha256'] = fingerprint
     metrics.metadata['iso_sha256'] = fingerprint
     checkpoint_save(job, cp, config['gid'])
+    if mode == 'create' and (job / 'hybrid_iso.py').is_file():
+        probe = probe_creation_image(job, config)
+        metrics.metadata['hybrid_iso_probe'] = probe
+        if probe['raw_candidate']:
+            fail('ISO hybride détectée : moteur RAW non encore activé ; aucune écriture USB.')
     metrics.switch('inventory')
     report.emit(1, 9, 'Empreinte ISO enregistrée ; montage en lecture seule.', force=True)
     if config.get('coordinated'):
@@ -5484,6 +5508,9 @@ def launch_locked(config, previous_checkpoint=None, *, recipe_request=None):
     os.chmod(job / 'io_monitor.py', 0o600)
     shutil.copyfile(Path(__file__).with_name('storage_guard.py'),job/'storage_guard.py')
     os.chmod(job/'storage_guard.py',0o600)
+    if config['mode'] == 'create' and not config.get('file_diagnostic'):
+        shutil.copyfile(Path(__file__).with_name('hybrid_iso.py'), job / 'hybrid_iso.py')
+        os.chmod(job / 'hybrid_iso.py', 0o600)
     if config.get('file_diagnostic'):
         shutil.copyfile(Path(__file__).with_name('file_diagnostic.py'), job / 'file_diagnostic.py')
         os.chmod(job / 'file_diagnostic.py', 0o600)
