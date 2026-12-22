@@ -9,7 +9,7 @@ except ImportError:
     import raw_integrity
 
 
-def transfer(source, target, expected, digest, check, emit, *, chunk=4*1024*1024):
+def transfer(source, target, expected, digest, check, emit, *, chunk=4*1024*1024, sync_window=64*1024*1024):
     """Use an already authorized exclusive O_DIRECT block descriptor.
 
     Caller must retain the existing deployment lock and authorization and
@@ -38,7 +38,15 @@ def transfer(source, target, expected, digest, check, emit, *, chunk=4*1024*1024
         h.update(data)
     if h.hexdigest() != digest:
         raise ValueError('Empreinte source divergente')
+    if sync_window <= 0:
+        raise ValueError("Fenetre de synchronisation invalide")
     attempted = False
+    written = synced = 0
+    def sync():
+        nonlocal synced
+        os.fsync(target)
+        synced = written
+        emit("sync", synced, size)
     try:
         with mmap.mmap(-1, chunk) as buf, memoryview(buf) as view:
             h = hashlib.sha256()
@@ -53,10 +61,13 @@ def transfer(source, target, expected, digest, check, emit, *, chunk=4*1024*1024
                 attempted = True
                 if os.pwritev(target, [view[:n]], offset) != n:
                     raise OSError('Ecriture incomplete')
-                emit('write', offset+n, size)
+                written = offset+n
+                emit('write', written, size)
+                if written - synced >= sync_window:
+                    sync()
             if h.hexdigest() != digest:
                 raise ValueError('Source divergente pendant copie')
-            os.fsync(target)
+            sync()
             guard()
             h = hashlib.sha256()
             for offset in range(0, size, chunk):
@@ -72,4 +83,5 @@ def transfer(source, target, expected, digest, check, emit, *, chunk=4*1024*1024
     finally:
         if attempted:
             os.fsync(target)
+    guard()
     return {'written_bytes': size, 'verified_bytes': size, 'sha256': digest, 'boot_certified': False}
