@@ -685,7 +685,7 @@ def self_test():
         def test_protected_export_checks_manifest_and_hash(self):
             # Use a fake protected store; never depend on root permissions in build.sh.
             engine=Mock(); engine.BASE=self.root; engine.load_reports.return_value.documents_root.return_value=self.root/'documents'
-            folder=self.root/'documents'/'Journaux';folder.mkdir(parents=True)
+            folder=self.root/'documents'/'Journaux';folder.mkdir(mode=0o700,parents=True)
             name=f'{self.op}_fsck.fat_{"b"*32}.log';data=b'raw\r\xff'
             record=dict(operation_id=self.op,tool='fsck.fat',file=name,location='protected',stored_bytes=len(data),sha256=hashlib.sha256(data).hexdigest(),complete=True)
             with patch.dict(globals(),read_regular=Mock(side_effect=[(json_bytes(record),len(json_bytes(record))),(data,len(data))])):
@@ -700,7 +700,7 @@ def self_test():
                 result=export_protected(engine,r,self.op);read_regular.assert_not_called()
             self.assertFalse(result['exported'])
         def test_engine_fsck_complete_and_oversize(self):
-            folder=self.root/'Journaux';folder.mkdir();op=Mock(root=self.root,name='operation')
+            folder=self.root/'Journaux';folder.mkdir(mode=0o700);op=Mock(root=self.root,name='operation')
             # Complete only with an exit code, stable source and no omitted bytes.
             for i,(fat,size,complete) in enumerate([(dict(status='clean',returncode=0),3,True),(dict(status='interrupted',returncode=None),3,False),(dict(status='anomaly',returncode=1),10,False)]):
                 op.name='operation'+str(i)
@@ -774,14 +774,14 @@ def self_test():
             a=self.capture();a.feed(b'abc');a.code=0;a.eof=True;a.finish()
             self.assertEqual(self.recovery()['already_present'],1);self.assertEqual(self.recovered(),[])
         def test_recover_protected_complete_and_matching_local(self):
-            source=self.root/'source';source.mkdir();a=Capture(source,self.op,'fsck.fat');a.record['location']='protected';a.feed(b'raw');a.code=1;a.eof=True;final=a.finish()
+            source=self.root/'source';source.mkdir(mode=0o700);a=Capture(source,self.op,'fsck.fat');a.record['location']='protected';a.feed(b'raw');a.code=1;a.eof=True;final=a.finish()
             result=self.recovery(source,'protected');self.assertEqual(result['recovered'],1,result)
             r=self.recovered()[0];self.assertTrue(r['complete']);self.assertEqual(r['returncode'],1);self.assertIsNone(r['qualification'])
             export_bytes(self.root,a.name,b'raw');export_bytes(self.root,a.name+'.json',json_bytes(final))
             self.assertEqual(self.recovery(source,'protected')['already_present'],1)
             self.assertEqual(self.recovery()['already_present'],1)
         def test_recover_conflicting_export_preserves_original(self):
-            source=self.root/'source';source.mkdir();a=Capture(source,self.op,'fsck.fat');a.record['location']='protected';a.feed(b'raw');a.code=0;a.eof=True;final=a.finish()
+            source=self.root/'source';source.mkdir(mode=0o700);a=Capture(source,self.op,'fsck.fat');a.record['location']='protected';a.feed(b'raw');a.code=0;a.eof=True;final=a.finish()
             export_bytes(self.root,a.name,b'wrong');export_bytes(self.root,a.name+'.json',json_bytes(final))
             self.assertEqual(self.recovery(source,'protected')['recovered'],1)
             self.assertEqual((self.root/a.name).read_bytes(),b'wrong');self.assertEqual((source/a.name).read_bytes(),b'raw')
