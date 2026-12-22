@@ -40,3 +40,19 @@ class TransferTests(unittest.TestCase):
                 with self.assertRaises(InterruptedError):
                     raw_iso.transfer(s.fileno(),t.fileno(),{},hashlib.sha256(data).hexdigest(),lambda:None,emit,chunk=512)
                 sync.assert_called_once_with(t.fileno())
+    def test_invalid_sync_interval_no_write(self):
+        with tempfile.TemporaryFile() as s, tempfile.TemporaryFile() as t:
+            data = b'a'*512
+            s.write(data); s.flush(); t.truncate(4096)
+            with patch.object(raw_iso.raw_integrity, 'geometry', return_value=(4096,512)):
+                with self.assertRaises(ValueError):
+                    raw_iso.transfer(s.fileno(),t.fileno(),{},hashlib.sha256(data).hexdigest(),lambda:None,lambda *a:None,chunk=512,sync_interval=0)
+            t.seek(0); self.assertEqual(t.read(),b'\0'*4096)
+    def test_timer_sync(self):
+        with tempfile.TemporaryFile() as s, tempfile.TemporaryFile() as t:
+            data = b'a'*1536
+            s.write(data); s.flush(); t.truncate(4096)
+            events = []
+            with patch.object(raw_iso.raw_integrity,'geometry',return_value=(4096,512)), patch.object(raw_iso.time,'monotonic',side_effect=range(100)):
+                raw_iso.transfer(s.fileno(),t.fileno(),{},hashlib.sha256(data).hexdigest(),lambda:None,lambda *a:events.append(a),chunk=512,sync_interval=1)
+            self.assertIn(('sync',512,1536),events)

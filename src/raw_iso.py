@@ -3,13 +3,14 @@ import hashlib
 import mmap
 import os
 import stat
+import time
 try:
     from . import raw_integrity
 except ImportError:
     import raw_integrity
 
 
-def transfer(source, target, expected, digest, check, emit, *, chunk=4*1024*1024, sync_window=64*1024*1024):
+def transfer(source, target, expected, digest, check, emit, *, chunk=4*1024*1024, sync_window=64*1024*1024, sync_interval=15.0):
     """Use an already authorized exclusive O_DIRECT block descriptor.
 
     Caller must retain the existing deployment lock and authorization and
@@ -38,13 +39,23 @@ def transfer(source, target, expected, digest, check, emit, *, chunk=4*1024*1024
         h.update(data)
     if h.hexdigest() != digest:
         raise ValueError('Empreinte source divergente')
-    if sync_window <= 0:
+    if sync_window <= 0 or not 0 < sync_interval <= 60:
         raise ValueError("Fenetre de synchronisation invalide")
+    window = sync_window
+    minimum = min(window, max(chunk, 8*1024*1024))
+    last_sync = time.monotonic()
     attempted = False
     written = synced = 0
     def sync():
-        nonlocal synced
+        nonlocal synced, window, last_sync
+        started = time.monotonic()
         os.fsync(target)
+        last_sync = time.monotonic()
+        elapsed = last_sync - started
+        if elapsed >= 2.0:
+            window = max(minimum, window // 2)
+        elif elapsed < 0.5:
+            window = min(sync_window, window * 2)
         synced = written
         emit("sync", synced, size)
     try:
@@ -63,7 +74,7 @@ def transfer(source, target, expected, digest, check, emit, *, chunk=4*1024*1024
                     raise OSError('Ecriture incomplete')
                 written = offset+n
                 emit('write', written, size)
-                if written - synced >= sync_window:
+                if written - synced >= window or time.monotonic() - last_sync >= sync_interval:
                     sync()
             if h.hexdigest() != digest:
                 raise ValueError('Source divergente pendant copie')
