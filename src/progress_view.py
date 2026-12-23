@@ -58,6 +58,11 @@ def phase_info(state, io, now):
 
 def progress_values(m, phase):
     meta, c = m.get('metadata') or {}, m.get('counts') or {}
+    if meta.get('creation_engine') == 'RAW':
+        if phase in ('copy', 'sync_final', 'sync_periodic'):
+            return ('Octets RAW écrits', number(c.get('written_bytes')), number(meta.get('logical_bytes')), None, None)
+        if phase == 'verify':
+            return ('Octets RAW relus', number(c.get('target_read_bytes')), number(meta.get('logical_bytes')), None, None)
     if phase in ('copy', 'sync_final', 'sync_periodic'):
         return ('Octets écrits', number(c.get('written_bytes')), number(meta.get('planned_bytes')),
                 number(c.get('copied_files')), number(meta.get('planned_files')))
@@ -129,7 +134,12 @@ class Estimate:
                 self.reset()
                 self.previous = point
         result['instant'] = self.instant
-        if self.valid >= 2 and self.smooth and done < total:
+        if (m.get('metadata',{}).get('creation_engine') == 'RAW' and
+                phase in ('copy','verify') and active >= 10 and done >= 16*2**20 and done < total):
+            # Include completed syncs in the cumulative copy rate. A slow
+            # key can sync too often to produce two fresh adjacent samples.
+            result['eta'] = (total-done) / result['average']
+        elif self.valid >= 2 and self.smooth and done < total:
             result['eta'] = (total-done) / self.smooth
         return result
 
@@ -141,7 +151,7 @@ def progress_text(data, labels, status):
     if data['values']:
         label, done, total, files, count = data['values']
         f = 'indisponible' if files is None or count is None else f'{int(files)}/{int(count)}'
-        text.append(f'{label} : {volume(done)} / {volume(total)} | Fichiers : {f}')
+        text.append(f'{label} : {volume(done)} / {volume(total)}' + ('' if label.startswith('Octets RAW') else f' | Fichiers : {f}'))
         if phase in ('copy', 'verify', 'resume_check') and status == 'running':
             text.append(f'Débit logique récent : {rate(data["instant"])} | Moyen hors pauses : {rate(data["average"])}')
             text.append('Reste de cette phase (hors pauses futures et phases suivantes) : ' + duration(data['eta']))

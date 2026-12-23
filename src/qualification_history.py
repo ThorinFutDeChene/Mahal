@@ -135,7 +135,7 @@ def engine_observations(row, state):
         elif v in ('read_error','unavailable','inconclusive','interrupted'):
             observation(row, 'stability', 'warning', 'Diagnostic ciblé non concluant : ' + str(v))
     else:
-        row['scope'] = 'fichiers attendus de l’ISO'
+        row['scope'] = ('octets de l’image ISO sur le disque (RAW)' if state.get('raw_verification') or state.get('raw_creation') else 'fichiers attendus de l’ISO')
         row['expected_bytes'] = first(integer(audit.get('expected_bytes')), integer(obj(obj(state.get('metrics')).get('metadata')).get('logical_bytes')))
         row['tested_bytes'] = integer(counts.get('verified_bytes'))
         integrity = txt(state.get('integrity')) or ''
@@ -1079,7 +1079,28 @@ def show_selection_warning(parent, reports, support, action, jobs_root):
     message=Gtk.MessageDialog(transient_for=parent,modal=True,message_type=Gtk.MessageType.ERROR if blocked else Gtk.MessageType.WARNING,
                               buttons=Gtk.ButtonsType.OK if blocked else Gtk.ButtonsType.OK_CANCEL,
                               text='Déploiement refusé — historique USB' if blocked else 'Attention — historique USB')
-    message.format_secondary_text(text)
+    summary = ('Le déploiement normal est refusé pour ce support.' if blocked else
+               'Le support présente un historique à consulter. Le contrôle sélectionné reste autorisé.')
+    if any(a['level']=='severe' for _,a in answers):
+        summary += '\nSupport suspect : ne pas utiliser pour un déploiement.'
+    if any(a['partial'] or a['ambiguous'] for _,a in answers):
+        summary += '\nHistorique partiel ou ambigu : prudence.'
+    if blocked and action == 'create':
+        summary += '\nUne recette exceptionnelle distincte peut être proposée par Qualification, si éligible.'
+    if not blocked and action in ('benchmark','raw'):
+        summary += '\nQualification uniquement ; sauvegarde et confirmation habituelles obligatoires.'
+    summary += '\nUne annulation volontaire n’est pas à elle seule une panne matérielle. Un contrôle conforme ne supprime pas les incidents antérieurs.'
+    message.format_secondary_text(summary)
+    expander = Gtk.Expander(label='Détails des deux historiques (archives et registre protégé)')
+    scroll = Gtk.ScrolledWindow()
+    scroll.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
+    scroll.set_min_content_width(480)
+    scroll.set_min_content_height(220)
+    detail = Gtk.TextView(editable=False, cursor_visible=False, wrap_mode=Gtk.WrapMode.WORD_CHAR)
+    detail.get_buffer().set_text(text)
+    scroll.add(detail); expander.add(scroll)
+    message.get_message_area().pack_start(expander, False, False, 6)
+    expander.show_all()
     message.set_default_response(Gtk.ResponseType.OK if blocked else Gtk.ResponseType.CANCEL)
     try:
         response=message.run()

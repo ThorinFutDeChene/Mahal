@@ -151,6 +151,122 @@ def already_used(root, decision, *, urgent=False):
     return True
 
 
+# Legacy DEV42 worker pair: the RAW core executed fsync in finally after
+# every attempted write. An fsync failure replaced Cancelled with an error.
+# Only this exact protected snapshot may substitute for explicit exit_sync.
+LEGACY_RAW_CANCEL = {
+    'worker.py': '093607b42d8f1c57a39acf08a225c8922dd20c2a709a48b4a969c0d883c980c2',
+    'raw_iso.py': '706930d62972a1aea432174efdba51ee95007ffb8f036af3d664785beff654dc',
+}
+
+
+def protected_bytes(root, folder, name, limit):
+    # All ancestors below the root are immutable by the requesting user.
+    flags=os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC
+    rfd=os.open(root,flags)
+    try:
+        dfd=os.open(folder,flags,dir_fd=rfd)
+        try:
+            for fd in (rfd,dfd):
+                st=os.fstat(fd)
+                require(st.st_uid==0 and not st.st_mode & 0o022,'Dossier de recette non protégé.')
+            fd=os.open(name,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK|os.O_CLOEXEC,dir_fd=dfd)
+            with os.fdopen(fd,'rb') as f:
+                st=os.fstat(f.fileno())
+                require(stat.S_ISREG(st.st_mode) and st.st_uid==0 and st.st_nlink==1 and
+                        not st.st_mode & 0o022 and 0<st.st_size<=limit,'Preuve de recette non protégée.')
+                raw=f.read(limit+1)
+                after=os.fstat(f.fileno())
+                require(len(raw)==st.st_size and (st.st_size,st.st_mtime_ns,st.st_ctime_ns)==
+                        (after.st_size,after.st_mtime_ns,after.st_ctime_ns),'Preuve de recette modifiée.')
+                return raw
+        finally:
+            os.close(dfd)
+    finally:
+        os.close(rfd)
+
+
+def protected_record(h,root,folder,name,limit):
+    import json
+    def invalid_constant(value):
+        raise ValueError('Constante JSON non finie.')
+    value=json.loads(protected_bytes(root,folder,name,limit),object_pairs_hook=h.unique_archive_fields,
+                     parse_constant=invalid_constant)
+    require(isinstance(value,dict),'Preuve de recette invalide.')
+    return value
+
+
+def retry_evidence(p,receipt,state,rows,uid):
+    """Pure policy: one child receipt, same instance, no new adverse evidence."""
+    key=receipt_key(p);sel=p['selection'];task=receipt.get('task_id')
+    require(isinstance(task,str) and len(task)==32 and all(c in '0123456789abcdef' for c in task),'Tâche précédente invalide.')
+    require(receipt.get('schema')==1 and receipt.get('type')==URGENT_TYPE and receipt.get('authorization_id')==key and
+            receipt.get('uid')==uid and receipt.get('prior_qualification') is False and not receipt.get('retry_of') and
+            receipt.get('covered_incident_ids')==p['covered_incident_ids'] and
+            all(receipt.get(k)==sel[k] for k in ('disk','identity','machine','boot_id','port')),
+            'Recette précédente non liée à cette instance ou historique modifié.')
+    ref=state.get('recipe_reference') or {}; raw=state.get('raw_creation') or {}
+    cancel=state.get('cancellation') or {}; cleanup=state.get('resource_cleanup') or {}
+    require(state.get('unit')=='thorinux-cle-usb-v2-'+task+'.service' and state.get('mode')=='create' and
+            state.get('status')=='cancelled' and state.get('recipe_only') is True and
+            state.get('recipe_without_requalification') is True and state.get('cleanup_unmount_ok') is True and
+            ref.get('task_id')==task and ref.get('authorization_id')==key and ref.get('type')==URGENT_TYPE and
+            ref.get('covered_incident_ids')==p['covered_incident_ids'] and
+            raw.get('status')=='incomplete' and raw.get('sha256')==receipt.get('iso_sha256') and
+            raw.get('bytes')==receipt['iso_identity'][2] and cancel.get('clean') is True and
+            not any(state.get(k) for k in ('usb_incident','prior_read_alert','read_alert','pending_hash_alert','hash_incidents','battery_stop')),
+            'Annulation RAW propre non démontrée ; contrôle du support requis.')
+    require(cleanup.get('mount_errors')==[] and cleanup.get('monitor_stopped') is True and
+            (cleanup.get('temporary') or {}).get('errors')==[], 'Nettoyage précédent non confirmé.')
+    legacy=(raw.get('exit_sync') is None and cancel.get('sync_status')=='not_needed' and
+            cleanup.get('status')=='not_confirmed' and (cleanup.get('loop') or {}).get('status')=='not_tracked')
+    require(legacy or (raw.get('exit_sync')=='confirmed' and cancel.get('sync_status')=='confirmed' and
+                       cleanup.get('status')=='confirmed'), 'Synchronisation finale RAW non confirmée.')
+    previous=[r for r in rows if r.get('id')==task]
+    require(len(previous)==1 and previous[0].get('provenance')=='journal système protégé' and
+            previous[0].get('status')=='cancelled' and previous[0].get('identity')==sel['identity'] and
+            previous[0].get('updated')==state.get('updated') and not previous[0].get('alert_codes') and
+            not any(o.get('outcome')=='negative' for o in previous[0]['observations']), 'Historique de l’annulation non confirmé.')
+    finished=previous[0]['updated']
+    require(type(finished) in (float,int) and finished>0,'Date de fin non confirmée.')
+    # Do not let a new observation (including an incomplete qualification)
+    # silently authorize another write on the same negative incident set.
+    require(all(r.get('id')==task or (type(r.get('updated') or r.get('date')) in (int,float) and
+                (r.get('updated') or r.get('date'))<=finished) for r in rows),
+            'Nouvelle observation depuis l’annulation ; réévaluation requise.')
+    return legacy
+
+
+def retry_plan(engine,rq,h,root,p,history,uid):
+    """Preview is unprivileged; root repeats everything and checks legacy code."""
+    parent=receipt_key(p)
+    child=rq.load_decision().hash_value(rq,dict(purpose='mahal-urgent-raw-cancel-retry-v1',parent=parent))[:32]
+    if already_used(root,child,urgent=True):
+        p.update(candidate=False,status='retry_already_used');return p
+    receipt=protected_record(h,root,URGENT_FOLDER,parent+'.json',32768)
+    task=receipt.get('task_id')
+    require(isinstance(task,str) and len(task)==32 and all(c in '0123456789abcdef' for c in task),'Tâche précédente invalide.')
+    require(engine.unit_state('thorinux-cle-usb-v2-'+task+'.service') in engine.INACTIVE_UNITS,'Service précédent encore actif ou indéterminé.')
+    state=protected_record(h,root,task,'state.json',h.MAX_REPORT)
+    rows=rq.load_derogation().exact_records(h,history,p['selection']['identity'])
+    legacy=retry_evidence(p,receipt,state,rows,uid)
+    if os.geteuid()==0:
+        # The preview cannot read the root-only snapshots. Never authorize a
+        # legacy retry unless both exact immutable snapshots are confirmed.
+        require(protected_record(h,root,task,'config.json',h.MAX_REPORT).get('recipe_authorization')==receipt,
+                'Configuration précédente différente du reçu.')
+        protected_bytes(root,task,'recipe-write-started',1024)
+        require(not any(engine.mount_entries(root/task/name) for name in ('iso','usb')),'Montages résiduels.')
+        if legacy:
+            for name,digest in LEGACY_RAW_CANCEL.items():
+                require(hashlib.sha256(protected_bytes(root,task,name,2*1024*1024)).hexdigest()==digest,
+                        'Ancien moteur RAW non attesté ; synchronisation non démontrée.')
+    p.update(authorization_id=child,retry_of=parent,retry_task=task,
+             retry_legacy=legacy,retry_source={k:receipt[k] for k in ('iso','iso_identity','iso_sha256')},
+             warning=p['warning']+' Nouvelle tentative unique après annulation ; ancien reçu consommé.')
+    return p
+
+
 def boundary(engine,rq,h,selected,user,uid):
     rq.check_selection(engine,h,selected,user)
     power=engine.power_snapshot()
@@ -194,6 +310,8 @@ def confirmation(rq,uid,p,src):
     keys=('selection','decision_id','decision_sha256','chain_ids','covered_incident_ids','expires_at')
     if urgent:
         keys+=('authorization_id','history_sha256','prior_qualification')
+        if p.get('retry_of'):
+            keys+=('retry_of','retry_task','retry_legacy','retry_source')
     binding={k:p[k] for k in keys}
     return hashlib.sha256(rq.canonical(dict(purpose=URGENT_TYPE if urgent else TYPE,uid=uid,binding=binding,source=src))).hexdigest()
 
@@ -202,12 +320,23 @@ def snapshot(engine,rq,device,uid,iso_name=None,expected_hash=None,*,urgent=Fals
     h=engine.load_qualification_history(); user=engine.pwd.getpwuid(uid).pw_name
     selected=rq.selection(engine,h,device,user); root=engine.user_dir(uid)
     evaluate=urgent_policy if urgent else policy
-    p=evaluate(rq,h,h.protected_history(root),selected,uid,time.time())
-    if not p['candidate']:
-        return p
+    def current():
+        history=h.protected_history(root)
+        result=evaluate(rq,h,history,selected,uid,time.time())
+        if result['candidate'] and already_used(root,receipt_key(result),urgent=urgent):
+            if urgent:
+                try:
+                    return retry_plan(engine,rq,h,root,result,history,uid)
+                except (OSError,ValueError,RuntimeError,KeyError,TypeError,AttributeError) as exc:
+                    result.update(status='retry_review_required',candidate=False,reason=str(exc)[:300])
+            else:
+                result.update(status='review_already_used',candidate=False)
+        return result
+    p=dict(candidate=False,status='boundary_or_source_unconfirmed')
     try:
-        if already_used(root,receipt_key(p),urgent=urgent):
-            p.update(status='review_already_used',candidate=False); return p
+        p=current()
+        if not p['candidate']:
+            return p
         boundary(engine,rq,h,selected,user,uid)
         disk=engine.current_disk(selected['disk'],user)
         engine.creation_partition_args(disk)
@@ -215,7 +344,9 @@ def snapshot(engine,rq,device,uid,iso_name=None,expected_hash=None,*,urgent=Fals
             p['status']='ready_for_iso';return p
         src=source(engine,disk,iso_name,expected_hash)
         require(rq.selection(engine,h,device,user)==selected,'Sélection modifiée.')
-        fresh=evaluate(rq,h,h.protected_history(root),selected,uid,time.time())
+        fresh=current()
+        if fresh.get('retry_of'):
+            require(src==fresh['retry_source'],'La nouvelle tentative doit utiliser exactement la même ISO.')
         require(fresh['candidate'] and receipt_key(fresh)==receipt_key(p) and
                 fresh['decision_sha256']==p['decision_sha256'] and
                 fresh.get('history_sha256')==p.get('history_sha256') and
@@ -268,6 +399,8 @@ def authorize(engine,rq,config,disk,task,request):
                  expires_boot_ns=ns+int((expiry-now)*10**9),**src)
     if urgent:
         receipt.update(authorization_id=p['authorization_id'],history_sha256=p['history_sha256'],prior_qualification=False)
+        if p.get('retry_of'):
+            receipt.update(retry_of=p['retry_of'],retry_task=p['retry_task'])
     require(len(rq.canonical(receipt))<=32768,'Reçu trop volumineux.')
     # A launch failure consumes the one-shot receipt conservatively.
     engine.atomic_json(path,receipt,0o640,config['gid'])

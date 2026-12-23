@@ -184,6 +184,29 @@ def associated_events(text, names, port):
             for line in text.splitlines() if match.search(line)][-100:]
 
 
+def connection_scopes(events, usb):
+    """Keep every event; a matching enumeration only bounds a time window.
+
+    /dev names may have been reused. Even within the current connection window
+    association by a block name or port is not proof of hardware causality.
+    """
+    port = (usb or {}).get('port')
+    number = (usb or {}).get('device_number')
+    start = None
+    if port and number and str(number).isdigit():
+        pattern = re.compile(r'\busb\s+'+re.escape(port)+r':\s+new\s+.*?USB device number (\d+)\b',re.I)
+        disconnect = re.compile(r'\busb\s+'+re.escape(port)+r':\s+USB disconnect, device number (\d+)\b',re.I)
+        for index,event in enumerate(events):
+            found = pattern.search(event['message'])
+            gone = disconnect.search(event['message'])
+            if found:
+                start = index if int(found.group(1)) == int(number) else None
+            elif gone and int(gone.group(1)) == int(number):
+                start = None
+    return [dict(event, connection_scope=('unknown' if start is None else 'earlier' if i < start else 'current_window'))
+            for i,event in enumerate(events)]
+
+
 def kernel_events(disk, usb):
     try:
         result = run(['journalctl', '-k', '-b', '--no-pager', '-n', '1000', '-o', 'short-iso'], timeout=8)
@@ -196,8 +219,8 @@ def kernel_events(disk, usb):
     events = associated_events(text, [n.get('kname') for n in walk(disk)], usb.get('port') if usb else None)
     return {'status': 'partial' if result.stderr.strip() else 'sample',
             'detail': ('Echantillon : 1000 derniers messages noyau du demarrage courant ; '
-                       'association indicative par nom de disque et port. Absence de message != absence de panne. '
-                       + result.stderr.strip()).strip(), 'events': events}
+                       'association indicative par nom de disque et port ; fenêtre de connexion actuelle si son énumération est retrouvée. Les événements antérieurs ne sont pas attribués à la clé actuelle. Absence de message != absence de panne. '
+                       + result.stderr.strip()).strip(), 'events': connection_scopes(events,usb)}
 
 
 def diagnostic(expected):
@@ -250,6 +273,7 @@ def render(report):
              f'Table de partitions : {val(report.get("partition_table"))}', '',
              'LIAISON USB', f'VID:PID : {val(u.get("vendor_id"))}:{val(u.get("product_id"))}',
              f'Port / topologie : {val(u.get("port"))}', f'Bus : {val(u.get("bus"))}',
+             f'Numero de connexion USB : {val(u.get("device_number"))} | diskseq : {val(i.get("diskseq"))}',
              f'Controleur : {val(u.get("controller"))}', f'Pilote : {val(u.get("controller_driver"))}',
              f'Version USB du descripteur : {val(u.get("usb_descriptor_version"))}',
              f'Vitesse negociee : {val(s.get("mbps"))} Mbit/s - {val(s.get("label"))}',
@@ -275,7 +299,10 @@ def render(report):
         lines.append(f'{k} : {val(v)}')
     lines += ['', 'JOURNAL NOYAU (indicatif)', report['kernel']['detail']]
     for event in report['kernel']['events']:
-        lines.append(('! ' if event['possible_error'] else '  ') + event['message'])
+        scope = {'earlier':'historique antérieur — attribution non confirmée',
+                 'current_window':'fenêtre actuelle — association indicative',
+                 'unknown':'instance non déterminée'}.get(event.get('connection_scope'),'instance non déterminée')
+        lines.append(('! ' if event['possible_error'] else '  ') + '['+scope+'] '+event['message'])
     if not report['kernel']['events']:
         lines += ['Aucun evenement associe dans les messages accessibles.']
     lines += ['', 'LIMITES'] + report['limitations']

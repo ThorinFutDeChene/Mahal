@@ -31,7 +31,7 @@ KEYS=tuple(dict.fromkeys(k for _,_,keys,_,_ in METRICS for k in keys))
 INDEX={k:i for i,k in enumerate(KEYS)}
 COLORS=((.10,.35,.72),(.82,.34,.06))
 PHASES={'prepare':'Préparation','copy':'Copie','verify':'Vérification','resume_check':'Reprise',
-        'sync_final':'Sync finale','sync_periodic':'Sync périodique','fat_check':'FSCK',
+        'raw_preflight':'Source RAW','sync_final':'Sync finale','sync_periodic':'Sync périodique','fat_check':'FSCK',
         'eject':'Éjection','repair':'Réparation','finished':'Fin','unknown':'Inconnue'}
 Point=namedtuple('Point','elapsed phase paused interval values gap warning')
 Series=namedtuple('Series','points markers partial issues digest size tail')

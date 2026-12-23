@@ -114,6 +114,16 @@ def volume_mount(node, user):
     return path
 
 
+def raw_iso_volume(disk):
+    # ISO9660 is a selector hint, not proof of a complete image or bootability.
+    return any(n.get('fstype') == 'iso9660' for n in walk(disk))
+
+
+def raw_verify_selection(config):
+    return (config.get('mode') == 'verify' and
+            (config.get('selected_volume') or {}).get('type') == 'disk')
+
+
 def volume_for_mode(disk, node, user, mode):
     if mode not in ('create', 'resume', 'verify', 'benchmark'):
         fail('Mode de sélection invalide.')
@@ -121,8 +131,14 @@ def volume_for_mode(disk, node, user, mode):
         fail('Volume en lecture seule ou capacité inconnue.')
     if node.get('type') not in ('disk', 'part'):
         fail('Type de volume non pris en charge.')
+    if mode == 'verify' and node is disk and raw_iso_volume(disk):
+        if not re.fullmatch(r'/dev/sd[a-z]+', disk['path']):
+            fail('Vérification RAW : disque USB entier compatible requis.')
+        return None
     if node['type'] == 'disk' and disk.get('children'):
         fail('Sélectionnez une partition du disque.')
+    if mode == 'verify' and raw_iso_volume(disk):
+        fail('Image hybride : sélectionner le disque entier pour la vérification RAW.')
     if mode in ('resume', 'verify'):
         p = partition(disk, node['path'])
         if p.get('fstype') != 'vfat' or not p.get('uuid') or not p.get('partuuid'):
@@ -158,14 +174,15 @@ def usb_volume_choices(user, mode, available=None, reserved=()):
             except (RuntimeError, OSError, ValueError, KeyError):
                 pass
             continue
-        nodes = [n for n in walk(disk) if n.get('type') == 'part'] or [disk]
+        nodes = ([disk] if mode == 'verify' and raw_iso_volume(disk) else
+                 [n for n in walk(disk) if n.get('type') == 'part'] or [disk])
         for node in nodes:
             try:
                 path = volume_for_mode(disk, node, user, mode)
             except (RuntimeError, OSError, ValueError, KeyError):
                 continue
             result.append(dict(disk=expected, volume=volume_identity(node), mount=path,
-                               mounts=mounts(node)))
+                               mounts=[m for n in walk(disk) for m in mounts(n)] if mode=='verify' and node is disk else mounts(node)))
     return result
 
 
@@ -317,7 +334,7 @@ def volume_label(src, files, iso):
     return label or fallback
 
 
-VERSION = '2.0.0-rc4-dev41'
+VERSION = '2.0.0-rc4-dev42'
 # Keep the original root-owned job store and global lock for RC1/RC2 compatibility.
 # Changing it would hide earlier checkpoints and permit concurrent legacy workers.
 BASE = Path('/var/lib/thorinux-cle-usb-v2')
@@ -1126,7 +1143,7 @@ class SyncAudit:
     failed synchronization or change its result. No target-device writes.
     """
     SCOPES = {'fdatasync':'file', 'syncfs':'filesystem',
-              'block_flush':'block-device', 'unspecified':'unspecified'}
+              'block_flush':'block-device', 'raw_fsync':'block-device', 'unspecified':'unspecified'}
     BLOCK_KEYS = ('read_sectors','write_sectors','read_ops','write_ops',
                   'read_ms','write_ms','busy_ms','queue_ms')
 
@@ -1144,6 +1161,7 @@ class SyncAudit:
         self.telemetry_errors = 0
         self.overhead_seconds = 0.0
         self.last_fs_accepted = 0
+        self.last_raw_accepted = 0
         self.write_phase_seconds = {}
         self.by_method = {}
         self.by_reason = {}
@@ -1242,6 +1260,8 @@ class SyncAudit:
                  at=self.wall(), accepted_session_bytes=written,
                  accepted_since_fs_sync_bytes=max(0,written-self.last_fs_accepted),
                  details=dict(details), before=self.context())
+        if method == 'raw_fsync':
+            e['accepted_since_raw_sync_bytes'] = max(0,written-self.last_raw_accepted)
         self.append(e)
         self.overhead_seconds += max(0.0,self.clock()-t)
         return e
@@ -1258,6 +1278,8 @@ class SyncAudit:
         self.finished += 1
         if invoked and error is None and entry['method']=='syncfs':
             self.last_fs_accepted = entry['accepted_session_bytes']
+        if invoked and error is None and entry['method']=='raw_fsync':
+            self.last_raw_accepted = entry['accepted_session_bytes']
         if invoked and entry['method']!='block_flush':
             phase=entry['phase']
             self.write_phase_seconds[phase]=self.write_phase_seconds.get(phase,0.0)+duration
@@ -1275,6 +1297,8 @@ class SyncAudit:
             for limit in (1,10,60):
                 row['over_'+str(limit)+'s']+=int(duration>=limit)
         self.last={k:e[k] for k in ('sequence','method','reason','phase','seconds','result','accepted_since_fs_sync_bytes')}
+        if entry['method'] == 'raw_fsync':
+            self.last['accepted_since_raw_sync_bytes'] = entry['accepted_since_raw_sync_bytes']
         self.append(e)
         self.overhead_seconds+=max(0.0,self.clock()-t)
 
@@ -1285,6 +1309,7 @@ class SyncAudit:
                     context_errors=self.telemetry_errors,overhead_seconds=self.overhead_seconds,
                     journal_complete_so_far=self.path is not None and not self.errors and self.records==2*self.finished and self.sequence==self.finished,
                     last_fs_sync_accepted_bytes=self.last_fs_accepted,
+                    last_raw_sync_accepted_bytes=self.last_raw_accepted,
                     write_phase_seconds=dict(self.write_phase_seconds),
                     by_method={k:dict(v) for k,v in self.by_method.items()},
                     by_reason={k:dict(v) for k,v in self.by_reason.items()},last=self.last)
@@ -1297,7 +1322,7 @@ class SessionMetrics:
     writes count accepted bytes, not physical flash activity.
     """
     PHASES = {'preparation': 'Précontrôles', 'iso_hash': 'Empreinte ISO',
-              'inventory': 'Montage / inventaire ISO', 'winpe': 'Contrôle WinPE',
+              'raw_preflight': 'Contrôle de la source RAW', 'inventory': 'Montage / inventaire ISO', 'winpe': 'Contrôle WinPE',
               'unmount_initial': 'Démontage initial', 'partition': 'Partitionnement MBR',
               'format': 'Formatage FAT32', 'mount': 'Contrôles / montage FAT32',
               'fat_check': 'Contrôle structurel FAT32 sans écriture',
@@ -1599,7 +1624,7 @@ def task_summary(state):
              'Débit logique de copie, synchronisations incluses : ' + speed(m['copy_logical_bytes_per_second']),
              'Débit logique de vérification (volume conforme compté une seule fois) : ' + speed(m['verified_logical_bytes_per_second']),
              'Ces débits applicatifs ne sont pas des débits physiques USB.',
-             '', 'Intégrité : ' + val(state.get('integrity')), 'Démontage final : ' + ('Confirmé' if state.get('unmounted') else 'Non confirmé'),
+             '', 'Intégrité : ' + val(state.get('integrity')), 'Démontage final : ' + ('Sans objet (RAW sans montage créé)' if meta.get('creation_engine') == 'RAW' and state.get('cleanup_unmount_ok') is True else 'Confirmé' if state.get('unmounted') else 'Non confirmé'),
              'Nettoyage des montages du service : ' + ('Aucune erreur signalée' if state.get('cleanup_unmount_ok') is True else 'Erreur' if state.get('cleanup_unmount_ok') is False else 'Non confirmé'),
              'Éjection : ' + val((state.get('removal') or {}).get('status')),
              'Méthode : ' + val(state.get('verification_method')), 'Démarrage UEFI / Secure Boot : à tester sur la cible.',
@@ -1701,12 +1726,20 @@ def task_summary(state):
                   'Trace complète au dernier état : ' + ('Oui' if trace.get('journal_complete_so_far') else 'Non / non confirmée'),
                   'Erreurs de journal : ' + str(trace.get('journal_errors',0)) + ' ; ' + val(trace.get('last_journal_error')),
                   'Erreurs de collecte : ' + str(trace.get('context_errors',0)),
-                  'Octets acceptés depuis la dernière synchronisation de volume : ' + volume(max(0,c['written_bytes']-trace.get('last_fs_sync_accepted_bytes',0))),
+                  ('Octets acceptés depuis la dernière synchronisation RAW : ' + volume(max(0,c['written_bytes']-trace.get('last_raw_sync_accepted_bytes',0))) if meta.get('creation_engine') == 'RAW' else
+                   'Octets acceptés depuis la dernière synchronisation de volume : ' + volume(max(0,c['written_bytes']-trace.get('last_fs_sync_accepted_bytes',0)))),
                   'Les octets acceptés et les compteurs bloc ne certifient pas la persistance dans la mémoire flash.']
         for title, table in (('Par méthode',trace.get('by_method') or {}),('Par déclencheur',trace.get('by_reason') or {})):
             lines.append(title + ' :')
             for name, row in sorted(table.items()):
                 lines.append(f"  {name} : {row['calls']} appels, {row['failures']} échecs, {row['refusals']} refus avant appel ; cumul {duration(row['seconds'])} ; moyenne {duration(row['seconds']/max(1,row['calls']))} ; max {duration(row['max_seconds'])} ; >=10 s : {row['over_10s']}")
+    if meta.get('creation_engine') == 'RAW':
+        lines += ['', 'MOTEUR RAW — MESURES CIBLÉES',
+                  'Image attendue : ' + volume(meta.get('logical_bytes')),
+                  'Octets écrits / relus / confirmés SHA-256 : ' + volume(c['written_bytes']) + ' / ' + volume(c['target_read_bytes']) + ' / ' + volume(c['verified_bytes']),
+                  'Les temps de contrôle incluent les éventuelles pauses et leurs synchronisations ; les catégories ne sont pas toutes disjointes.']
+        for name,row in sorted((meta.get('raw_timing') or {}).items()):
+            lines.append(f"  {name} : {row['calls']} appels ; cumul {duration(row['seconds'])}")
     adaptive = (m.get('metadata') or {}).get('adaptive_sync')
     if isinstance(adaptive, dict):
         last = adaptive.get('last') or {}
@@ -1940,9 +1973,13 @@ class Reporter:
         event = (phase, status, message if force else None)
         if force or (self.last_log is None or self.last_log[:2] != event[:2]):
             line = f'{time.strftime("%Y-%m-%d %H:%M:%S")} [{status}] {journal_message if journal_message is not None else message}'
-            fd = os.open(self.job / 'operations.log', os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o640)
+            fd = os.open(self.job / 'operations.log', os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, 0o640)
             with os.fdopen(fd, 'a', encoding='utf-8') as f:
+                st = os.fstat(f.fileno())
+                if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid() or st.st_nlink != 1 or st.st_mode & 0o022:
+                    fail('Journal de tâche non sûr.')
                 os.fchown(f.fileno(), 0, self.gid)
+                os.fchmod(f.fileno(), 0o640)  # independent of pkexec caller umask
                 f.write(line + '\n')
                 f.flush()
                 os.fsync(f.fileno())
@@ -3896,11 +3933,13 @@ def clean_atomic_temps(job, *, monitor_stopped=True, owner=0):
     return {'removed':removed, 'errors':errors}
 
 
-def cleanup_result(job, mount_errors, monitor_stopped=True):
+def cleanup_result(job, mount_errors, monitor_stopped=True, *, raw=False):
     loop = check_loop_release(job)
+    if raw and not mount_errors and loop['status'] == 'not_tracked':
+        loop = {'status':'not_applicable_raw', 'message':'Aucun montage loop requis par le moteur RAW.'}
     temps = clean_atomic_temps(job, monitor_stopped=monitor_stopped)
     confirmed = not mount_errors and not temps['errors'] and monitor_stopped and loop['status'] in (
-        'released', 'released_by_reboot', 'shared')
+        'released', 'released_by_reboot', 'shared', 'not_applicable_raw')
     return {'status':'confirmed' if confirmed else 'not_confirmed', 'mount_errors':mount_errors,
             'loop':loop, 'temporary':temps, 'monitor_stopped':bool(monitor_stopped),
             'message':('Nettoyage des ressources de cette tâche confirmé.' if confirmed else
@@ -4139,6 +4178,197 @@ def probe_creation_image(job, config):
         return result
 
 
+def perform_raw_creation(job, config, report, guard, fingerprint):
+    """Use the existing systemd reservation and an exclusive kernel descriptor."""
+    import importlib.util
+    metrics = report.metrics
+    expected = config['disk']
+    disk, selected, user = ensure_selected(config)
+    if not config.get('coordinated') or not any(
+            r['id'] == job.name and r['uid'] == config['uid'] for r in registry_entries()):
+        fail('Réservation système RAW absente.')
+    source = os.open(config['iso'], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    try:
+        st = os.fstat(source)
+        if not stat.S_ISREG(st.st_mode) or [st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns] != config['iso_identity']:
+            fail('Source ISO modifiée.')
+        source_not_on_target(Path(config['iso']), disk)
+        if st.st_size > expected['size'] or st.st_size % 512:
+            fail('Capacité ou alignement RAW incompatible.')
+        raw = load_raw_integrity()
+        spec = importlib.util.spec_from_file_location('mahal_raw_iso', job / 'raw_iso.py')
+        module = importlib.util.module_from_spec(spec)
+        # Explicit dependency injection for isolated systemd Python (-I).
+        module.__dict__['raw_integrity'] = raw
+        spec.loader.exec_module(module)
+        metrics.metadata.update(creation_engine='RAW', logical_bytes=st.st_size, planned_bytes=st.st_size,
+                                filesystem='image hybride', partition_table='image ISO')
+        report.state['raw_creation'] = {'status':'running', 'sha256':fingerprint, 'bytes':st.st_size}
+        raw_timing = {}
+        metrics.metadata['raw_timing'] = raw_timing
+        def observe(kind, elapsed):
+            key = metrics.phase + ':' + kind
+            row = raw_timing.setdefault(key, {'calls':0,'seconds':0.0})
+            row['calls'] += 1
+            row['seconds'] += elapsed
+        report.state['verification_method'] = 'Relecture bloc O_DIRECT et SHA-256 de l’image entière après fsync ciblé ; cache interne non garanti.'
+        metrics.switch('raw_preflight')
+        report.emit(1, 40, 'ISO hybride : écriture RAW du disque entier.', force=True)
+        require_job_storage(config, job)
+        no_active_swap(disk)
+        unmount_user_volumes(disk)
+        selected_before_write = volume_identity(selected)
+        destructive_boundary(expected, user, selected_before_write)
+        guard.cancel(force_power=True)
+        fd = raw.open_target(sys.modules[__name__], expected, user)
+        try:
+            def stage(kind, done, total):
+                if kind == 'preflight':
+                    report.emit(1, 40 + 59*done/max(total,1),
+                                'Contrôle SHA-256 de la source RAW : ' + gib(done) + ' / ' + gib(total))
+                elif kind == 'copy':
+                    metrics.switch('copy')
+                    report.state['bars'][0] = 100
+                    report.emit(2, 0, 'Écriture RAW du disque entier.', force=True)
+                elif kind == 'verify':
+                    metrics.switch('verify')
+                    report.state['bars'][1] = 100
+                    report.state['creation_status'] = 'terminée'
+                    report.state['integrity'] = 'vérification incomplète'
+                    report.emit(3, 0, 'Relecture SHA-256 RAW du support.', force=True)
+            def sync_target(reason, **details):
+                final = reason == 'raw_final'
+                before = metrics.sync_seconds
+                metrics.final_sync_active = final
+                if reason == 'raw_exit':
+                    report.state['raw_creation']['exit_sync'] = 'pending'
+                try:
+                    phase = report.state.get('phase', 1)
+                    if reason != 'raw_exit':
+                        percent = report.state.get('percent', 0)
+                        if phase == 2:
+                            percent = 100*metrics.counts['written_bytes']/max(st.st_size,1)
+                        elif phase == 3:
+                            percent = min(99,100*metrics.counts['target_read_bytes']/max(st.st_size,1))
+                        report.emit(phase, percent,
+                                    ('Synchronisation finale RAW' if final else 'Synchronisation RAW') +
+                                    ' en cours — ne retirez pas la clé.', force=True)
+                    with metrics.sync('raw_fsync', reason, **details):
+                        os.fsync(fd)
+                except BaseException:
+                    if final:
+                        metrics.final_sync_success = False
+                    if reason == 'raw_exit':
+                        report.state['raw_creation']['exit_sync'] = 'failed'
+                    raise
+                else:
+                    if final:
+                        metrics.final_sync_success = True
+                    if reason == 'raw_exit':
+                        report.state['raw_creation']['exit_sync'] = 'confirmed'
+                finally:
+                    if final:
+                        metrics.final_sync_seconds = max(0.0, metrics.sync_seconds-before)
+                    metrics.final_sync_active = False
+                return max(0.0, metrics.sync_seconds-before)
+            def check():
+                guard.check(flush=lambda: sync_target('raw_pause'))
+                raw.check_target(sys.modules[__name__], expected, user)
+                require_job_storage(config, job)
+            def emit(kind, done, total):
+                if kind == 'write':
+                    metrics.counts['written_bytes'] = done
+                elif kind == 'verify':
+                    metrics.counts['target_read_bytes'] = done
+                phase = 3 if kind == 'verify' else 2
+                report.emit(phase, min(99, 100*done/max(total,1)) if kind == 'verify' else 100*done/max(total,1),
+                            {'write':'Écriture RAW', 'sync':'Synchronisation RAW terminée', 'verify':'Vérification SHA-256 RAW'}[kind]
+                            + ' : ' + gib(done) + ' / ' + gib(total), force=kind=='sync')
+            def authorize_recipe():
+                require_job_storage(config, job)
+                guard.cancel(force_power=True)
+                fresh = destructive_boundary(expected, user, selected_before_write)
+                raw.check_target(sys.modules[__name__], expected, user)
+                recipe_write_boundary(job, config, fresh, fingerprint)
+                destructive_boundary(expected, user, selected_before_write)
+                guard.cancel(force_power=True)
+                report.emit(1, 99, 'RECETTE UNIQUEMENT — autorisation consommée ; historique conservé.', force=True)
+            report.emit(1, 40, 'Contrôle de la source avant écriture RAW.', force=True)
+            result = module.transfer(source, fd, expected, fingerprint, check, emit,
+                                     before_write=authorize_recipe if config.get('recipe_authorization') is not None else None,
+                                     stage=stage, sync_target=sync_target, observe=observe)
+        finally:
+            os.close(fd)
+        metrics.counts['verified_bytes'] = result['verified_bytes']
+        report.state['raw_creation'].update(result, status='verified')
+        report.state['integrity'] = 'verified'
+        report.emit(3, 100, 'Image RAW identique à la source ; démarrage à tester.', force=True)
+    finally:
+        os.close(source)
+
+
+def perform_raw_verification(job, config, report, guard, fingerprint):
+    """Independent image-prefix verification: no mount, write or flush to USB."""
+    import importlib.util
+    metrics = report.metrics
+    expected = config['disk']
+    disk, selected, user = ensure_selected(config)
+    if not raw_verify_selection(config) or selected is not disk or not config.get('coordinated') or not any(
+            r['id'] == job.name and r['uid'] == config['uid'] for r in registry_entries()):
+        fail('Sélection ou réservation RAW en lecture seule absente.')
+    size = config['iso_identity'][2]
+    require_job_storage(config, job)
+    raw = load_raw_integrity()
+    spec = importlib.util.spec_from_file_location('mahal_raw_iso', job / 'raw_iso.py')
+    module = importlib.util.module_from_spec(spec)
+    module.__dict__['raw_integrity'] = raw
+    spec.loader.exec_module(module)
+    metrics.metadata.update(creation_engine='RAW', logical_bytes=size, filesystem='image hybride', partition_table='image ISO')
+    report.state['raw_verification'] = dict(status='running', sha256=fingerprint, bytes=size)
+    report.state['verification_method'] = ('Lecture du disque entier O_RDONLY | O_EXCL | O_DIRECT, limitée à la taille de l’ISO ; '
+                                           'SHA-256 comparé à la source. Aucun montage ni écriture. Cache interne non garanti.')
+    report.state['integrity'] = 'vérification incomplète'
+    metrics.switch('raw_preflight')
+    report.emit(1, 90, 'Contrôles RAW en lecture seule ; support démonté requis.', force=True)
+    guard.check(force=True)
+    raw.check_target(sys.modules[__name__], expected, user)
+    fd = os.open(expected['path'], os.O_RDONLY | os.O_EXCL | os.O_DIRECT | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        def check():
+            guard.check()
+            raw.check_target(sys.modules[__name__], expected, user)
+            require_job_storage(config, job)
+            if source_identity(Path(config['iso'])) != config['iso_identity']:
+                fail('Source ISO modifiée pendant la vérification.')
+        def emit(done, total):
+            metrics.counts['target_read_bytes'] = done
+            report.emit(3, min(99, 100*done/max(total,1)), 'Lecture RAW : '+gib(done)+' / '+gib(total))
+        check()
+        report.state['bars'][0] = 100
+        # No copy phase: the GUI labels this bar as not applicable.
+        metrics.switch('verify')
+        report.emit(3, 0, 'Vérification SHA-256 RAW, sans écriture.', force=True)
+        try:
+            actual = module.readonly_digest(fd, expected, size, check, emit)
+        except module.RawReadError as exc:
+            report.state['read_alert'] = dict(classification='target_raw_read_error', error_side='target',
+                                              message=str(exc), timestamp=time.time())
+            report.state['write_inhibited'] = True
+            raise
+        check()
+        report.state['raw_verification']['target_sha256'] = actual
+        if actual != fingerprint:
+            report.state['raw_verification']['status'] = 'mismatch'
+            report.state['integrity'] = 'échec — empreinte RAW différente de l’ISO'
+            fail('Empreinte SHA-256 RAW différente de l’ISO ; aucune écriture effectuée.')
+        metrics.counts['verified_bytes'] = size
+        report.state['raw_verification']['status'] = 'verified'
+        report.state['integrity'] = 'verified'
+        report.emit(3, 100, 'Image RAW identique à l’ISO ; démarrage non testé.', force=True)
+    finally:
+        os.close(fd)
+
+
 def perform(job, config, report, guard):
     require_job_storage(config,job)
     if config.get('file_diagnostic'):
@@ -4186,11 +4416,17 @@ def perform(job, config, report, guard):
     cp['iso_sha256'] = fingerprint
     metrics.metadata['iso_sha256'] = fingerprint
     checkpoint_save(job, cp, config['gid'])
+    if raw_verify_selection(config):
+        probe = probe_creation_image(job, config)
+        metrics.metadata['hybrid_iso_probe'] = probe
+        if not probe['raw_candidate']:
+            fail('La vérification RAW exige une ISO hybride reconnue ; aucune écriture.')
+        return perform_raw_verification(job, config, report, guard, fingerprint)
     if mode == 'create' and (job / 'hybrid_iso.py').is_file():
         probe = probe_creation_image(job, config)
         metrics.metadata['hybrid_iso_probe'] = probe
         if probe['raw_candidate']:
-            fail('ISO hybride détectée : moteur RAW non encore activé ; aucune écriture USB.')
+            return perform_raw_creation(job, config, report, guard, fingerprint)
     metrics.switch('inventory')
     report.emit(1, 9, 'Empreinte ISO enregistrée ; montage en lecture seule.', force=True)
     if config.get('coordinated'):
@@ -4798,6 +5034,8 @@ def service_worker(job):
                     cancellation.update(sync_status='failed', sync_message='Échec : ' + sync_error)
                 finally:
                     cancellation['sync_seconds'] = max(0.0, time.monotonic() - started)
+            elif report.state.get('raw_creation', {}).get('exit_sync') == 'confirmed':
+                cancellation.update(sync_status='confirmed', sync_message='Synchronisation finale RAW sur le descripteur exclusif réussie ; retrait automatique non autorisé.')
             else:
                 cancellation.update(sync_status='not_needed', sync_message='Pas de montage en écriture de Mahal à synchroniser explicitement ; démontage normal requis.' + (' UDisks2 requis avant retrait.' if user_cancelled else ''))
             report.emit(phase, percent, cancellation['sync_message'], force=True, removal={'status': 'running'})
@@ -4815,7 +5053,8 @@ def service_worker(job):
                 status = 'interrupted'
                 message += ' Finalisation interrompue par un signal externe.'
             if cancellation['clean']:
-                message = 'Annulation propre terminée ; éventuels fichiers partiels et point de reprise conservés. Création non validée.'
+                message = ('Vérification annulée ; aucune écriture RAW effectuée.' if raw_verify_selection(config) else
+                           'Annulation propre terminée ; éventuels fichiers partiels et point de reprise conservés. Création non validée.')
         if battery_stop is not None:
             battery_stop['clean'] = not errors and sync_error is None and not stop_requested
             battery_stop['finished_at'] = time.time()
@@ -4829,7 +5068,8 @@ def service_worker(job):
         # Success (including a late cancel marker after all checks), explicit
         # capacity refusal, or clean voluntary cancellation. Generic failures,
         # sync failures and external interruptions must not route to PowerOff.
-        clean_cancel = user_cancelled and status == 'cancelled'
+        clean_cancel = (user_cancelled and status == 'cancelled' and not report.state.get('raw_creation')
+                        and not raw_verify_selection(config))
         capacity_eject = capacity_failure is not None and not (job / 'cancel').exists()
         if config.get('file_diagnostic') and battery_stop is None:
             removal['message'] = 'Diagnostic ciblé : aucune éjection automatique. Utilise le bouton d’éjection sécurisée avant retrait.'
@@ -4838,7 +5078,7 @@ def service_worker(job):
             if report.metrics:
                 report.metrics.switch('eject')
             def announce(text):
-                phase, percent = (report.state.get('phase', 1), report.state.get('percent', 0)) if capacity_failure or clean_cancel else (3, 99)
+                phase, percent = (report.state.get('phase', 1), report.state.get('percent', 0)) if capacity_failure or clean_cancel else (3, 100 if any(report.state.get(k, {}).get('status') == 'verified' for k in ('raw_creation','raw_verification')) else 99)
                 report.emit(phase, percent, text, force=True, removal={'status': 'running'})
             try:
                 if clean_cancel:
@@ -4857,6 +5097,17 @@ def service_worker(job):
                     removal = eject_disk(config['disk'], pwd.getpwuid(config['uid']).pw_name, progress=announce)
             except Exception as exc:
                 removal = {'status': 'not_confirmed', 'message': str(exc)}
+        if report.state.get('raw_creation'):
+            if status != 'success':
+                report.state['raw_creation']['status'] = 'incomplete'
+                message = 'Création RAW non validée ; aucune reprise partielle RAW, recommencer intégralement. ' + message
+            else:
+                message = 'Image RAW vérifiée par SHA-256 ; démarrage à tester.'
+        if report.state.get('raw_verification'):
+            if status == 'success':
+                message = 'Image RAW vérifiée par SHA-256 ; aucune écriture ; démarrage à tester.'
+            elif report.state['raw_verification']['status'] == 'running':
+                report.state['raw_verification']['status'] = 'incomplete'
         report.state['removal'] = removal
         if config.get('recipe_authorization'):
             report.state['write_inhibited'] = True
@@ -4865,7 +5116,7 @@ def service_worker(job):
         try:
             monitor_stopped = report.stop_monitor()
             collect_usb_kernel_evidence(report)
-            cleanup = cleanup_result(job, errors, monitor_stopped)
+            cleanup = cleanup_result(job, errors, monitor_stopped, raw=True) if report.state.get('raw_creation') or raw_verify_selection(config) else cleanup_result(job, errors, monitor_stopped)
             report.state['resource_cleanup'] = cleanup
             message += ' | ' + cleanup['message']
             report.finish(status, message)
@@ -5508,9 +5759,10 @@ def launch_locked(config, previous_checkpoint=None, *, recipe_request=None):
     os.chmod(job / 'io_monitor.py', 0o600)
     shutil.copyfile(Path(__file__).with_name('storage_guard.py'),job/'storage_guard.py')
     os.chmod(job/'storage_guard.py',0o600)
-    if config['mode'] == 'create' and not config.get('file_diagnostic'):
-        shutil.copyfile(Path(__file__).with_name('hybrid_iso.py'), job / 'hybrid_iso.py')
-        os.chmod(job / 'hybrid_iso.py', 0o600)
+    if (config['mode'] == 'create' or raw_verify_selection(config)) and not config.get('file_diagnostic'):
+        for name in ('hybrid_iso.py', 'raw_iso.py', 'raw_integrity.py'):
+            shutil.copyfile(Path(__file__).with_name(name), job / name)
+            os.chmod(job / name, 0o600)
     if config.get('file_diagnostic'):
         shutil.copyfile(Path(__file__).with_name('file_diagnostic.py'), job / 'file_diagnostic.py')
         os.chmod(job / 'file_diagnostic.py', 0o600)
@@ -6281,48 +6533,59 @@ def gui_main(abnormal, log_event):
     user = pwd.getpwuid(uid).pw_name
     window = Gtk.Window(title=f'Mahal — USB Forge & Diagnostics {VERSION}')
     window.set_icon_name('mahal')
-    window.set_default_size(1030, 660)
-    window.set_border_width(18)
-    box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+    window.set_default_size(980, 620)
+    window.set_border_width(14)
+    box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
     window.add(box)
-    heading = Gtk.Label(label='Mahal — Clé Windows / SCCM — MBR / FAT32 LBA / UEFI', xalign=0)
+    heading = Gtk.Label(label='Mahal — Création USB et diagnostics', xalign=0)
     heading.get_style_context().add_class('title')
     box.pack_start(heading, False, False, 0)
-    mem = Gtk.Label(xalign=0)
-    box.pack_start(mem, False, False, 0)
+    status_line = Gtk.Label(xalign=0, wrap=True)
+    box.pack_start(status_line, False, False, 0)
+    mem = Gtk.Label(xalign=0, wrap=True, selectable=True)
+
+    def action_menu(parent, title, widgets):
+        # Reuse the original Gtk.Button instances: refresh() and all action
+        # handlers still operate on exactly the same controls.
+        trigger = Gtk.MenuButton(label=title)
+        panel = Gtk.Popover.new(trigger)
+        content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        content.set_border_width(12)
+        for widget in widgets:
+            content.pack_start(widget, False, False, 0)
+            if isinstance(widget, Gtk.Button):
+                widget.connect('clicked', lambda _button: panel.popdown())
+        panel.add(content)
+        trigger.set_popover(panel)
+        content.show_all()
+        parent.pack_start(trigger, False, False, 0)
+        return trigger
+
     action_box = Gtk.Box(spacing=8)
     box.pack_start(action_box, False, False, 0)
     buttons = {}
-    for mode, title in [('create', 'Créer (effacer)'), ('resume', 'Reprendre'), ('verify', 'Vérifier')]:
+    for mode, title in [('create', 'Créer une clé USB (effacer)'), ('resume', 'Reprendre'), ('verify', 'Vérifier')]:
         b = Gtk.Button(label=title)
         action_box.pack_start(b, True, True, 0)
         buttons[mode] = b
+    buttons['create'].get_style_context().add_class('suggested-action')
+    navigation = Gtk.Box(spacing=8)
+    box.pack_start(navigation, False, False, 0)
     diagnostics_button = Gtk.Button(label='Diagnostic USB')
-    action_box.pack_start(diagnostics_button, True, True, 0)
     file_diag_button = Gtk.Button(label='Diagnostiquer un fichier')
-    action_box.pack_start(file_diag_button, True, True, 0)
-    recovery_box = Gtk.Box(spacing=8)
     ports_button = Gtk.Button(label='Tester les ports USB')
-    recovery_box.pack_start(ports_button, True, True, 0)
+    action_menu(navigation, 'Diagnostics', (diagnostics_button, ports_button, file_diag_button))
     benchmark_button = Gtk.Button(label='Benchmark USB / Intégrité F3')
-    recovery_box.pack_start(benchmark_button, True, True, 0)
+    recipe_button = Gtk.Button(label='Création exceptionnelle — recette uniquement (effacer)')
     raw_button = Gtk.Button(label='Capacité / disque entier (effacer)')
-    recovery_box.pack_start(raw_button, True, True, 0)
     reread_button = Gtk.Button(label='Relire après reconnexion')
-    recovery_box.pack_start(reread_button, True, True, 0)
-    f3_clean_button=Gtk.Button(label='Nettoyer F3')
-    recovery_box.pack_start(f3_clean_button,True,True,0)
-    box.pack_start(recovery_box, False, False, 0)
-    prep_row = Gtk.Box(spacing=8)
+    f3_clean_button = Gtk.Button(label='Nettoyer F3')
     prep_button = Gtk.Button(label='Préparer un volume de test (effacer)')
     prep_button.set_tooltip_text('GPT / FAT32 ou exFAT ; efface tout le disque USB sélectionné après confirmation.')
-    prep_row.pack_start(prep_button, False, False, 0)
-    prep_row.pack_start(Gtk.Label(label='Préparation distincte avant F3 — aucun test automatique', xalign=0), True, True, 0)
-    box.pack_start(prep_row, False, False, 0)
+    prep_note = Gtk.Label(label='Préparation distincte avant F3 — aucun test automatique', xalign=0, wrap=True)
+    action_menu(navigation, 'Qualification', (benchmark_button, raw_button, prep_button, prep_note, reread_button, f3_clean_button, recipe_button))
     recover_button = Gtk.Button(label='Reprendre cette tâche')
     journal_button = Gtk.Button(label='Consulter le journal')
-    recovery_box.pack_start(recover_button, True, True, 0)
-    recovery_box.pack_start(journal_button, True, True, 0)
     notebook = Gtk.Notebook()
     notebook.set_scrollable(True)
     box.pack_start(notebook, True, True, 0)
@@ -6345,12 +6608,17 @@ def gui_main(abnormal, log_event):
         page.set_border_width(10)
         tab = Gtk.Label(label=label)
         bars = []
-        for title in ('1. Préparation', '2. Copie / reprise', '3. Vérification SHA-256'):
-            page.pack_start(Gtk.Label(label=title, xalign=0), False, False, 0)
-            b = Gtk.ProgressBar(show_text=True)
-            b.set_text('0 %')
-            bars.append(b)
-            page.pack_start(b, False, False, 0)
+        if ident is not None:
+            for title in ('1. Préparation', '2. Copie / reprise', '3. Vérification SHA-256'):
+                page.pack_start(Gtk.Label(label=title, xalign=0), False, False, 0)
+                b = Gtk.ProgressBar(show_text=True)
+                b.set_text('0 %')
+                bars.append(b)
+                page.pack_start(b, False, False, 0)
+        else:
+            welcome = Gtk.Label(label='Que souhaitez-vous faire ?', xalign=0)
+            welcome.get_style_context().add_class('title')
+            page.pack_start(welcome, False, False, 8)
         capacity_label = Gtk.Label(xalign=0)
         capacity_label.set_line_wrap(True)
         capacity_label.set_selectable(True)
@@ -6410,7 +6678,7 @@ def gui_main(abnormal, log_event):
         pages[ident] = dict(page=page, tab=tab, bars=bars, info=info, removal=removal, capacity_label=capacity_label, estimator=progress_view.Estimate(), absence_since=None, restored=False)
         page.show_all()
         return pages[ident]
-    add_page(None, '+ Nouvelle tâche')
+    add_page(None, 'Accueil / nouvelle tâche')
     # This banner survives automatic tab closure; no popup interrupts another job.
     notice = Gtk.Label(xalign=0)
     notice.set_line_wrap(True)
@@ -6469,7 +6737,11 @@ def gui_main(abnormal, log_event):
     priority = Gtk.Button(label='Prioritaire')
     eject_button = Gtk.Button(label='Éjecter la clé USB')
     close = Gtk.Button(label='Fermer Mahal')
-    for b in (pause, cancel, clean, priority, eject_button, close):
+    for b in (pause, cancel):
+        b.set_no_show_all(True)
+        controls.pack_start(b, True, True, 0)
+    action_menu(controls, 'Actions de tâche', (recover_button, clean, priority, journal_button))
+    for b in (eject_button, close):
         controls.pack_start(b, True, True, 0)
     manual_results = {}
     manual_ejecting = False
@@ -6485,8 +6757,7 @@ def gui_main(abnormal, log_event):
     updater = load_updates()
     update_flow = updater.UpdateFlow()
     running_deb_version = updater.version_info('v' + VERSION)[0]
-    update_row = Gtk.Box(spacing=8)
-    box.pack_start(update_row, False, False, 0)
+    update_row = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
     update_row.pack_start(Gtk.Label(label='Canal :'), False, False, 0)
     channel = Gtk.ComboBoxText()
     channel.append('stable', 'STABLE')
@@ -6506,25 +6777,22 @@ def gui_main(abnormal, log_event):
     update_info.set_selectable(True)
     box.pack_start(update_info, False, False, 0)
     reports = load_reports()
-    reports_row = Gtk.Box(spacing=8)
     open_folder = Gtk.Button(label='Ouvrir le dossier Mahal')
     reports_info = Gtk.Label(label='Rapports et journaux : enregistrement automatique.', xalign=0)
     reports_info.set_line_wrap(True)
     reports_info.set_selectable(True)
-    reports_row.pack_start(open_folder, False, False, 0)
     summary_button = Gtk.Button(label='Bilan de la tâche')
     summary_button.set_sensitive(False)
-    reports_row.pack_start(summary_button, False, False, 0)
     comparison_button = Gtk.Button(label='Comparatif des performances')
-    reports_row.pack_start(comparison_button, False, False, 0)
     qualification_button = Gtk.Button(label='Historique USB')
     qualification_button.set_tooltip_text('Historique de qualification et incidents par support USB')
-    reports_row.pack_start(qualification_button, False, False, 0)
     archived_tabs_button = Gtk.Button(label='T\u00e2ches archiv\u00e9es')
     archived_tabs_button.set_tooltip_text('Consulter les journaux des onglets ferm\u00e9s volontairement')
-    reports_row.pack_start(archived_tabs_button, False, False, 0)
-    reports_row.pack_start(reports_info, True, True, 0)
-    box.pack_start(reports_row, False, False, 0)
+    action_menu(navigation, 'Historique et rapports', (summary_button, open_folder, comparison_button, qualification_button, archived_tabs_button))
+    settings_menu = action_menu(navigation, 'Réglages et système', (update_row, mem))
+    for b in (check_button, install_button):
+        b.connect('clicked', lambda _button: settings_menu.get_popover().popdown())
+    box.pack_start(reports_info, False, False, 0)
     storage_info = Gtk.Label(label='Stockage Mahal : inventaire non encore mesuré.', xalign=0)
     storage_info.set_line_wrap(True)
     storage_info.set_selectable(True)
@@ -6659,7 +6927,9 @@ def gui_main(abnormal, log_event):
         titles = {'create': 'Choisir la clé à créer', 'resume': 'Choisir le volume à reprendre',
                   'verify': 'Choisir le volume à vérifier', 'benchmark': 'Choisir le volume à tester',
                   'raw': 'Choisir le disque USB entier — TEST DESTRUCTIF (F3probe / intégral)',
-                  'prepare': 'Choisir le disque USB entier — PRÉPARATION DE TEST (EFFACER)'}
+                  'prepare': 'Choisir le disque USB entier — PRÉPARATION DE TEST (EFFACER)',
+                  'recipe': 'Choisir le disque USB — RECETTE EXCEPTIONNELLE (EFFACER)'}
+        selection_mode = 'raw' if mode == 'recipe' else mode
         d = Gtk.Dialog(title=titles[mode], transient_for=window, modal=True)
         d.set_default_size(850, 380)
         d.add_button('Annuler', Gtk.ResponseType.CANCEL)
@@ -6670,16 +6940,20 @@ def gui_main(abnormal, log_event):
         intro = Gtk.Label(xalign=0, wrap=True)
         if mode == 'create':
             intro.set_text('Choisissez un volume ou un disque USB non partitionné. La création effacera le DISQUE ENTIER après confirmation et contrôles.')
+        elif mode == 'recipe':
+            intro.set_text('Recette uniquement sur support suspect, sans réhabilitation ni déploiement. Démontez toutes les partitions dans Disques, sans éjecter. Effacement intégral soumis à autorisation unique.')
         elif mode == 'prepare':
             intro.set_text('Préparation destructive du disque entier. Démontez toutes les partitions dans Disques, sans éjecter. Sauvegardez toutes les données. Le formatage ne lance aucun test F3.')
         elif mode == 'raw':
             intro.set_text('Test destructif du disque entier. Démontez toutes les partitions dans Disques, sans éjecter la clé. Sauvegardez toutes les données. F3probe estime la capacité ; le test intégral écrit puis relit toute la capacité. Aucun formatage automatique.')
         elif mode == 'benchmark':
-            intro.set_text('Volumes USB montés en écriture et vérifiables uniquement. Si nécessaire, montez le volume dans Disques puis cliquez sur Actualiser.')
+            intro.set_text('Benchmark par fichiers / F3 : volume monté en écriture requis. ISO9660 est incompatible. Pour une image hybride, utilisez Vérifier (lecture RAW avec ISO de référence). Pour un test destructif, utilisez Qualification.')
+        elif mode == 'verify':
+            intro.set_text('Vérification sans écriture : disque entier ISO9660 (RAW) ou partition FAT32 Windows/SCCM. Démontez toutes les partitions de la clé RAW dans Disques, sans éjecter.')
         else:
             intro.set_text('Choisissez une partition FAT32 MBR/LBA ou GPT/EFI historique, montée ou non. Aucun formatage.')
         area.pack_start(intro, False, False, 8)
-        model = Gtk.ListStore(str, str, str, str, str, str)
+        model = Gtk.ListStore(str, str, str, str, str, str, bool)
         tree = Gtk.TreeView(model=model)
         for index, title in enumerate(('Support (modèle / série)', 'Périphérique', 'Capacité', 'Étiquette', 'Format', 'Montage')):
             column = Gtk.TreeViewColumn(title, Gtk.CellRendererText(), text=index)
@@ -6695,7 +6969,7 @@ def gui_main(abnormal, log_event):
         selection.set_mode(Gtk.SelectionMode.SINGLE)
         def changed(*_):
             _, it = selection.get_selected()
-            accept.set_sensitive(it is not None)
+            accept.set_sensitive(it is not None and model.get_value(it, 6))
         selection.connect('changed', changed)
         def populate():
             model.clear()
@@ -6708,16 +6982,31 @@ def gui_main(abnormal, log_event):
                 if not cp or not cp.get('disk'):
                     fail('Identité de la clé réservée indisponible.')
                 reserved.append(cp['disk'])
-            choices = usb_volume_choices(user, mode, reserved=reserved)
+            choices = usb_volume_choices(user, selection_mode, reserved=reserved)
             for row in choices:
                 expected, volume = row['disk'], row['volume']
                 model.append([f"{expected.get('model') or 'USB'} / {expected.get('serial') or 'série inconnue'}",
-                              f"{volume['path']} ({expected['path']})" if volume['type']=='part' else volume['path'],
+                              f"{volume['path']} ({expected['path']})" if volume['type']=='part' else volume['path'] + (' — RAW (disque entier)' if mode=='verify' else ''),
                               f"{gib(volume['size'])} / disque {gib(expected['size'])}",
                               volume.get('label') or '—', volume.get('fstype') or 'Non formaté',
-                              ', '.join(row['mounts']) if row['mounts'] else 'Non monté'])
-            notice.set_text(f'{len(choices)} volume(s) disponible(s).' if choices else
-                            'Aucun volume USB compatible disponible. Vérifiez le branchement, les réservations et le montage, puis actualisez.')
+                              ', '.join(row['mounts']) if row['mounts'] else 'Non monté', True])
+            count = len(choices)
+            if mode == 'benchmark':
+                available = {r['disk']['path'] for r in choices}
+                seen = usb_volume_choices(user, 'create', reserved=reserved)
+                for row in seen:
+                    expected, volume = row['disk'], row['volume']
+                    if expected['path'] in available:
+                        continue
+                    available.add(expected['path'])
+                    model.append([expected.get('model') or 'USB', expected['path'], gib(expected['size']),
+                                  volume.get('label') or '—', volume.get('fstype') or 'Non formaté',
+                                  'Incompatible : aucun volume RW admissible', False])
+                    choices.append(None)
+                notice.set_text(f'{count} volume(s) compatible(s). Les supports incompatibles sont affichés mais leur test est désactivé. ISO9660 : utiliser Vérifier.')
+            else:
+                notice.set_text(f'{count} volume(s) disponible(s).' if choices else
+                                'Aucun volume USB compatible disponible. Vérifiez le branchement, les réservations et le montage, puis actualisez.')
             return choices
         try:
             d.show_all()
@@ -6733,13 +7022,15 @@ def gui_main(abnormal, log_event):
                 if it is None:
                     continue
                 row = choices[model.get_path(it).get_indices()[0]]
+                if row is None:
+                    continue
                 # Preserve the identity of the *displayed* selection, not a
                 # replacement device occupying the same /dev path.
                 try:
-                    disk, _, _ = resolve_usb_volume(row['disk'], row['volume'], user, mode)
-                    if not load_qualification_history().show_selection_warning(d, reports, support_metadata(disk), 'raw' if mode=='prepare' else mode, user_dir(uid)):
+                    disk, _, _ = resolve_usb_volume(row['disk'], row['volume'], user, selection_mode)
+                    if not load_qualification_history().show_selection_warning(d, reports, support_metadata(disk), 'diagnostic' if mode=='recipe' else 'raw' if mode=='prepare' else mode, user_dir(uid)):
                         continue
-                    resolve_usb_volume(row['disk'], row['volume'], user, mode)
+                    resolve_usb_volume(row['disk'], row['volume'], user, selection_mode)
                 except (RuntimeError, OSError, ValueError, KeyError) as exc:
                     choices = populate()
                     notice.set_text(str(exc) + ' — sélectionnez de nouveau.')
@@ -6767,7 +7058,7 @@ def gui_main(abnormal, log_event):
         if launching:
             return
         launching = True
-        if args[0] in ('--launch', '--recover', '--diagnose-file'):
+        if args[0] in ('--launch', '--recover', '--diagnose-file', '--urgent-recipe-create'):
             try:
                 refresh()
                 reports.require_storage()
@@ -6793,7 +7084,7 @@ def gui_main(abnormal, log_event):
                                          str(Path(__file__).resolve()), *args],
                                         capture_output=True, text=True, errors='replace')
                 error = (result.stdout + result.stderr).strip() or f'Code {result.returncode}' if result.returncode else None
-                if not error and args[0] in ('--launch', '--recover', '--diagnose-file'):
+                if not error and args[0] in ('--launch', '--recover', '--diagnose-file', '--urgent-recipe-create'):
                     for line in result.stdout.splitlines():
                         try:
                             candidate = json.loads(line).get('job_id')
@@ -7024,7 +7315,11 @@ def gui_main(abnormal, log_event):
                 detail += '\nUtilise exclusivement la même ISO. Les fichiers absents ou incorrects seront copiés ; aucun formatage.'
                 title = 'Reprendre cette clé ?'
             else:
-                detail += '\nMontage en lecture seule ; aucun fichier ne sera modifié.'
+                if volume['type'] == 'disk':
+                    require_unmounted_target(disk)
+                    detail += '\nLecture RAW du disque entier, limitée à la taille de l’ISO. Aucune écriture ni montage. La copie est sans objet.'
+                else:
+                    detail += '\nMontage en lecture seule ; aucun fichier ne sera modifié.'
                 title = 'Vérifier cette clé ?'
             m = meminfo()
             if not m.get('SwapTotal'):
@@ -7040,6 +7335,119 @@ def gui_main(abnormal, log_event):
             refresh()
         if args is not None:
             invoke(args)
+
+    def urgent_plan(device, iso):
+        # Hash the ISO in an unprivileged process; cancellation never writes USB.
+        proc = subprocess.Popen(['/usr/bin/python3','-I','-B',str(Path(__file__).resolve()),
+                                 '--urgent-recipe-plan-json',device,str(iso)],
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors='replace')
+        d = Gtk.Dialog(title='Précontrôle de recette exceptionnelle', transient_for=window, modal=True)
+        d.add_button('Annuler', Gtk.ResponseType.CANCEL)
+        area = d.get_content_area(); area.set_border_width(12)
+        area.pack_start(Gtk.Label(label='Vérification de l’historique protégé et SHA-256 de l’ISO…', wrap=True),False,False,6)
+        spinner = Gtk.Spinner(); area.pack_start(spinner,False,False,6)
+        result = {'alive':True}
+        def done(out, err, rc):
+            if result['alive']:
+                result.update(out=out, err=err, rc=rc)
+                d.response(Gtk.ResponseType.OK)
+            return False
+        def work():
+            try:
+                out,err = proc.communicate()
+                GLib.idle_add(done,out,err,proc.returncode)
+            except Exception as exc:
+                GLib.idle_add(done,'',str(exc),1)
+        d.show_all(); spinner.start()
+        threading.Thread(target=work,daemon=True).start()
+        try:
+            if d.run() != Gtk.ResponseType.OK or 'rc' not in result:
+                return None
+            if result['rc']:
+                fail((result['err'] or result['out'])[:1000])
+            return json.loads(result['out'])
+        finally:
+            result['alive'] = False
+            if proc.poll() is None:
+                with contextlib.suppress(ProcessLookupError):
+                    proc.terminate()
+            d.destroy()
+
+    def start_urgent(*_):
+        nonlocal launching
+        refresh()
+        if update_flow.blocked or not update_idle or launching:
+            return
+        args = None
+        launching = True
+        refresh()
+        try:
+            choice = choose_usb_volume('recipe')
+            if not choice:
+                return
+            expected, volume = choice['disk'], choice['volume']
+            disk, _, _ = resolve_usb_volume(expected, volume, user, 'raw')
+            filename = chooser('ISO de la recette exceptionnelle',Gtk.FileChooserAction.OPEN,Path.home(),True)
+            if not filename:
+                return
+            iso = Path(filename).resolve(strict=True)
+            source_not_on_target(iso,disk)
+            reports.require_storage()
+            plan = urgent_plan(expected['path'],iso)
+            if plan is None:
+                return
+            src = plan.get('source') or {}
+            token = plan.get('confirmation_token')
+            phrase = load_requalification_recipe().URGENT_PHRASE
+            if (plan.get('status') != 'recipe_ready' or plan.get('candidate') is not True or
+                    plan.get('recipe_only') is not True or plan.get('deployment_authorization') is not False or
+                    plan.get('confirmation_phrase') != phrase or
+                    (plan.get('selection') or {}).get('disk') != expected or
+                    src.get('iso') != str(iso) or src.get('iso_identity') != source_identity(iso) or
+                    not re.fullmatch(r'[0-9a-f]{64}', str(src.get('iso_sha256') or '')) or
+                    not re.fullmatch(r'[0-9a-f]{64}', str(token or '')) or
+                    plan.get('expires_at',0) <= time.time()):
+                reasons = {'review_already_used':'Autorisation déjà consommée.',
+                           'retry_already_used':'La nouvelle tentative unique a déjà été utilisée.',
+                           'retry_review_required':'Nouvelle tentative refusée : annulation propre ou historique non confirmé. Qualification du support nécessaire.'}
+                fail(reasons.get(plan.get('status'), 'Recette exceptionnelle refusée : '+str(plan.get('status'))) +
+                     ('\n'+str(plan['reason']) if plan.get('reason') else ''))
+            d = Gtk.Dialog(title='EFFACER LE DISQUE — RECETTE UNIQUEMENT',transient_for=window,modal=True)
+            d.add_button('Annuler',Gtk.ResponseType.CANCEL)
+            accept = d.add_button('Confirmer la recette',Gtk.ResponseType.OK)
+            accept.set_sensitive(False); d.set_default_response(Gtk.ResponseType.CANCEL)
+            area = d.get_content_area(); area.set_border_width(12)
+            text = (f"{expected['path']} — {expected.get('model') or 'USB'} — {gib(expected['size'])}\n"
+                    f"Série : {expected.get('serial')}\nISO : {iso.name}\n\n"
+                    "Effacement intégral. Support suspect non requalifié ; aucun déploiement client. "
+                    "Risque de corruption ou de perte. Historique intégralement conservé.\n\n"
+                    "Saisissez exactement :\n"+phrase)
+            if plan.get('retry_of'):
+                text = ('Nouvelle tentative unique après annulation volontaire. Ancien reçu conservé.\n'
+                        'Le superviseur vérifiera les preuves protégées avant toute autorisation.\n\n') + text
+            area.pack_start(Gtk.Label(label=text, xalign=0, wrap=True, selectable=True),False,False,8)
+            entry = Gtk.Entry(); area.pack_start(entry,False,False,8)
+            entry.connect('changed',lambda e:accept.set_sensitive(e.get_text()==phrase))
+            d.show_all()
+            try:
+                confirmed = d.run()==Gtk.ResponseType.OK and entry.get_text()==phrase
+            finally:
+                d.destroy()
+            if not confirmed:
+                return
+            resolve_usb_volume(expected,volume,user,'raw')
+            if source_identity(iso)!=src['iso_identity'] or plan['expires_at']<=time.time():
+                fail('Source modifiée ou plan expiré ; recommencez le précontrôle.')
+            args = ['--urgent-recipe-create',expected['path'],str(iso),src['iso_sha256'],token,phrase]
+        except Exception as exc:
+            dialog('Recette exceptionnelle indisponible',str(exc),Gtk.MessageType.ERROR)
+        finally:
+            launching = False
+            refresh()
+        if args is not None:
+            invoke(args)
+
+    recipe_button.connect('clicked',start_urgent)
 
     def show_journal(job):
         d = Gtk.Dialog(title='Journal de la tâche', transient_for=window, modal=True)
@@ -7546,7 +7954,13 @@ def gui_main(abnormal, log_event):
                     metrics = s['metrics']; c = metrics['counts']
                     def short_rate(value):
                         return 'n/a' if value is None else f'{value/1e6:.2f} Mo/s'
-                    text += (f"\nBilan : {metrics['elapsed_seconds']:.1f} s ; {c['copied_files']} copiés, "
+                    if metrics.get('metadata',{}).get('creation_engine') == 'RAW':
+                        text += (f"\nBilan RAW : {gib(c['written_bytes'])} écrits ; {gib(c['target_read_bytes'])} relus ; "
+                                 f"{gib(c['verified_bytes'])} conformes après SHA-256.\n"
+                                 f"Copie : {short_rate(metrics['copy_logical_bytes_per_second'])} ; "
+                                 f"vérification logique : {short_rate(metrics['verified_logical_bytes_per_second'])}.")
+                    else:
+                        text += (f"\nBilan : {metrics['elapsed_seconds']:.1f} s ; {c['copied_files']} copiés, "
                              f"{c['retained_files']} conservés, {c['verified_files']} vérifiés.\n"
                              f"Copie : {short_rate(metrics['copy_logical_bytes_per_second'])} ; "
                              f"vérification logique : {short_rate(metrics['verified_logical_bytes_per_second'])}.")
@@ -7558,8 +7972,9 @@ def gui_main(abnormal, log_event):
                 text += '\n' + progress_view.progress_text(detail, SessionMetrics.PHASES, status)
                 if busy:
                     text += '\n' + (load_io_monitor().short_text(io) if io and not io.get('finished') and progress_view.fresh(io.get('updated'), time.time()) else 'E/S bloc : mesure indisponible.')
-                for b,value in zip(data['bars'],s['bars']):
-                    b.set_fraction(value/100); b.set_text(f'{value} %')
+                for index,(b,value) in enumerate(zip(data['bars'],s['bars'])):
+                    b.set_fraction(value/100)
+                    b.set_text('Sans objet — lecture seule' if index == 1 and s.get('mode') == 'verify' else f'{value} %')
                 data['info'].set_text(f'{s["iso"]} — {s["disk"]}\nÉtat : {status} / service {u}\n{text}\nJournal : {job / "operations.log"}')
                 warning = capacity_problem_text(s)
                 if s.get('battery_stop'):
@@ -7591,11 +8006,15 @@ def gui_main(abnormal, log_event):
                          f'PSI mémoire some/full avg10 : {some_text} / {psi_text} | I/O full avg10 : {io_text}{memory_note}\n'
                          f'Tâches actives : {task_count}/{MAX_PARALLEL}\n'
                          + power_text(power) + (' — protection batterie active, branche le secteur.' if low_power else '\n'+power_warning(power) if power_warning(power) else ''))
+            status_line.set_text(f'Tâches actives : {task_count}/{MAX_PARALLEL}  |  RAM disponible : {gib(m.get("MemAvailable", 0))}  |  '
+                                 + power_text(power) + memory_note
+                                 + (' — protection batterie active, branche le secteur.' if low_power else '\n'+power_warning(power) if power_warning(power) else ''))
             can_start = not low_power and task_count < MAX_PARALLEL and all_known and own_tasks and (not live or parallel_memory_ok(m, psi))
         except Exception as exc:
             error = str(exc)
             global_busy = True
             task_count = MAX_PARALLEL
+            status_line.set_text('État des tâches indisponible : '+error)
             pages[None]['info'].set_text('État des tâches indisponible : '+error)
         try:
             current = selected_id()
@@ -7606,7 +8025,11 @@ def gui_main(abnormal, log_event):
                 pages[current]['info'].set_text('État indisponible : '+error)
                 pages[current]['removal'].set_text(UNSAFE_REMOVE)
             if not error:
-                pages[None]['info'].set_text('Choisis Créer, Reprendre ou Vérifier pour une autre clé. Maximum : deux services simultanés. Les commandes de suivi ciblent uniquement l’onglet sélectionné.')
+                pages[None]['info'].set_text('Créer : prépare une clé bootable à partir d’une ISO Windows, SCCM ou Linux hybride (effacement intégral).\n\n'
+                                             'Reprendre : continue une création compatible sans formatage.\n\n'
+                                             'Vérifier : contrôle une clé en lecture seule.\n\n'
+                                             'Les diagnostics, qualifications et rapports sont dans les menus ci-dessus. '
+                                             'Deux tâches simultanées au maximum ; les actions de tâche concernent uniquement l’onglet sélectionné.')
                 removal = manual_results.get(None)
                 pages[None]['removal'].set_text('Retrait sécurisé en cours.' if manual_ejecting and manual_ejecting_for is None else removal_label({'removal':removal},'success',False) if removal else '')
             ready = not update_flow.blocked and not error
@@ -7615,6 +8038,8 @@ def gui_main(abnormal, log_event):
             finalizing = bool(has_job and ((s.get('removal') or {}).get('status') in ('running','confirmed') or s.get('status') in TERMINAL))
             pause.set_sensitive(has_job and busy and s.get('phase') in (2,3) and not finalizing and not launching and not error)
             cancel.set_sensitive(has_job and busy and not finalizing and not launching and not error)
+            for b in (pause, cancel):
+                b.set_visible(has_job and busy)
             priority.set_sensitive(has_job and busy and not finalizing and not launching and not error and current in {r['id'] for r in live if r['uid']==uid} if not error else False)
             priority.set_label('Retirer la priorité' if has_job and preferred_task()==current else 'Prioritaire')
             clean.set_sensitive(ready and has_job and not busy and not launching)
@@ -7632,6 +8057,7 @@ def gui_main(abnormal, log_event):
             qualification_button.set_sensitive(ready and not launching)
             ports_button.set_sensitive(ready and not global_busy and not launching)
             benchmark_button.set_sensitive(ready and not global_busy and not launching and not low_power)
+            recipe_button.set_sensitive(ready and not global_busy and not launching and not low_power)
             raw_button.set_sensitive(ready and not global_busy and not launching and not low_power)
             reread_button.set_sensitive(ready and not global_busy and not launching and not low_power)
             f3_clean_button.set_sensitive(ready and not global_busy and not launching and not low_power)
@@ -7642,7 +8068,7 @@ def gui_main(abnormal, log_event):
             install_button.set_sensitive(ready and bool(update_candidate) and update_idle and not update_flow.checking and not low_power)
         except Exception as exc:
             update_idle = False
-            for b in (*buttons.values(), pause,cancel,clean,priority,eject_button,recover_button,install_button,benchmark_button,raw_button,ports_button,comparison_button,file_diag_button,qualification_button,reread_button,f3_clean_button,prep_button):
+            for b in (*buttons.values(), pause,cancel,clean,priority,eject_button,recover_button,install_button,benchmark_button,raw_button,ports_button,comparison_button,file_diag_button,qualification_button,reread_button,f3_clean_button,prep_button,recipe_button):
                 b.set_sensitive(False)
             pages[None]['info'].set_text('État indisponible : '+str(exc))
         finally:
